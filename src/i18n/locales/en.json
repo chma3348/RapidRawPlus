@@ -2413,6 +2413,7 @@
   },
   "cull": {
     "title": "Cull",
+    "fromRejects": "Rejects: what you pick goes back in when you press Done",
     "openTip": "Go through photos one at a time: pick, reject, rate (C)",
     "autoAdvance": "Auto-advance",
     "autoAdvanceTip": "Move to the next photo after each decision (A)",

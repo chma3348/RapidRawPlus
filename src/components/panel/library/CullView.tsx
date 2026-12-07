@@ -21,7 +21,7 @@ import { useProcessStore } from '../../../store/useProcessStore';
 import { useSettingsStore } from '../../../store/useSettingsStore';
 import { isVideoPath } from '../../../utils/media';
 import { COLOR_LABELS } from '../../../utils/adjustments';
-import { setFlagForPaths } from '../../../utils/flags';
+import { isInRejectsFolder, setFlagForPaths } from '../../../utils/flags';
 import { afterCulling } from '../../../utils/rejectsAfterCull';
 
 /**
@@ -766,6 +766,11 @@ export default function CullView({
         <span className="text-text-secondary tabular-nums">
           {index + 1} / {paths.length}
         </span>
+        {paths.length > 0 && isInRejectsFolder(paths[0]) && (
+          <span className="truncate text-xs text-text-secondary">
+            {t('cull.fromRejects', { defaultValue: 'Rejects: what you pick goes back in when you press Done' })}
+          </span>
+        )}
         <div className="flex-1" />
         <button
           type="button"

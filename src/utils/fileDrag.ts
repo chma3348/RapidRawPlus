@@ -166,7 +166,15 @@ function mediaPaths(paths: string[]): string[] {
   });
 }
 
+/** Whether a file is already in one of the library's folders. */
+function inLibrary(path: string): boolean {
+  const roots = useSettingsStore.getState().appSettings?.rootFolders ?? [];
+  return roots.some((root) => path.startsWith(root.endsWith('/') ? root : `${root}/`));
+}
+
 async function dropFromFinder(paths: string[], target: DropTarget | null) {
+  // A drop that carries no files was not a file drag at all.
+  if (paths.length === 0) return;
   const files = mediaPaths(paths);
   if (files.length === 0) {
     toast.info('Only photos and videos can be dropped here');
@@ -187,6 +195,15 @@ async function dropFromFinder(paths: string[], target: DropTarget | null) {
       // Albums point at files where they are; nothing is copied.
       await invoke(Invokes.AddToAlbum, { albumId: where.id, paths: files });
       toast.success(`Added ${photos(files.length)} to ${where.name}`);
+    } else if (files.every(inLibrary)) {
+      // Photos already in the library (dragged out of a rejects folder in
+      // Finder, say) are moved, as the library's own drags move them, not
+      // imported a second time.
+      const moving = files.filter((f) => parentOf(f) !== where.path);
+      if (moving.length > 0) {
+        await invoke(Invokes.MoveFiles, { sourcePaths: moving, destinationFolder: where.path });
+        toast.success(`Moved ${photos(moving.length)} to ${where.name} — ⌘Z to undo`);
+      }
     } else {
       await invoke(Invokes.CopyFiles, { sourcePaths: files, destinationFolder: where.path });
       toast.success(`Copied ${photos(files.length)} into ${where.name} — ⌘Z to undo`);
@@ -220,7 +237,8 @@ export function listenForFinderDrops(): () => void {
           count: pending.length,
           x,
           y,
-          copy: true,
+          // Photos already in the library move; anything else is copied in.
+          copy: !(pending.length > 0 && pending.every(inLibrary)),
           target: targetAt(x, y),
         });
       } else if (payload.type === 'drop') {

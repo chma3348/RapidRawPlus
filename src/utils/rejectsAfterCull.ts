@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { useLibraryStore } from '../store/useLibraryStore';
 import { useSettingsStore } from '../store/useSettingsStore';
 import { AppSettings } from '../components/ui/AppProperties';
-import { movableRejects, moveRejectsToSubfolders } from './flags';
+import { isInRejectsFolder, movableRejects, moveBackFromRejects, moveRejectsToSubfolders } from './flags';
 
 /**
  * What happens to rejected photos when you finish culling: ask, move them into
@@ -31,13 +31,19 @@ export const useRejectsPrompt = create<RejectsPromptState>((set) => ({
 }));
 
 /**
- * Called when a cull is finished. Rejects in folders set to move go to their
+ * Called when a cull is finished. Picks made in a rejects folder go back to
+ * the folder it belongs to. Rejects in folders set to move go to their
  * rejects subfolder straight away, those set to keep stay hidden, and the rest
  * are asked about.
  */
 export function afterCulling(culledPaths: string[]) {
   const culled = new Set(culledPaths);
-  const rejects = movableRejects(useLibraryStore.getState().imageList).filter((p) => culled.has(p));
+  const { imageList } = useLibraryStore.getState();
+  const backIn = imageList
+    .filter((f) => culled.has(f.path) && f.flag === 'pick' && !f.path.includes('?vc=') && isInRejectsFolder(f.path))
+    .map((f) => f.path);
+  if (backIn.length > 0) moveBackFromRejects(backIn, 'pick');
+  const rejects = movableRejects(imageList).filter((p) => culled.has(p));
   if (rejects.length === 0) return;
   const settings = useSettingsStore.getState().appSettings;
   const toMove = rejects.filter((p) => rejectsHandlingFor(settings, parentOf(p)) === 'move');
