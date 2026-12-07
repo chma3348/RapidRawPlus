@@ -41,6 +41,46 @@ export const rejectsFolderFor = (folder: string) => {
   return `${folder}${sep}${nameOf(folder)} rejects`;
 };
 
+/** The folder a rejects folder belongs to: "Tahiti/Tahiti rejects" → "Tahiti". */
+export const ownerOfRejects = (rejectsFolder: string) => parentOf(rejectsFolder);
+
+/** Whether a photo sits in a rejects folder, where picking it puts it back. */
+export const isInRejectsFolder = (path: string) => isRejectsFolder(parentOf(path));
+
+/**
+ * Put photos from a rejects folder back into the folder it belongs to, as
+ * keepers: their reject flag comes off (or becomes `flag`), and they move with
+ * their sidecars and copies. Each folder's move is one step that ⌘Z undoes.
+ */
+export async function moveBackFromRejects(paths: string[], flag: Flag = null) {
+  const photos = [...new Set(paths.map((p) => p.split('?vc=')[0]))].filter(isInRejectsFolder);
+  if (photos.length === 0) return;
+  const byFolder = new Map<string, string[]>();
+  for (const p of photos) {
+    const folder = parentOf(p);
+    byFolder.set(folder, [...(byFolder.get(folder) || []), p]);
+  }
+  let moved = 0;
+  const into: string[] = [];
+  try {
+    // The flag first, while the sidecars are still where it can find them.
+    await invoke('set_flag_for_paths', { paths: photos, flag });
+    for (const [folder, files] of byFolder) {
+      const target = ownerOfRejects(folder);
+      await invoke(Invokes.MoveFiles, { sourcePaths: files, destinationFolder: target });
+      moved += files.length;
+      into.push(nameOf(target));
+    }
+    useLibraryStore.getState().setLibrary({ multiSelectedPaths: [], libraryActivePath: null });
+    toast.success(
+      `Moved ${moved} photo${moved === 1 ? '' : 's'} back to ${into.length === 1 ? `"${into[0]}"` : `${into.length} folders`} — ⌘Z to undo`,
+    );
+  } catch (e) {
+    toast.error(`Could not move back${moved ? ` (${moved} moved)` : ''}: ${e}`);
+  }
+  window.dispatchEvent(new Event(LIBRARY_REFRESH_EVENT));
+}
+
 /**
  * The rejected photos that can be moved into a rejects folder. A virtual
  * copy is part of its photo's files, so it moves with the photo rather than

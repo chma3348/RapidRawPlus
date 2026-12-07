@@ -58,6 +58,7 @@ import { useSettingsStore } from '../store/useSettingsStore';
 import { Invokes, Option, OPTION_SEPARATOR, Panel, AlbumItem, Album, AlbumGroup } from '../components/ui/AppProperties';
 import { Color, COLOR_LABELS, INITIAL_ADJUSTMENTS, normalizeLoadedAdjustments } from '../utils/adjustments';
 import TaggingSubMenu from '../context/TaggingSubMenu';
+import { isInRejectsFolder, moveBackFromRejects, ownerOfRejects } from '../utils/flags';
 import { useEditorActions } from './useEditorActions';
 import { useLibraryActions } from './useLibraryActions';
 import { globalImageCache } from '../utils/ImageLRUCache';
@@ -597,7 +598,27 @@ export function useAppContextMenus(props: UseAppContextMenusProps) {
         }
       };
 
+      // Photos in a rejects folder can go back to the folder it belongs to.
+      const backTo =
+        finalSelection.length > 0 && finalSelection.every(isInRejectsFolder)
+          ? ownerOfRejects(finalSelection[0].split('?vc=')[0].replace(/[\\/][^\\/]*$/, ''))
+          : null;
+
       const options = [
+        ...(backTo
+          ? [
+              {
+                icon: FolderInput,
+                label: t('contextMenus.thumbnail.moveBack', {
+                  count: selectionCount,
+                  folder: backTo.split(/[\\/]/).pop(),
+                  defaultValue: 'Move back to “{{folder}}”',
+                }),
+                onClick: () => moveBackFromRejects(finalSelection),
+              },
+              { type: OPTION_SEPARATOR },
+            ]
+          : []),
         ...(!isEditingThisImage
           ? [
               {

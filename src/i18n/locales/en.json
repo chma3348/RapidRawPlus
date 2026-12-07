@@ -349,6 +349,8 @@
       "duplicateImage": "Duplicate Image",
       "exportImage_one": "Export Image",
       "exportImage_other": "Export {{count}} Images",
+      "moveBack_one": "Move back to “{{folder}}”",
+      "moveBack_other": "Move {{count}} back to “{{folder}}”",
       "noAlbums": "No Albums Available",
       "pasteAdjustments_one": "Paste Adjustments",
       "pasteAdjustments_other": "Paste Adjustments to {{count}} Images",
@@ -1238,6 +1240,9 @@
       "moveTip": "Move them, with their sidecars and copies, into a subfolder. ⌘Z undoes it.",
       "move_one": "Move {{count}} to “{{target}}”",
       "move_other": "Move {{count}} to “{{target}}”",
+      "inRejects": "Rejects from “{{folder}}”. Pick (Z) or unflag (U) a photo to put it back.",
+      "moveBack_one": "Move {{count}} back to “{{folder}}”",
+      "moveBack_other": "Move {{count}} back to “{{folder}}”",
       "show": "Show",
       "showing_one": "Showing {{count}} rejected",
       "showing_other": "Showing {{count}} rejected"

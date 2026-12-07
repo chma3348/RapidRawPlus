@@ -1,12 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronDown, Eye, EyeOff, FolderInput, X } from 'lucide-react';
+import { Check, ChevronDown, Eye, EyeOff, FolderInput, Undo2, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 
 import { useLibraryStore } from '../../../store/useLibraryStore';
 import { useSettingsStore } from '../../../store/useSettingsStore';
 import { RejectsHandling, rejectsHandlingFor } from '../../../utils/rejectsAfterCull';
-import { isRejectsFolder, movableRejects, moveRejectsToSubfolders, rejectsFolderFor } from '../../../utils/flags';
+import {
+  isInRejectsFolder,
+  isRejectsFolder,
+  movableRejects,
+  moveBackFromRejects,
+  moveRejectsToSubfolders,
+  ownerOfRejects,
+  rejectsFolderFor,
+} from '../../../utils/flags';
 
 const parentOf = (path: string) => path.split('?vc=')[0].replace(/[\\/][^\\/]*$/, '');
 const nameOf = (path: string) => path.split(/[\\/]/).pop() || path;
@@ -33,7 +41,8 @@ export default function RejectsNotice() {
   const movable = useMemo(() => movableRejects(imageList), [imageList]);
   const folders = useMemo(() => new Set(movable.map(parentOf)), [movable]);
 
-  if (rejected === 0 || flagFilter === 'rejected' || isRejectsFolder(currentFolderPath)) return null;
+  if (isRejectsFolder(currentFolderPath)) return <BackNotice folder={currentFolderPath!} />;
+  if (rejected === 0 || flagFilter === 'rejected') return null;
   const isFolder = !!currentFolderPath && !currentFolderPath.startsWith('Album: ');
 
   const target =
@@ -80,6 +89,47 @@ export default function RejectsNotice() {
         </button>
       )}
       {isFolder && <AfterCullChoice folder={currentFolderPath!} />}
+    </div>
+  );
+}
+
+/**
+ * Looking in a rejects folder: how to put a photo back (Pick, Unflag, or the
+ * button for the selection), into the folder it was rejected from.
+ */
+function BackNotice({ folder }: { folder: string }) {
+  const { t } = useTranslation();
+  const selected = useLibraryStore((s) => s.multiSelectedPaths);
+  const [moving, setMoving] = useState(false);
+  const back = selected.filter(isInRejectsFolder);
+  const owner = nameOf(ownerOfRejects(folder));
+
+  const move = async () => {
+    setMoving(true);
+    await moveBackFromRejects(back);
+    setMoving(false);
+  };
+
+  const link = 'inline-flex items-center gap-1.5 hover:text-text-primary transition-colors disabled:opacity-50';
+  return (
+    <div className="shrink-0 flex items-center gap-4 px-4 py-1.5 text-xs text-text-secondary border-b border-surface">
+      <span className="inline-flex items-center gap-1.5">
+        <X size={13} />
+        {t('library.rejects.inRejects', {
+          folder: owner,
+          defaultValue: 'Rejects from “{{folder}}”. Pick (Z) or unflag (U) a photo to put it back.',
+        })}
+      </span>
+      {back.length > 0 && (
+        <button className={link} onClick={move} disabled={moving}>
+          <Undo2 size={13} />
+          {t('library.rejects.moveBack', {
+            count: back.length,
+            folder: owner,
+            defaultValue: 'Move {{count}} back to “{{folder}}”',
+          })}
+        </button>
+      )}
     </div>
   );
 }

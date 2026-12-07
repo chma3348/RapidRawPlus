@@ -11,7 +11,7 @@ import { useLibraryActions } from './useLibraryActions';
 import { getStacks, withVersions } from './useStacks';
 import { stackRootOf } from '../utils/stacks';
 import { undoFileOperation } from '../utils/fileUndo';
-import { flagTargets, setFlagForPaths } from '../utils/flags';
+import { flagTargets, isInRejectsFolder, moveBackFromRejects, setFlagForPaths } from '../utils/flags';
 import { startCulling } from '../components/panel/library/CullView';
 import { useShortcutSheet } from '../components/modals/ShortcutSheet';
 import { useEditorRequests } from '../store/useEditorRequests';
@@ -402,9 +402,15 @@ export const useKeyboardShortcuts = ({
       },
       flag_pick: {
         shouldFire: () => flagTargets().length > 0,
-        execute: (e: any) => {
+        execute: (e: any, s: any) => {
           e.preventDefault();
-          setFlagForPaths(flagTargets(), 'pick');
+          // In a rejects folder's grid, picking a photo puts it back.
+          const targets = flagTargets();
+          if (!s.editor.selectedImage && targets.every(isInRejectsFolder)) {
+            moveBackFromRejects(targets, 'pick');
+          } else {
+            setFlagForPaths(targets, 'pick');
+          }
         },
       },
       flag_reject: {
@@ -416,9 +422,15 @@ export const useKeyboardShortcuts = ({
       },
       flag_clear: {
         shouldFire: () => flagTargets().length > 0,
-        execute: (e: any) => {
+        execute: (e: any, s: any) => {
           e.preventDefault();
-          setFlagForPaths(flagTargets(), null);
+          // In a rejects folder's grid, un-rejecting a photo puts it back.
+          const targets = flagTargets();
+          if (!s.editor.selectedImage && targets.every(isInRejectsFolder)) {
+            moveBackFromRejects(targets, null);
+          } else {
+            setFlagForPaths(targets, null);
+          }
         },
       },
       open_cull: {
