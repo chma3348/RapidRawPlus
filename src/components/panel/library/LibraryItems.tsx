@@ -9,6 +9,7 @@ import {
   Layers,
   Flag,
   X,
+  Undo2,
 } from 'lucide-react';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
@@ -21,6 +22,7 @@ import { useProcessStore } from '../../../store/useProcessStore';
 import { useSettingsStore } from '../../../store/useSettingsStore';
 import { useStackSize } from '../../../hooks/useStacks';
 import { beginFileDrag } from '../../../utils/fileDrag';
+import { isInRejectsFolder, moveBackFromRejects } from '../../../utils/flags';
 import { IconAperture, IconFocalLength, IconIso, IconShutter } from '../editor/ExifIcons';
 
 interface ImageLayer {
@@ -50,6 +52,7 @@ const ThumbnailComponent = ({
   const exifOverlay = useSettingsStore((s) => s.appSettings?.exifOverlay || ExifOverlay.Off);
   const displayEditIcon = useSettingsStore((s) => s.appSettings?.displayEditIcon ?? true);
   const showEditIcon = isEdited && displayEditIcon;
+  const inRejects = isInRejectsFolder(path);
 
   const [showPlaceholder, setShowPlaceholder] = useState(false);
   const [layers, setLayers] = useState<ImageLayer[]>([]);
@@ -227,6 +230,26 @@ const ThumbnailComponent = ({
           >
             {flag === 'pick' ? <Flag size={12} className="fill-white" /> : <X size={12} />}
           </div>
+        )}
+        {inRejects && (
+          <button
+            type="button"
+            className={clsx(
+              'absolute right-1.5 bottom-1.5 z-20 inline-flex items-center gap-1 rounded-full bg-black/60 px-2 py-1 text-[11px] font-medium text-white backdrop-blur-xs transition-opacity hover:bg-accent',
+              isSelected || isActive ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+            )}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              void moveBackFromRejects([path], 'pick');
+            }}
+            data-tooltip={t('library.rejects.putBackTip', {
+              defaultValue: 'Move it back into the folder it was rejected from (Z)',
+            })}
+          >
+            <Undo2 size={12} />
+            {t('library.rejects.putBack', { defaultValue: 'Put back' })}
+          </button>
         )}
       </div>
 

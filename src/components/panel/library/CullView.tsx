@@ -21,7 +21,7 @@ import { useProcessStore } from '../../../store/useProcessStore';
 import { useSettingsStore } from '../../../store/useSettingsStore';
 import { isVideoPath } from '../../../utils/media';
 import { COLOR_LABELS } from '../../../utils/adjustments';
-import { isInRejectsFolder, setFlagForPaths } from '../../../utils/flags';
+import { isInRejectsFolder, moveBackFromRejects, ownerOfRejects, setFlagForPaths } from '../../../utils/flags';
 import { afterCulling } from '../../../utils/rejectsAfterCull';
 
 /**
@@ -48,6 +48,8 @@ interface CullState {
   startPath: string | null;
   openCull: (paths: string[], startPath: string | null) => void;
   closeCull: () => void;
+  /** Take a photo out of the cull (it was put back out of a rejects folder). */
+  removePath: (path: string) => void;
   /** Close at the end of a cull (Done or Esc), then deal with what was rejected. */
   finishCull: () => void;
 }
@@ -58,6 +60,11 @@ export const useCullStore = create<CullState>((set, get) => ({
   startPath: null,
   openCull: (paths, startPath) => set({ open: paths.length > 0, paths, startPath }),
   closeCull: () => set({ open: false }),
+  removePath: (path) =>
+    set((s) => {
+      const paths = s.paths.filter((p) => p !== path);
+      return { paths, open: s.open && paths.length > 0 };
+    }),
   finishCull: () => {
     set({ open: false });
     afterCulling(get().paths);
@@ -565,14 +572,16 @@ export default function CullView({
     });
   }, []);
 
+  // On opening only: a photo put back out of the rejects shortens the list,
+  // and that must not send the cull back to where it started.
   useEffect(() => {
     if (!open) return;
-    const start = startPath ? paths.indexOf(startPath) : 0;
+    const start = startPath ? useCullStore.getState().paths.indexOf(startPath) : 0;
     setIndex(Math.max(0, start));
     setCompare(false);
     setFocusRight(false);
     setZoom(FIT);
-  }, [open, paths, startPath]);
+  }, [open, startPath]);
 
   const byPath = useMemo(() => new Map(imageList.map((f) => [f.path, f])), [imageList]);
   const previews = usePreviews(open ? paths : [], index, showEdits);
@@ -594,10 +603,18 @@ export default function CullView({
   const setFlag = useCallback(
     (flag: 'pick' | 'reject' | null) => {
       if (!targetPath) return;
+      if (flag === 'pick' && isInRejectsFolder(targetPath)) {
+        // Picked out of the rejects: it goes straight back, and the next
+        // photo takes its place.
+        void moveBackFromRejects([targetPath], 'pick', { quiet: true });
+        useCullStore.getState().removePath(targetPath);
+        setIndex((i) => Math.max(0, Math.min(i, paths.length - 2)));
+        return;
+      }
       setFlagForPaths([targetPath], flag);
       advance();
     },
-    [targetPath, advance],
+    [targetPath, advance, paths.length],
   );
 
   const setRating = useCallback(
@@ -757,6 +774,9 @@ export default function CullView({
   const targetRating = targetPath ? imageRatings[targetPath] || 0 : 0;
 
   const name = (paths[target] || '').split(/[\\/]/).pop()?.replace('?vc=', ' · copy ');
+  // Culling a rejects folder: the folder the photos are in, for Put back.
+  const fromRejects =
+    paths.length > 0 && isInRejectsFolder(paths[0]) ? paths[0].split('?vc=')[0].replace(/[\\/][^\\/]*$/, '') : null;
 
   return (
     <div className="fixed inset-0 z-[60] flex flex-col bg-bg-primary text-text-primary">
@@ -766,9 +786,12 @@ export default function CullView({
         <span className="text-text-secondary tabular-nums">
           {index + 1} / {paths.length}
         </span>
-        {paths.length > 0 && isInRejectsFolder(paths[0]) && (
+        {fromRejects && (
           <span className="truncate text-xs text-text-secondary">
-            {t('cull.fromRejects', { defaultValue: 'Rejects: what you pick goes back in when you press Done' })}
+            {t('cull.fromRejects', {
+              folder: (ownerOfRejects(fromRejects).split(/[\\/]/).pop() || '').trim(),
+              defaultValue: 'Rejects: Put back (Z) moves a photo straight back into “{{folder}}”',
+            })}
           </span>
         )}
         <div className="flex-1" />
@@ -878,7 +901,9 @@ export default function CullView({
             active={targetFile?.flag === 'pick'}
             tone="pick"
             onClick={() => setFlag('pick')}
-            label={t('cull.pick', { defaultValue: 'Pick' })}
+            label={
+              fromRejects ? t('cull.putBack', { defaultValue: 'Put back' }) : t('cull.pick', { defaultValue: 'Pick' })
+            }
             keyName="Z"
             icon={<Flag size={18} />}
           />

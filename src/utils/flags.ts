@@ -52,7 +52,7 @@ export const isInRejectsFolder = (path: string) => isRejectsFolder(parentOf(path
  * keepers: their reject flag comes off (or becomes `flag`), and they move with
  * their sidecars and copies. Each folder's move is one step that ⌘Z undoes.
  */
-export async function moveBackFromRejects(paths: string[], flag: Flag = null) {
+export async function moveBackFromRejects(paths: string[], flag: Flag = null, { quiet = false } = {}) {
   const photos = [...new Set(paths.map((p) => p.split('?vc=')[0]))].filter(isInRejectsFolder);
   if (photos.length === 0) return;
   const byFolder = new Map<string, string[]>();
@@ -72,9 +72,10 @@ export async function moveBackFromRejects(paths: string[], flag: Flag = null) {
       into.push(nameOf(target));
     }
     useLibraryStore.getState().setLibrary({ multiSelectedPaths: [], libraryActivePath: null });
-    toast.success(
-      `Moved ${moved} photo${moved === 1 ? '' : 's'} back to ${into.length === 1 ? `"${into[0]}"` : `${into.length} folders`} — ⌘Z to undo`,
-    );
+    if (!quiet)
+      toast.success(
+        `Moved ${moved} photo${moved === 1 ? '' : 's'} back to ${into.length === 1 ? `"${into[0]}"` : `${into.length} folders`} — ⌘Z to undo`,
+      );
   } catch (e) {
     toast.error(`Could not move back${moved ? ` (${moved} moved)` : ''}: ${e}`);
   }
