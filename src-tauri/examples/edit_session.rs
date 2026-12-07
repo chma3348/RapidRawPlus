@@ -7,6 +7,8 @@
 //!   edit_session info PHOTO OUT_DIR            neutral.jpg, size.json, sky.json, subject.json
 //!   edit_session render PHOTO EDITS.json OUT.jpg [MAX] [X,Y,W,H]
 //!   edit_session auto PHOTO [EDITS.json|hdr]   (what Auto sets; hdr: a merge's Auto settings)
+//!   edit_session retouch PHOTO EDITS.json PATCH.json OUT.json remove|heal|clone
+//!                                   (Remove, content-aware, or Heal/Clone: the patch's data)
 //!   edit_session subject PHOTO X0,Y0,X1,Y1 OUT.json [X,Y,+|-;...]
 //!                                   (a box, then include/exclude clicks; photo pixels)
 //!   edit_session mask PHOTO EDITS.json INDEX OUT.png   (a mask as renders place it)
@@ -192,6 +194,16 @@ fn main() -> Result<()> {
                 }
             };
             println!("{auto}");
+        }
+        "retouch" => {
+            let edits: Value = serde_json::from_str(&std::fs::read_to_string(&args[2])?)?;
+            let patch: Value = serde_json::from_str(&std::fs::read_to_string(&args[3])?)?;
+            install_transforms(&handle, &home);
+            let data = tauri::async_runtime::block_on(edit_harness::retouch(
+                &handle, &photo, edits, patch, &args[5],
+            ))
+            .map_err(anyhow::Error::msg)?;
+            std::fs::write(&args[4], data.to_string())?;
         }
         "render" => {
             let edits: Value = serde_json::from_str(&std::fs::read_to_string(&args[2])?)?;

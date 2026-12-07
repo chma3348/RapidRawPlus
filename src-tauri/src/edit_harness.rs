@@ -311,3 +311,46 @@ pub async fn merge_and_save(
         crate::save_hdr(first, app.state::<AppState>()).await
     }
 }
+
+/// Remove (content-aware) or Heal/Clone on `patch`, an `aiPatches` entry
+/// as the Retouch panel holds it (its sub-masks are the brushed
+/// selection), run over `edits` as the panel runs them. Returns the
+/// patch's data, for the entry's `patchData`.
+pub async fn retouch(
+    app: &tauri::AppHandle,
+    path: &str,
+    edits: Value,
+    patch: Value,
+    kind: &str,
+) -> Result<Value, String> {
+    open(app, path)?;
+    let definition: crate::mask_generation::AiPatchDefinition =
+        serde_json::from_value(patch).map_err(|e| e.to_string())?;
+    let json = match kind {
+        "heal" | "clone" => {
+            crate::ai_commands::apply_clone_patch(
+                path.to_string(),
+                definition,
+                kind == "heal",
+                edits,
+                app.clone(),
+                app.state::<AppState>(),
+            )
+            .await?
+        }
+        _ => {
+            crate::ai_commands::invoke_generative_replace_with_mask_def(
+                path.to_string(),
+                definition,
+                edits,
+                false,
+                None,
+                Some("content-aware".to_string()),
+                app.clone(),
+                app.state::<AppState>(),
+            )
+            .await?
+        }
+    };
+    serde_json::from_str(&json).map_err(|e| e.to_string())
+}
