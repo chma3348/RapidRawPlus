@@ -37,6 +37,77 @@ fn develop_rcd(raw: &RawImage, cfa: &rawler::cfa::CFA) -> rawler::pixarray::Colo
     rgb
 }
 
+/// Where a channel's sensor reading (0..1 of the white level) starts
+/// counting as clipped: the top tenth eases the pixel to neutral, complete
+/// at the ceiling.
+const CLIP_START: f32 = 0.9;
+/// The clip weight is smoothed with two box passes of this radius (about a
+/// 2.5-pixel Gaussian), so sensor noise at the threshold can't flip
+/// neighbouring pixels between their colour and neutral.
+const CLIP_SMOOTHING: usize = 3;
+
+/// How far each pixel's colour is lost to clipping, 0..1: by its highest
+/// channel, whichever that is, eased in over the top of the sensor's range
+/// and smoothed across neighbours.
+fn clip_weights(data: &[[f32; 3]], width: usize, height: usize) -> Vec<f32> {
+    let ramp = |m: f32| {
+        let t = ((m - CLIP_START) / (1. - CLIP_START)).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let weights: Vec<f32> = data
+        .iter()
+        .map(|p| ramp(p[0].max(p[1]).max(p[2])))
+        .collect();
+    if weights.len() != width * height || weights.iter().all(|w| *w == 0.) {
+        return weights;
+    }
+    let once = box_blur(&weights, width, height, CLIP_SMOOTHING);
+    box_blur(&once, width, height, CLIP_SMOOTHING)
+}
+
+/// A running mean over (2r+1)² pixels, edges repeated.
+fn box_blur(values: &[f32], width: usize, height: usize, radius: usize) -> Vec<f32> {
+    use rayon::prelude::*;
+    let span = (2 * radius + 1) as f64;
+    let r = radius as isize;
+    // Along each row.
+    let mut rows = vec![0f32; values.len()];
+    rows.par_chunks_mut(width)
+        .zip(values.par_chunks(width))
+        .for_each(|(dst, src)| {
+            let get = |i: isize| src[i.clamp(0, width as isize - 1) as usize] as f64;
+            let mut sum: f64 = (-r..=r).map(get).sum();
+            for (i, d) in dst.iter_mut().enumerate() {
+                *d = (sum / span) as f32;
+                sum += get(i as isize + r + 1) - get(i as isize - r);
+            }
+        });
+    // Down the columns: one running sum per column, swept row by row so
+    // memory is read in order.
+    let last = height as isize - 1;
+    let row = |y: isize| {
+        let y = y.clamp(0, last) as usize;
+        &rows[y * width..(y + 1) * width]
+    };
+    let mut sums = vec![0f64; width];
+    for y in -r..=r {
+        for (s, v) in sums.iter_mut().zip(row(y)) {
+            *s += *v as f64;
+        }
+    }
+    let mut out = vec![0f32; values.len()];
+    for (y, dst) in out.chunks_mut(width).enumerate() {
+        for (d, s) in dst.iter_mut().zip(&sums) {
+            *d = (*s / span) as f32;
+        }
+        let y = y as isize;
+        for ((s, a), b) in sums.iter_mut().zip(row(y + r + 1)).zip(row(y - r)) {
+            *s += *a as f64 - *b as f64;
+        }
+    }
+    out
+}
+
 /// Cancellation is checked between expensive stages. The dependency's decoder
 /// and demosaicer themselves are not interruptible.
 pub fn decode_raw(
@@ -288,7 +359,7 @@ fn develop(
         "black_levels": &black.levels, "white_levels": &white.levels,
         "demosaic": if fast {"speed"} else if rcd_cfa.is_some() {"rcd"} else {"quality"},
         "sensor_floor": "zero_after_black_subtraction", "upper_clamp": false,
-        "clipped_highlights": "neutral_where_green_clips_v1",
+        "clipped_highlights": "neutral_where_any_channel_clips_smoothed_v2",
         "calibration_revision": "row_normalized_d65_green_normalized_wb_v1"
     });
     let mut samples = raw.data.as_f32().into_owned();
@@ -331,34 +402,39 @@ fn develop(
         camera
     };
     check_cancel()?;
-    // Clipped highlights. Where the sensor's green saturated, the pixel's
-    // colour is gone: white balance then lifts red and blue past the clipped
-    // green, and a white sun or window renders magenta (measured on a Sony
-    // file: 231/170/217 where Resolve renders 245/242/245). There the colour
-    // is made neutral and bright, easing in over the last 5% below
-    // saturation. A pixel where only red or blue
-    // clipped keeps its colour, so a red light stays red.
+    // Clipped highlights. Where any of the sensor's channels saturated, the
+    // pixel's colour is gone: the clipped channel says only "at least this
+    // bright" while the others keep rising.
+    // - Green clipping: white balance lifts red and blue past the clipped
+    //   green, and a white sun or window renders magenta (measured on a Sony
+    //   file: 231/170/217 where Resolve renders 245/242/245).
+    // - Blue clipping: a blue laser or LED turns cyan as green climbs, and
+    //   its brightness stalls.
+    // - Red clipping: a red light turns orange.
+    // There the colour is made neutral and bright, as a camera's own JPEG
+    // rolls a saturated light off to white. `clip_weights` eases it in over
+    // the top of the sensor's range and smooths it across a few pixels;
+    // judged per pixel, noise at the threshold flipped neighbours between
+    // the two treatments, speckling beams and ringing their cores.
     let gains = DVec3::new(
         raw.wb_coeffs[0] as f64,
         raw.wb_coeffs[1] as f64,
         raw.wb_coeffs[2] as f64,
     ) / raw.wb_coeffs[1] as f64;
     let unbalance = transform * DMat3::from_diagonal(gains.recip());
-    let smoothstep = |a: f64, b: f64, x: f64| {
-        let t = ((x - a) / (b - a)).clamp(0., 1.);
-        t * t * (3. - 2. * t)
-    };
+    let weights = clip_weights(&camera.data, camera.width, camera.height);
+    check_cancel()?;
     let mut output = Vec::with_capacity(camera.data.len() * 4);
     // Only pixels the recovery touches are kept: a full second frame would
     // double a RAW's memory for the fraction of a percent that clips.
     let mut unrecovered = super::input::Unrecovered::default();
-    for (index, p) in camera.data.iter().enumerate() {
+    for (index, (p, &clipped)) in camera.data.iter().zip(&weights).enumerate() {
         let sensor = DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
         let balanced = sensor * gains;
+        let clipped = clipped as f64;
         // Use exactly the same matrix path as the historical recovery stage.
         // Keep this independent buffer so disabling recovery never attempts
         // to invert the destructive neutralisation operation.
-        let clipped = smoothstep(0.95, 1.0, sensor.y);
         if clipped > 0. {
             let original = unbalance * balanced;
             let original = [original.x as f32, original.y as f32, original.z as f32];
@@ -431,6 +507,66 @@ mod tests {
         let again = develop(fixture(), Orientation::Normal, false, false, || Ok(())).unwrap();
         assert_eq!(again.pixels, historical);
     }
+    /// Any channel at the ceiling counts, not only green: a blue laser whose
+    /// blue clipped is fully neutral, one well below is untouched.
+    #[test]
+    fn a_clipped_blue_light_is_made_neutral() {
+        let (w, h) = (24, 24);
+        let flat = |p: [f32; 3]| clip_weights(&vec![p; w * h], w, h);
+        assert!(flat([0.02, 0.3, 1.0]).iter().all(|v| (v - 1.).abs() < 1e-6));
+        assert!(flat([1.0, 0.1, 0.05]).iter().all(|v| (v - 1.).abs() < 1e-6));
+        assert!(flat([0.02, 0.3, 0.8]).iter().all(|v| *v == 0.));
+    }
+
+    /// Sensor noise at the clip threshold must not flip neighbouring pixels
+    /// between their colour and neutral: the weight varies far less than it
+    /// would judged pixel by pixel.
+    #[test]
+    fn clip_weights_do_not_speckle_with_noise() {
+        let (w, h) = (64, 64);
+        let mut state = 12345u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        };
+        // A blue light sitting at the threshold's middle, noise ±4%.
+        let data: Vec<[f32; 3]> = (0..w * h)
+            .map(|_| [0.02, 0.3, 0.95 + 0.08 * noise()])
+            .collect();
+        let spread = |v: &[f32]| {
+            let mean = v.iter().sum::<f32>() / v.len() as f32;
+            (v.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / v.len() as f32).sqrt()
+        };
+        let per_pixel: Vec<f32> = data
+            .iter()
+            .map(|p| {
+                let t = ((p[2] - CLIP_START) / (1. - CLIP_START)).clamp(0., 1.);
+                t * t * (3. - 2. * t)
+            })
+            .collect();
+        let smoothed = clip_weights(&data, w, h);
+        assert!(spread(&per_pixel) > 0.15);
+        assert!(spread(&smoothed) < spread(&per_pixel) / 5.);
+    }
+
+    #[test]
+    fn box_blur_is_a_running_mean_with_repeated_edges() {
+        let v: Vec<f32> = (0..20).map(|i| i as f32).collect();
+        // One row of 20: the middle is its own mean, the ends repeat.
+        let b = box_blur(&v, 20, 1, 2);
+        assert!((b[10] - 10.).abs() < 1e-5);
+        assert!((b[0] - (0. + 0. + 0. + 1. + 2.) / 5.).abs() < 1e-5);
+        // A column of 20 blurs the same way.
+        let c = box_blur(&v, 1, 20, 2);
+        assert_eq!(b, c);
+        // A constant stays constant.
+        assert!(
+            box_blur(&[0.7; 35], 7, 5, 3)
+                .iter()
+                .all(|x| (x - 0.7).abs() < 1e-6)
+        );
+    }
+
     #[test]
     fn unrecovered_pixels_follow_the_orientation() {
         // Restoring the originals on a rotated frame must equal rotating the

@@ -90,3 +90,19 @@ and the sensor's crops are unchanged.
 - The unedited look still matches (colour + tone difference from Lightroom
   1.39, was 1.41), and a 24 MP RAW decodes in 0.40 s, a little faster than
   with PPG.
+
+## Stage lights: clipping and blue lasers
+
+7 December 2026. Blue lasers and LEDs at a concert (Sonic Souls Steamboat) showed dark-navy and lavender speckle, a hard cyan edge and dark rings around bright cores. All of it was there before any edit, and the camera's own JPEG showed none of it. Two causes, two fixes:
+
+- **Clipping, any channel (raw.rs `clip_weights`):**
+  - **Before:** only green clipping was made neutral, and per pixel over the last 5% below the ceiling. A blue light whose blue clipped kept climbing in green, so it turned cyan. Noise at the 5% threshold flipped neighbours between the two treatments, which made the speckled edges and rings.
+  - **Now:** the highest channel, whichever it is, eases the pixel to neutral over the top tenth of the sensor's range. The weight is smoothed over about 2.5 pixels (two 7x7 box passes), so noise can't flip it. A red light's clipped core now rolls off as a blue one's does.
+  - **Provenance:** labelled `neutral_where_any_channel_clips_smoothed_v2`.
+- **Blue at the edge of sRGB (raw_look.rs `compress_gamut`):**
+  - **The cause:** in a laser's body nothing clipped. Blue was about 0.31 of the white level, with red and green at 0 ± 0.03. The look brightens that about 4x, and the display's steep toe then turns the near-zero noise into red 0-89 of 255 pixel to pixel; negative values all land on 0, as navy.
+  - **The fix:** ACES's reference gamut compression (thresholds 0.9, limits 1.2 here), phased in by how far blue leads the other channels. It lifts the quiet channels off zero.
+  - **Measured on 09965:** red's swing halved in the probe, and the beam now renders smooth and light blue, as the camera's JPEG does.
+  - **Blue only:** on red stage light the camera keeps faces a saturated red, and compressing reds made them pale and pink (09903), so reds are untouched.
+
+**Effect on ordinary photos:** the two test RAWs (DSC03520, DSC03548) render within 54-58 dB PSNR of before, with a slightly softer sun core. They have not been re-measured against the Lightroom pairs.

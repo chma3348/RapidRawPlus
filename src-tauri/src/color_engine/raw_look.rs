@@ -113,7 +113,54 @@ pub fn develop(rgb: [f32; 3], to_working: &[[f32; 3]; 3]) -> [f32; 3] {
     let [scale, turn] = colour(b.atan2(a), target);
     let hue = b.atan2(a) + turn;
     let c = chroma * scale.max(0.0);
-    linear_srgb([l, c * hue.cos(), c * hue.sin()])
+    compress_gamut(linear_srgb([l, c * hue.cos(), c * hue.sin()]))
+}
+
+/// Blue lights at and beyond sRGB's edge, eased just inside it.
+///
+/// - **The problem:** a blue laser or LED is all blue, with red and green
+///   at zero. Sensor noise swings them either side of zero, and the
+///   display's steep toe turns that into dark-navy and lavender speckle
+///   (09965: red 0-89 of 255 pixel to pixel).
+/// - **The method:** ACES's reference gamut compression (v1.0), on each
+///   channel's distance from the brightest. Its own thresholds (0.80-0.88)
+///   are for ACES's wider working space; in sRGB they also nudged an
+///   ordinary deep sky, so here every threshold is 0.9.
+/// - **The result:** the quiet channels sit off zero, the speckle goes, and
+///   the light reads a lighter blue, as the camera's own JPEG shows it.
+/// - **Blue only:** it is phased in by how far blue leads the other two
+///   channels, full on a pure blue, half on a violet, none on a red. The
+///   camera keeps red stage light a saturated red, where compressing it
+///   made faces pale and pink (09903).
+///
+/// Colours inside the thresholds, nearly all of a photograph, are untouched.
+fn compress_gamut(rgb: [f32; 3]) -> [f32; 3] {
+    // Cyan, magenta and yellow: the distances red, green and blue fall
+    // short. Only a channel under a tenth of the brightest moves; one 20%
+    // below zero lands on the edge.
+    const THRESHOLD: f32 = 0.9;
+    const LIMIT: f32 = 1.2;
+    const POWER: f32 = 1.2;
+    let peak = rgb[0].max(rgb[1]).max(rgb[2]);
+    if peak <= 0.0 {
+        return rgb;
+    }
+    let blue_lead = ((rgb[2] - rgb[0].max(rgb[1])) / peak).clamp(0.0, 1.0);
+    if blue_lead == 0.0 {
+        return rgb;
+    }
+    let scale = (LIMIT - THRESHOLD)
+        / (((1.0 - THRESHOLD) / (LIMIT - THRESHOLD)).powf(-POWER) - 1.0).powf(1.0 / POWER);
+    std::array::from_fn(|i| {
+        let distance = (peak - rgb[i]) / peak;
+        if distance < THRESHOLD {
+            return rgb[i];
+        }
+        let n = (distance - THRESHOLD) / scale;
+        let compressed = THRESHOLD + scale * n / (1.0 + n.powf(POWER)).powf(1.0 / POWER);
+        let eased = peak - compressed * peak;
+        rgb[i] + (eased - rgb[i]) * blue_lead
+    })
 }
 
 /// Develop a decoded RAW's pixels (calibrated scene-linear sRGB) in place.
@@ -149,6 +196,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Ordinary colours pass untouched; a laser blue with its red and green
+    /// at zero, or noise below it, comes back just inside the gamut, its
+    /// quiet channels off zero and no longer swinging either side of it.
+    #[test]
+    fn colours_beyond_the_edge_are_eased_inside() {
+        // Greys, skin, a deep sky, an orange, and a pure red stage light.
+        for rgb in [
+            [0.18, 0.18, 0.18],
+            [0.6, 0.35, 0.25],
+            [0.1, 0.25, 0.6],
+            [0.8, 0.3, 0.1],
+            [1.3, -0.02, 0.01],
+        ] {
+            assert_eq!(compress_gamut(rgb), rgb);
+        }
+        let laser: Vec<[f32; 3]> = [-0.06f32, -0.02, 0.0, 0.02, 0.06]
+            .iter()
+            .map(|n| compress_gamut([*n, *n, 1.3]))
+            .collect();
+        for p in &laser {
+            assert!(p[0] > 0.0 && p[1] > 0.0 && p[2] == 1.3, "{p:?}");
+        }
+        // The noise's swing in red shrinks to under half.
+        assert!(laser[4][0] - laser[0][0] < 0.12 / 2.0);
+        // Continuous at the threshold.
+        let at = |d: f32| compress_gamut([1.0 - d, 0.0, 1.0])[0];
+        assert!((at(0.8999) - at(0.9001)).abs() < 1e-3);
     }
 
     #[test]
