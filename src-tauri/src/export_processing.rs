@@ -848,6 +848,11 @@ fn plan_export_paths(
         .collect()
 }
 
+/// Memory one photo's export can take at its peak (full size, 33 MP RAW).
+const EXPORT_GB_PER_PHOTO: f64 = 7.0;
+/// Photos exported at once, at most.
+const MAX_PARALLEL_EXPORTS: usize = 6;
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn export_images(
@@ -881,12 +886,20 @@ pub async fn export_images(
 
     let available_ram_gb = sys.available_memory() as f64 / 1024.0 / 1024.0 / 1024.0;
 
-    let ram_based_limit = (available_ram_gb / 2.5).floor() as usize;
+    // Measured 14 December 2026 on a 33 MP Sony RAW through the colour
+    // engine: one export peaks at 4.9 GB at 2000 px and 8.3 GB at full size.
+    // The 2.5 GB this assumed was the original engine's; at 16 at once a
+    // batch asked for 64-130 GB on a 48 GB Mac, and the app was killed
+    // mid-export. Each render already spreads over about four cores, so
+    // more than six at once gains little.
+    let ram_based_limit = (available_ram_gb / EXPORT_GB_PER_PHOTO).floor() as usize;
 
     let num_threads = if paths.len() == 1 {
         1
     } else {
-        available_cores.min(ram_based_limit).clamp(1, 16)
+        available_cores
+            .min(ram_based_limit)
+            .clamp(1, MAX_PARALLEL_EXPORTS)
     };
 
     log::info!(
