@@ -238,6 +238,8 @@ export interface Adjustments {
   v3?: V3Controls;
   v3Pipeline?: import('./colorV3').V3PipelineIdentity;
   v3RawRecovery?: 'off' | 'neutral_green_v1';
+  /** The camera profile a RAW is developed through; 'classic' is the look before there were profiles. */
+  v3RawProfile?: string;
   /** Diagnostic source snapshot refreshed by the backend when saving. */
   v3Input?: Record<string, unknown>;
   transformDistortion: number;
@@ -630,6 +632,7 @@ export const INITIAL_ADJUSTMENTS: Adjustments = {
   masks: [],
   orientationSteps: 0,
   processVersion: 3,
+  v3RawProfile: 'adobe-color',
   rotation: 0,
   saturation: 0,
   sectionVisibility: {

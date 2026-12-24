@@ -49,6 +49,10 @@ pub struct Resolved {
     pub output: Option<PathBuf>,
     pub output_p3: Option<PathBuf>,
     pub recovery: super::raw::Recovery,
+    /// The camera profile a RAW is developed through.
+    pub profile: super::camera_profile::ProfileId,
+    /// The edit names that profile, rather than falling to the default.
+    pub profile_given: bool,
 }
 
 impl Identity {
@@ -103,6 +107,8 @@ pub fn resolve(state: &crate::AppState, edits: &Value) -> Result<Resolved> {
     let normalized = super::migration::normalize(edits)?;
     let edits = normalized.as_ref();
     let recovery = super::raw::Recovery::from_edits(edits)?;
+    let profile = super::camera_profile::ProfileId::from_edits(edits);
+    let profile_given = edits.get(super::camera_profile::KEY).is_some();
     ensure!(
         recovery != super::raw::Recovery::Off
             || edits["v3Pipeline"]["engine"].as_str() == Some(ENGINE_REVISION),
@@ -121,6 +127,8 @@ pub fn resolve(state: &crate::AppState, edits: &Value) -> Result<Resolved> {
                 .ok()
                 .and_then(|p| p.clone()),
             recovery,
+            profile,
+            profile_given,
         });
     };
     let identity: Identity =
@@ -148,6 +156,8 @@ pub fn resolve(state: &crate::AppState, edits: &Value) -> Result<Resolved> {
         output: asset(&identity.output_transform)?,
         output_p3: asset(&identity.output_transform_p3)?,
         recovery,
+        profile,
+        profile_given,
     })
 }
 

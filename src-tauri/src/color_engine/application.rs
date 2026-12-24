@@ -27,6 +27,8 @@ struct SourceKey {
     input_digest: Option<String>,
     source_digest: String,
     recovery: super::raw::Recovery,
+    /// A RAW's camera profile; nothing for other photos.
+    profile: Option<super::camera_profile::ProfileId>,
     quality: Quality,
 }
 
@@ -298,10 +300,22 @@ pub struct V3Caches {
     /// Where the whole prepared picture's tones sit, for renders of part of
     /// it (the tone sliders adapt to the whole photo, not the part shown).
     tones: Mutex<Option<(std::sync::Weak<HalfImage>, super::plan::PhotoTones)>>,
+    /// The RAW last developed for the editor, and through which profile:
+    /// what its patches must be made from.
+    shown: Mutex<Option<(PathBuf, super::camera_profile::ProfileId)>>,
 }
 
 impl V3Caches {
     const SUMMARIES: usize = 64;
+
+    fn shown_profile(&self, path: &Path) -> Option<super::camera_profile::ProfileId> {
+        self.shown
+            .lock()
+            .ok()?
+            .as_ref()
+            .filter(|(p, _)| p == path)
+            .map(|(_, profile)| profile.clone())
+    }
 
     /// A set of its own for a side job on `path` (an export, a thumbnail, a
     /// size estimate), so it never waits on the editor's caches or pushes
@@ -636,12 +650,16 @@ fn captured_input(pair: &super::identity::Resolved) -> Result<Option<super::cube
 /// development (RCD demosaic, calibration, its Lightroom default look),
 /// linear in the source's primaries. Tools that make patches (heal, fill,
 /// sky) must work from this, because v3 composites their pixels onto it:
-/// patches made from any other development would not match the photo.
+/// patches made from any other development would not match the photo. So it
+/// is the development the photo was last shown in: its edit's profile.
 pub fn decoded_source(state: &AppState, path: &str) -> Result<Arc<DecodedFrame>> {
     // Patches are made at full size: never from a cloud photo's preview.
     let (source, _) = crate::file_management::parse_virtual_path(path);
     let _original = crate::smart_preview::need_original(&source);
-    let pair = super::identity::resolve(state, &serde_json::json!({}))?;
+    let mut pair = super::identity::resolve(state, &serde_json::json!({}))?;
+    if let Some(profile) = state.v3.shown_profile(&source) {
+        pair.profile = profile;
+    }
     source_for(&state.v3, path, &pair, Quality::Full)
 }
 
@@ -701,6 +719,7 @@ fn locate(path: &Path, pair: &super::identity::Resolved, quality: Quality) -> Re
             input_digest: input.as_ref().map(|c| c.digest()),
             source_digest,
             recovery: pair.recovery,
+            profile: crate::formats::is_raw_file(path).then(|| pair.profile.clone()),
             quality,
         },
         bytes,
@@ -754,6 +773,13 @@ fn source_for_cancellable(
         stands_in,
         input,
     } = locate(&path, pair, quality)?;
+    if quality == Quality::Full
+        && pair.profile_given
+        && let Some(profile) = &key.profile
+        && let Ok(mut shown) = caches.shown.lock()
+    {
+        *shown = Some((path.clone(), profile.clone()));
+    }
     // The lock is held only to look, never while decoding: a decode takes
     // hundreds of milliseconds and must not block another render. A
     // thumbnail takes the full development when it is there already (the
@@ -836,14 +862,38 @@ fn source_for_cancellable(
         }
     };
     pair.recovery.apply(&mut frame);
-    // A RAW opens as Lightroom's default rendering shows it (raw_look.rs);
-    // a rendered photograph already does.
+    // A RAW opens through its camera's profile, as Lightroom opens it
+    // (camera_profile.rs); a rendered photograph has its look already. One
+    // that cannot (edited before there were profiles, a camera without one,
+    // no captured transforms to show its picture by) gets the classic look.
     if is_raw {
-        super::raw_look::apply(&mut frame.pixels);
-        frame
-            .provenance
-            .interpretation
-            .push_str(" + raw_look_lightroom_default_1");
+        let profiled = match (&input, &pair.output) {
+            _ if pair.profile.is_classic() => false,
+            (Some(captured), Some(_)) => {
+                match super::camera_profile::apply(&mut frame, &pair.profile, captured) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::warn!(
+                            "{}: opened with the classic look, not profile {}: {e:#}",
+                            path.display(),
+                            pair.profile.as_str()
+                        );
+                        frame.provenance.warnings.push(format!(
+                            "Shown with the classic look: its camera profile could not be used ({e:#})."
+                        ));
+                        false
+                    }
+                }
+            }
+            _ => false,
+        };
+        if !profiled {
+            super::raw_look::apply(&mut frame.pixels);
+            frame
+                .provenance
+                .interpretation
+                .push_str(" + raw_look_lightroom_default_1");
+        }
     }
     // A captured input transform turns a rendered photograph into scene data,
     // undoing whatever rendering it already carries, exactly as Resolve does
@@ -1914,7 +1964,11 @@ fn sampling_image(
     source.modified.hash(&mut hasher);
     source.source_digest.hash(&mut hasher);
     source.input_digest.hash(&mut hasher);
-    format!("{:?} {:?}", source.recovery, source.quality).hash(&mut hasher);
+    format!(
+        "{:?} {:?} {:?}",
+        source.recovery, source.profile, source.quality
+    )
+    .hash(&mut hasher);
     for transform in [pair.input, pair.input_p3, pair.output] {
         transform
             .map(|p| super::cube::CubeLut::load(&p).map(|c| c.digest.clone()))
@@ -2467,7 +2521,14 @@ fn render(
             (blurs, whole_tones.unwrap_or(tones))
         })
     };
+    // A RAW on a camera profile keeps its colour when brightened, as in
+    // Lightroom. One on the classic look was edited with the paler Exposure,
+    // and keeps that.
+    let raw_exposure = crate::formats::is_raw_file(path) && !pair.profile.is_classic();
     let in_domain = |plan: &mut RenderPlan| {
+        if raw_exposure {
+            plan.set_exposure_colour(super::plan::RAW_EXPOSURE_COLOUR);
+        }
         if let Some((input, output)) = &domain {
             plan.set_shared_display_domain(input, output);
         }
@@ -3037,6 +3098,26 @@ pub async fn auto_color_v3(
 }
 
 /// Explicit adoption of this build, not an automatic migration on load/save.
+/// The profiles a RAW can be developed through, to offer in its panel.
+#[tauri::command]
+pub async fn raw_profiles(
+    path: String,
+    edits: Value,
+    app_handle: tauri::AppHandle,
+) -> Result<Vec<super::camera_profile::Choice>, String> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.state::<AppState>();
+        // The editor has it decoded: this only reads which camera it is.
+        let frame = source_with_edits(&state, &path, &edits).map_err(|e| format!("{e:#}"))?;
+        Ok(super::camera_profile::camera_of(&frame)
+            .map(|(make, model)| super::camera_profile::choices(&make, &model))
+            .unwrap_or_default())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn pin_color_v3(
     path: String,
@@ -3052,7 +3133,10 @@ pub async fn pin_color_v3(
         // Explicit UI adoption. Revision 2 preserves revision 1's default
         // pixels and adds a reversible RAW recovery choice. Keep its assets.
         pipeline.engine = super::identity::ENGINE_REVISION.into();
-        let pinned = serde_json::json!({"v3Pipeline":pipeline});
+        let mut pinned = serde_json::json!({"v3Pipeline":pipeline});
+        if let Some(profile) = edits.get(super::camera_profile::KEY) {
+            pinned[super::camera_profile::KEY] = profile.clone();
+        }
         let pair = super::identity::resolve(&state, &pinned).map_err(|e| format!("{e:#}"))?;
         let frame = source_for(&state.v3, &path, &pair, Quality::Full).map_err(|e| format!("{e:#}"))?;
         Ok(serde_json::json!({"pipeline":pipeline,"source":frame.color,"provenance":frame.provenance}))

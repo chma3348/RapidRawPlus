@@ -55,6 +55,10 @@ struct Header {
     profile_hash: Option<String>,
     /// The photo's ICC profile, when it carried one (base64).
     source_profile: Option<String>,
+    /// How a RAW's sensor was read: what a camera profile needs. Previews
+    /// made before profiles lack it and show the classic look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calibration: Option<serde_json::Value>,
     exif: Option<HashMap<String, String>>,
 }
 
@@ -340,6 +344,7 @@ pub struct Pending {
     interpretation: String,
     profile_hash: Option<String>,
     source_profile: Option<Vec<u8>>,
+    calibration: Option<serde_json::Value>,
 }
 
 /// Reduce `photo`'s decoded picture (before any highlight recovery or look:
@@ -367,6 +372,7 @@ pub fn prepare(photo: &Path, frame: &DecodedFrame) -> Pending {
         interpretation: frame.provenance.interpretation.clone(),
         profile_hash: frame.provenance.profile_hash.clone(),
         source_profile: frame.source_profile.clone(),
+        calibration: frame.provenance.calibration.clone(),
     }
 }
 
@@ -476,6 +482,7 @@ fn write_pending_with(
             .source_profile
             .as_ref()
             .map(|b| general_purpose::STANDARD.encode(b)),
+        calibration: p.calibration,
         exif,
     };
     let json = serde_json::to_vec(&header)?;
@@ -564,7 +571,7 @@ pub fn read_frame(photo: &Path) -> Result<Option<DecodedFrame>> {
             interpretation: header.interpretation + " (from its smart preview)",
             profile_hash: header.profile_hash,
             warnings: vec!["Shown from its smart preview: the photo is in the cloud.".into()],
-            calibration: None,
+            calibration: header.calibration,
         },
         source_profile: header
             .source_profile

@@ -38,6 +38,75 @@ import {
 
 const differs = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b);
 
+const CLASSIC_PROFILE = 'classic';
+/** Sony names its looks by two letters; Adobe's files keep them. */
+const SONY_LOOKS: Record<string, string> = {
+  BW: 'Black & White',
+  FL: 'Film',
+  IN: 'Instant',
+  NT: 'Neutral',
+  PT: 'Portrait',
+  SH: 'Soft High-key',
+  ST: 'Standard',
+  VV: 'Vivid',
+  VV2: 'Vivid 2',
+};
+
+/**
+ * The camera profile a RAW is developed through: Adobe's, or the camera's own
+ * looks, read from this computer's Lightroom. Nothing is shown for a camera
+ * without any.
+ */
+function RawProfile({ adjustments, setAdjustments }: { adjustments: any; setAdjustments: (fn: any) => void }) {
+  const { t } = useTranslation();
+  const path = useEditorStore((s) => s.selectedImage?.path);
+  const ready = useEditorStore((s) => s.selectedImage?.isReady) ?? false;
+  const [profiles, setProfiles] = useState<Array<{ id: string; name: string }>>([]);
+  const profile: string = adjustments.v3RawProfile ?? 'adobe-color';
+  useEffect(() => {
+    let current = true;
+    setProfiles([]);
+    if (path && ready) {
+      const edits = { v3RawProfile: useEditorStore.getState().adjustments.v3RawProfile };
+      invoke<Array<{ id: string; name: string }>>('raw_profiles', { path, edits })
+        .then((found) => current && setProfiles(found))
+        .catch((e) => console.warn('Could not list camera profiles:', e));
+    }
+    return () => {
+      current = false;
+    };
+  }, [path, ready]);
+  if (profiles.length === 0) return null;
+  const nameOf = ({ id, name }: { id: string; name: string }) => {
+    if (!id.startsWith('camera:')) return name;
+    const own = name.replace(/^Camera /, '');
+    return t('colorV3.cameraProfile', { defaultValue: 'Camera {{name}}', name: SONY_LOOKS[own] ?? own });
+  };
+  const options = [
+    ...profiles.map((p) => ({ label: nameOf(p), value: p.id })),
+    { label: t('colorV3.classicProfile', { defaultValue: 'Classic (earlier look)' }), value: CLASSIC_PROFILE },
+  ];
+  const patched = adjustments.aiPatches?.some((p: any) => p.patchData);
+  return (
+    <div>
+      <BasicGroupTitle>{t('colorV3.profile', { defaultValue: 'Profile' })}</BasicGroupTitle>
+      <Dropdown
+        options={options}
+        value={profile}
+        onChange={(v3RawProfile: string) => setAdjustments((prev: any) => ({ ...prev, v3RawProfile }))}
+      />
+      {patched && (
+        <p className="mt-2 text-xs text-text-secondary leading-relaxed">
+          {t('colorV3.profilePatches', {
+            defaultValue:
+              'Heals and fills keep the colours of the profile they were made in. Redo them if you change it.',
+          })}
+        </p>
+      )}
+    </div>
+  );
+}
+
 /**
  * RAW interpretation for this photo: highlight recovery, and keeping the
  * photo's look fixed if the colour engine is later updated.
@@ -76,13 +145,13 @@ function RawControls({ adjustments, setAdjustments }: { adjustments: any; setAdj
       <Switch
         label={t('colorV3.rawRecovery', { defaultValue: 'Neutralize clipped RAW highlights' })}
         checked={(adjustments.v3RawRecovery ?? 'neutral_green_v1') === 'neutral_green_v1'}
-        disabled={pending || !selectedImage}
+        disabled={pending || !selectedImage || (adjustments.v3RawProfile ?? 'adobe-color') !== CLASSIC_PROFILE}
         onChange={(checked: boolean) => void pin(checked)}
       />
       <p className="text-xs text-text-secondary leading-relaxed">
         {t('colorV3.rawRecoveryHelp', {
           defaultValue:
-            'RAW only. On by default. Turn off to use the unrecovered sensor colours; clipped detail is not restored. This does not change the Highlights slider.',
+            'Classic profile only: camera profiles handle clipped light themselves. On by default. Turn off to use the unrecovered sensor colours; clipped detail is not restored. This does not change the Highlights slider.',
         })}
       </p>
       {adjustments.v3Pipeline ? (
@@ -518,6 +587,7 @@ export default function ColorV3Controls({
             {t('colorV3.auto', { defaultValue: 'Auto' })}
           </button>
         )}
+        {showEffects && isRaw && <RawProfile adjustments={adjustments} setAdjustments={setAdjustments} />}
         {showEffects && (
           <div className="flex flex-col gap-1">
             <BasicGroupTitle>{t('colorV3.look', { defaultValue: 'Look' })}</BasicGroupTitle>
@@ -871,9 +941,17 @@ export default function ColorV3Controls({
     },
     raw: {
       title: t('colorV3.raw', { defaultValue: 'RAW' }),
-      modified: !!adjustments.v3Pipeline || adjustments.v3RawRecovery === 'off',
+      modified:
+        !!adjustments.v3Pipeline ||
+        adjustments.v3RawRecovery === 'off' ||
+        (isRaw && (adjustments.v3RawProfile ?? 'adobe-color') !== 'adobe-color'),
       available: showEffects && adjustments.processVersion === 3,
-      body: <RawControls adjustments={adjustments} setAdjustments={setAdjustments} />,
+      body: (
+        <div className="flex flex-col gap-3">
+          {isRaw && <RawProfile adjustments={adjustments} setAdjustments={setAdjustments} />}
+          <RawControls adjustments={adjustments} setAdjustments={setAdjustments} />
+        </div>
+      ),
     },
   };
 

@@ -1055,7 +1055,7 @@ async fn generate_all_community_previews(
         let mut processed_tiles: Vec<RgbImage> = Vec::new();
         let mut js_adjustments = preset.adjustments.clone();
         if let Some(obj) = js_adjustments.as_object_mut() {
-            for key in ["v3Pipeline", "v3Input", "v3RawRecovery"] {
+            for key in ["v3Pipeline", "v3Input", "v3RawRecovery", "v3RawProfile"] {
                 obj.remove(key);
             }
         }
@@ -1858,6 +1858,7 @@ pub fn run() {
                 // silent consequence of a file existing.
                 if let Ok(data_dir) = app.path().app_data_dir() {
                     *app.state::<AppState>().v3_asset_dir.lock().unwrap() = Some(data_dir.join("color-v3-assets"));
+                    crate::color_engine::camera_profile::keep_profiles_in(data_dir.join("camera-profiles"));
                     for (name, slot) in [
                         ("output-transform.cube", 0usize),
                         ("input-transform.cube", 1usize),
@@ -2085,6 +2086,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             color_engine::application::auto_color_v3,
             color_engine::application::pin_color_v3,
+            color_engine::application::raw_profiles,
             color_engine::selection::inspect_color_v3,
             apply_adjustments,
             release_zoom_caches,

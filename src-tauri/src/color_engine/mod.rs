@@ -2,6 +2,7 @@
 //! Explicit source interpretation, float DWG controls and fixed SDR sRGB output.
 //! Development-era edits adopt this engine; shared tone math is retained.
 pub mod application;
+pub mod camera_profile;
 pub mod config;
 pub mod contract;
 pub mod controls;

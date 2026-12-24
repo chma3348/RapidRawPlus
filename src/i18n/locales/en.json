@@ -2380,7 +2380,7 @@
     "rangeTitle": "Custom color ranges",
     "raw": "RAW",
     "rawRecovery": "Neutralize clipped RAW highlights",
-    "rawRecoveryHelp": "RAW only. On by default. Turn off to use the unrecovered sensor colours; clipped detail is not restored. This does not change the Highlights slider.",
+    "rawRecoveryHelp": "Classic profile only: camera profiles handle clipped light themselves. On by default. Turn off to use the unrecovered sensor colours; clipped detail is not restored. This does not change the Highlights slider.",
     "removeRange": "Remove selected range",
     "resetCurve": "Reset curve",
     "saturation": "Saturation",
@@ -2411,7 +2411,11 @@
     "moveSection": "Drag to move this section",
     "hiddenSections": "Hidden:",
     "showSection": "Show this section again",
-    "presence": "Presence"
+    "presence": "Presence",
+    "profile": "Profile",
+    "classicProfile": "Classic (earlier look)",
+    "cameraProfile": "Camera {{name}}",
+    "profilePatches": "Heals and fills keep the colours of the profile they were made in. Redo them if you change it."
   },
   "cull": {
     "title": "Cull",

@@ -66,6 +66,7 @@ fn thumbnail_renderer_digest() -> &'static [u8; 32] {
         hash.update(crate::color_engine::contract::REVISION.as_bytes());
         for source in [
             include_str!("color_engine/raw_look.rs"),
+            include_str!("color_engine/camera_profile.rs"),
             include_str!("color_engine/raw_look_table.rs"),
             include_str!("color_engine/rcd.rs"),
             include_str!("color_engine/config.rs"),
@@ -104,6 +105,7 @@ impl ThumbnailKeys {
         hash.update(THUMBNAIL_CACHE_SALT);
         hash.update(thumbnail_renderer_digest());
         hash.update(&thumbnail_width(settings).to_le_bytes());
+        hash.update(&[u8::from(crate::color_engine::camera_profile::installed())]);
         let transforms = [
             &state.input_transform,
             &state.input_transform_p3,

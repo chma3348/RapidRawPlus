@@ -53,6 +53,7 @@ impl<'a> IntoCowImage<'a> for &'a std::sync::Arc<DynamicImage> {
 pub struct ImageMetadata {
     pub version: u32,
     pub rating: u8,
+    #[serde(deserialize_with = "crate::color_engine::camera_profile::stamp")]
     pub adjustments: Value,
     #[serde(default)]
     pub tags: Option<Vec<String>>,

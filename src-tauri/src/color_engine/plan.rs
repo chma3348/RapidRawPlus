@@ -128,6 +128,11 @@ pub const ZONE_STYLE: [[f32; 4]; 4] = [
 /// (a mix toward luma of the Intermediate log values) for the first stop
 /// brightening and darkening, [up, down, 0, 0], held beyond one stop.
 pub const EXPOSURE_COLOUR: [f32; 4] = [-0.25, 0.1, 0.0, 0.0];
+/// The same for a RAW, whose colour Lightroom holds as it brightens: our gain
+/// on scene light alone pales it by a fifth. Measured on three RAWs at +1
+/// (docs/raw-look.md); `EXPOSURE_COLOUR`, a JPEG's, left them at 60% of
+/// Lightroom's saturation.
+pub const RAW_EXPOSURE_COLOUR: [f32; 4] = [0.3, -0.1, 0.0, 0.0];
 
 /// Where a photo's tones sit, on the tonal key, from its unedited picture:
 /// its median and its brightest (99th percentile). Lightroom's Highlights
@@ -577,6 +582,10 @@ impl RenderPlan {
             &std::sync::Arc::new(input.clone()),
             &std::sync::Arc::new(output.clone()),
         );
+    }
+
+    pub fn set_exposure_colour(&mut self, colour: [f32; 4]) {
+        self.parameters.exposure_colour = colour;
     }
 
     /// Reuse cached lattices; do not copy millions of entries per slider move.

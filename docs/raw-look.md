@@ -1,4 +1,55 @@
-# How a RAW opens: Lightroom's default look
+# How a RAW opens: its camera's own profile
+
+23 December 2026. A RAW opens through its camera's colour profile, as Lightroom opens it: Adobe Standard for the camera, then the Adobe Color look. The earlier fitted look is still there, as **Classic**, and is described from "Classic" down.
+
+## Why
+
+The classic look matched Lightroom's brightness and average colour, but not its hues. On a tungsten portrait, skin came out 7 degrees too yellow. A low sun's glow went salmon on its way to white, where Lightroom's goes gold. It knew each camera by one daylight matrix, and brightened all three channels by one gain.
+
+## What it does (color_engine/camera_profile.rs)
+
+Once per decode, on the sensor's white-balanced RGB:
+
+1. **Steady the colour** over 3x3 pixels, keeping each pixel's own brightness. The tables and curve bend, so noise pushed through them pixel by pixel does not average out: an ISO 12800 portrait came out 4 degrees redder and 8% paler. Red and blue are only read every other pixel, so no real colour detail is lost.
+2. **The camera's matrix**, blended between its tungsten and daylight measurements by the light the photo was taken in.
+3. **The profile's tables:** its hue and saturation map, its look table, then the chosen look's table.
+4. **The base curve**, on the largest and smallest channel, the middle one keeping its place between them. LightCraft's measurements of Camera Raw found this rule (its docs/default-tone.md). The curve itself is ours, fitted to Lightroom's exports.
+5. **Into sRGB:** a channel past the top stops there, so a red light stays red. One below zero is eased to just above it, sooner for blue lights, so stage lasers don't speckle.
+6. **Back through the captured input transform**, as a JPEG goes, so the output transform shows this picture instead of laying a second look over it.
+
+## Measured
+
+Against Lightroom's exports of seven unedited RAWs (Oklab x100, through the app's export path):
+
+| | Classic | Profile |
+|---|---|---|
+| colour difference | 0.72 | 0.55 |
+| portrait's hue error | +7.0 degrees | -1.0 |
+| sunset's hue error | +4.6 degrees | +1.8 |
+| lightness difference | 1.41 | 1.56 |
+
+- **The fit is fair:** left out of the curve's fit in turn, each photo misses by 0.88 in lightness and 0.38 in colour (on averaged pixels). Classic was fitted on these same photos, so its figures flatter it.
+- **Deep shadows** open slightly darker than Lightroom's: 3 L below L 10 on the darkest photo.
+- **Other cameras:** looked at, not measured, on a Fujifilm X-T100 and X-T30, a Nikon Z 6 and a Sony A7 III.
+- **Stage lights:** only simulated so far, from the values measured on 09965.
+
+## Exposure on a RAW
+
+Exposure paled every RAW: at +1, saturation was about 60% of Lightroom's. `EXPOSURE_COLOUR` takes a quarter of the colour away on the first stop. That is right for JPEGs (their best value too, of five tried), but the pooled fit applied it to RAWs. They have `RAW_EXPOSURE_COLOUR` now, which adds colour instead. The mean colour difference at +1 fell from 2.68 to 0.90 on three RAWs. Classic photos keep the old one.
+
+## Which photos get it
+
+- **The edit key is `v3RawProfile`:** `adobe-color` (the default), `adobe-portrait`, `adobe-neutral`, `adobe-standard`, `camera:<name>` for the camera's own looks, or `classic`.
+- **Saved edits don't change.** A sidecar with an edit and no key is read as `classic` (`camera_profile::stamp`). Unedited photos open with the default.
+- **It falls back to Classic** when the camera has no profile, Lightroom isn't installed, or the file has no camera calibration (merged DNGs, cloud previews made before this).
+
+## Where the profiles come from
+
+They are Adobe's, read from the person's own Lightroom or Camera Raw, and never shipped with the app. The ones a photo uses are copied to the app's data folder (`camera-profiles`), so its edit renders alike after Lightroom is updated or removed.
+
+RawTherapee skips Adobe's base curve for newer profiles (it looks for "Adobe Systems" in the copyright; they say "Adobe, Inc."), so its renders of those come out flat. Keep that in mind when comparing.
+
+# Classic: the fitted look
 
 1 October 2026. A RAW now opens as Lightroom's default rendering shows it (its Adobe
 Standard profile, sharpening and noise reduction at 0, as the reference
