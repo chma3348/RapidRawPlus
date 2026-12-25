@@ -55,7 +55,7 @@ export default function CropPanel() {
   const isStraightenActive = useEditorStore((s) => s.isStraightenActive);
   const activeOverlay = useEditorStore((s) => s.overlayMode);
   const setEditor = useEditorStore((s) => s.setEditor);
-  const { setAdjustments } = useEditorActions();
+  const { setAdjustments, applyWarp } = useEditorActions();
   const [customW, setCustomW] = useState('');
   const [customH, setCustomH] = useState('');
   const [isTransformModalOpen, setIsTransformModalOpen] = useState(false);
@@ -830,8 +830,7 @@ export default function CropPanel() {
         isOpen={isTransformModalOpen}
         onClose={() => setIsTransformModalOpen(false)}
         onApply={(newParams) => {
-          setAdjustments((prev: Adjustments) => ({
-            ...prev,
+          void applyWarp({
             transformDistortion: newParams.distortion,
             transformVertical: newParams.vertical,
             transformHorizontal: newParams.horizontal,
@@ -840,7 +839,7 @@ export default function CropPanel() {
             transformScale: newParams.scale,
             transformXOffset: newParams.x_offset,
             transformYOffset: newParams.y_offset,
-          }));
+          });
         }}
         currentAdjustments={adjustments}
       />
@@ -849,10 +848,7 @@ export default function CropPanel() {
         isOpen={isLensModalOpen}
         onClose={() => setIsLensModalOpen(false)}
         onApply={(newParams) => {
-          setAdjustments((prev: Adjustments) => ({
-            ...prev,
-            ...newParams,
-          }));
+          void applyWarp(newParams);
         }}
         currentAdjustments={adjustments}
         selectedImage={selectedImage}

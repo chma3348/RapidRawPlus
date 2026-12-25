@@ -23,12 +23,10 @@ use crate::cache_utils::GEOMETRY_KEYS;
 use crate::image_loader::composite_patches_on_image;
 use crate::image_processing::{apply_flip, apply_unwarp_geometry};
 use crate::mask_generation::{
-    AiPatchDefinition, MaskDefinition, SubMask, SubMaskMode, generate_mask_bitmap,
+    AiPatchDefinition, MaskDefinition, SubMask, SubMaskMode, generate_mask_bitmap, picture_for_fill,
 };
 use crate::model_registry::{TaskType, mask_subtype_filter, resolve_and_prepare};
-use crate::{
-    get_cached_full_warped_image, get_full_image_for_processing, resolve_warped_image_for_masks,
-};
+use crate::{get_cached_full_warped_image, get_full_image_for_processing};
 
 fn encode_to_base64_png(image: &GrayImage) -> Result<String, String> {
     let mut buf = Cursor::new(Vec::new());
@@ -4733,11 +4731,7 @@ pub async fn apply_clone_patch(
     let mut chosen_sources: Vec<serde_json::Value> = Vec::with_capacity(units.len());
 
     let full_def = build_def(sub_masks.clone());
-    let warped = resolve_warped_image_for_masks(
-        &state,
-        &current_adjustments,
-        std::slice::from_ref(&full_def),
-    );
+    let warped = picture_for_fill(&state, &path, &current_adjustments, &full_def);
 
     let is_linear = state
         .original_image
@@ -5015,10 +5009,11 @@ pub async fn invoke_generative_replace_with_mask_def(
         sub_masks,
     };
 
-    let warped_image = resolve_warped_image_for_masks(
+    let warped_image = picture_for_fill(
         &state,
+        &path,
         &current_adjustments,
-        std::slice::from_ref(&mask_def_for_generation),
+        &mask_def_for_generation,
     );
 
     let mask_bitmap = generate_mask_bitmap(
@@ -6247,10 +6242,11 @@ pub async fn invoke_spot_enhance_with_mask_def(
         sub_masks,
     };
 
-    let warped_image = resolve_warped_image_for_masks(
+    let warped_image = picture_for_fill(
         &state,
+        &path,
         &current_adjustments,
-        std::slice::from_ref(&mask_def_for_generation),
+        &mask_def_for_generation,
     );
 
     let mask_bitmap = generate_mask_bitmap(

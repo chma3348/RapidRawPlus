@@ -1100,7 +1100,13 @@ export default function Editor({ onBackToLibrary, onContextMenu, transformWrappe
         maskDef: strippedMaskDef,
         scale: renderSize.scale,
         width: Math.round(renderSize.width),
-        jsAdjustments: maskOverlayAdjustments(jsAdjustments),
+        path: useEditorStore.getState().selectedImage?.path ?? null,
+        jsAdjustments: maskOverlayAdjustments(
+          jsAdjustments,
+          maskDef.subMasks,
+          useEditorStore.getState().patchesSentToBackend,
+          'patchData' in maskDef || 'prompt' in maskDef,
+        ),
         matte: useEditorStore.getState().maskMatteView,
       });
 

@@ -1552,6 +1552,24 @@ impl Calm {
     }
 }
 
+impl Calm {
+    /// The colour of a click: the mean of a few pixels around it, so it is
+    /// the surface's, not one grain's of its noise.
+    fn around(&self, x: f32, y: f32) -> [f32; 3] {
+        let reach = (self.w.max(self.h) / 1200).max(1) as i32;
+        let (mut sum, mut n) = ([0f32; 3], 0f32);
+        for dy in -reach..=reach {
+            for dx in -reach..=reach {
+                let step = |v: f32, d: i32| v + d as f32 * self.cell as f32;
+                let p = self.at(step(x, dx), step(y, dy));
+                (0..3).for_each(|c| sum[c] += p[c]);
+                n += 1.0;
+            }
+        }
+        sum.map(|v| v / n)
+    }
+}
+
 /// What a colour or luminance mask reads the photo from.
 enum Reading<'a> {
     Pixels(&'a DynamicImage),
@@ -1564,6 +1582,14 @@ impl<'a> Reading<'a> {
             Self::Calm(Calm::of(image))
         } else {
             Self::Pixels(image)
+        }
+    }
+
+    /// The colour picked by a click there.
+    fn picked(&self, x: u32, y: u32) -> [f32; 3] {
+        match self {
+            Self::Pixels(_) => self.at(x as f32, y as f32),
+            Self::Calm(calm) => calm.around(x as f32 + 0.5, y as f32 + 0.5),
         }
     }
 
@@ -1650,7 +1676,7 @@ fn generate_color_bitmap(
         for (x, y, subtract) in pts {
             if let Some((sx, sy)) = clicked.pixel(x, y, source) {
                 refs.push(ColorRef {
-                    hsv: hsv_at(reading.at(sx as f32, sy as f32)),
+                    hsv: hsv_at(reading.picked(sx, sy)),
                     at: (sx, sy),
                     subtract,
                 });
@@ -2338,11 +2364,8 @@ fn generate_luminance_bitmap(
         .to_source(source)
         .pixel(params.target_x, params.target_y, source)?;
     let reading = Reading::of(params_value, warped);
-    let luma_at = |x: f32, y: f32| {
-        let p = reading.at(x, y);
-        0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]
-    };
-    let ref_luma = luma_at(target_x as f32, target_y as f32);
+    let luma_of = |p: [f32; 3]| 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+    let ref_luma = luma_of(reading.picked(target_x, target_y));
 
     let tolerance_val = (params.tolerance * 2.55).max(1.0);
     let map = photo
@@ -2356,7 +2379,7 @@ fn generate_luminance_bitmap(
         &map,
         source,
         |x, y| {
-            let dist = (luma_at(x, y) - ref_luma).abs();
+            let dist = (luma_of(reading.at(x, y)) - ref_luma).abs();
             if dist <= tolerance_val {
                 ((1.0 - dist / tolerance_val) * 255.0) as u8
             } else {
@@ -2654,8 +2677,9 @@ fn compose_mask_bitmap(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[tauri::command]
+#[tauri::command(async)]
 pub fn generate_mask_overlay(
+    path: Option<String>,
     mut mask_def: serde_json::Value,
     width: u32,
     height: u32,
@@ -2680,7 +2704,8 @@ pub fn generate_mask_overlay(
     let scaled_crop_offset = (crop_offset.0 * scale, crop_offset.1 * scale);
 
     let warped_image = js_adjustments.as_ref().and_then(|adj| {
-        resolve_warped_image_for_masks(&state, adj, std::slice::from_ref(&parsed_mask_def))
+        let masks = std::slice::from_ref(&parsed_mask_def);
+        picture_for_masks(&state, path.as_deref(), adj, masks)
     });
 
     // Placed on the photo as it is oriented now; without the photo's
@@ -2722,6 +2747,50 @@ pub fn generate_mask_overlay(
     } else {
         Ok("".to_string())
     }
+}
+
+/// The picture these masks select from, if any does: the one the render of
+/// `path` with these adjustments uses. Without the settings a render has (a
+/// caller that sends only the geometry) or a GPU, the decoded photo, warped.
+pub fn picture_for_masks(
+    state: &tauri::State<AppState>,
+    path: Option<&str>,
+    adjustments: &Value,
+    masks: &[MaskDefinition],
+) -> Option<Arc<DynamicImage>> {
+    if !masks.iter().any(|m| m.requires_warped_image()) {
+        return None;
+    }
+    let context = state.gpu_context.lock().unwrap().clone();
+    if let (Some(path), Some(context)) = (path, context)
+        && adjustments.get("processVersion").is_some()
+    {
+        match crate::color_engine::application::picture_for_masks(
+            &context,
+            state,
+            path,
+            adjustments,
+        ) {
+            Ok(picture) => return Some(picture),
+            Err(e) => log::warn!("Mask picture: {e:#}"),
+        }
+    }
+    resolve_warped_image_for_masks(state, adjustments, masks)
+}
+
+/// `picture_for_masks` for a fill: without the fills, its own among them.
+pub fn picture_for_fill(
+    state: &tauri::State<AppState>,
+    path: &str,
+    adjustments: &Value,
+    mask: &MaskDefinition,
+) -> Option<Arc<DynamicImage>> {
+    if !mask.requires_warped_image() {
+        return None;
+    }
+    let mut unfilled = adjustments.clone();
+    unfilled["aiPatches"] = serde_json::json!([]);
+    picture_for_masks(state, Some(path), &unfilled, std::slice::from_ref(mask))
 }
 
 pub fn resolve_warped_image_for_masks(

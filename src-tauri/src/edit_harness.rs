@@ -170,8 +170,15 @@ pub fn mask_bitmap(
     } else {
         (w, h)
     };
-    let warped = crate::mask_generation::resolve_warped_image_for_masks(
+    let path = state
+        .original_image
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|l| l.path.clone());
+    let warped = crate::mask_generation::picture_for_masks(
         &state,
+        path.as_deref(),
         edits,
         std::slice::from_ref(mask),
     );

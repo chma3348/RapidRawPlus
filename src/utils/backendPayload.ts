@@ -140,14 +140,32 @@ const WARP_KEYS = [
   'lensVignetteEnabled',
 ] as const;
 
+/** Masks that select by what the photo looks like. */
+const SAMPLING_TYPES = ['color', 'luminance', 'clipped'];
+
+/** Settings such a mask does not depend on (application.rs NOT_SAMPLED). */
+const NOT_SAMPLED = ['v3', 'masks', 'lutPath', 'lutData', 'lutName', 'lutSize'];
+
 /**
- * What the mask overlay reads from the adjustments: only the warp of the
- * picture colour, luminance and clipped masks sample (generate_mask_overlay
- * → get_cached_full_warped_image). The flat-field correction is part of that
- * warp, so it goes too when there is one; without one this is exactly what
- * the AI tools send, and the backend's one cached warped picture serves both.
+ * What the mask overlay reads from the adjustments. A colour, luminance or
+ * clipped mask selects from the picture before grading, which the backend
+ * makes once from the rest of the settings, for the render and the overlay
+ * alike: so they must be the render's, or the red would show an area the
+ * edit does not change. A fill (`fill`) selects from the photo without its
+ * fills. Any other mask needs only the warp.
  */
-export function maskOverlayAdjustments(adjustments: Adjustments): Record<string, unknown> {
+export function maskOverlayAdjustments(
+  adjustments: Adjustments,
+  subMasks: Array<{ type?: string }> | undefined,
+  sent: SentPatches,
+  fill: boolean,
+): Record<string, unknown> {
+  if (subMasks?.some((sm) => SAMPLING_TYPES.includes(sm.type ?? ''))) {
+    const bare = { ...adjustments, masks: [], ...(fill ? { aiPatches: [] } : {}) };
+    const all: Record<string, unknown> = { ...blankSentData(bare, sent).payload };
+    for (const key of NOT_SAMPLED) delete all[key];
+    return all;
+  }
   const out: Record<string, unknown> = {};
   for (const key of WARP_KEYS) out[key] = (adjustments as unknown as Record<string, unknown>)[key];
   if (adjustments.flatFieldProfile) {

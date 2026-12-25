@@ -20,7 +20,7 @@ import {
 import { Invokes } from '../components/ui/AppProperties';
 import { globalImageCache } from '../utils/ImageLRUCache';
 import { syncFillAdjustmentMasks } from '../utils/fillAdjustmentMasks';
-import { carryShapes, turnPhoto } from '../utils/orientation';
+import { carryShapes, carryThroughWarp, turnPhoto } from '../utils/orientation';
 
 export const debouncedSetHistory = debounce((newAdj: Adjustments) => {
   useEditorStore.getState().pushHistory(newAdj);
@@ -59,6 +59,27 @@ export function useEditorActions() {
     (degrees: number) => {
       const { selectedImage } = useEditorStore.getState();
       setAdjustments((prev) => turnPhoto(prev, degrees > 0, selectedImage));
+    },
+    [setAdjustments],
+  );
+
+  /** Applies Transform or lens correction settings. */
+  const applyWarp = useCallback(
+    async (change: Partial<Adjustments>) => {
+      const { selectedImage, adjustments } = useEditorStore.getState();
+      try {
+        const carried = await carryThroughWarp(adjustments, change, selectedImage);
+        // Another photo was opened, or this one edited, while masks moved.
+        const now = useEditorStore.getState();
+        if (now.selectedImage?.path !== selectedImage?.path) return;
+        const { masks, aiPatches } = carried;
+        const untouched =
+          now.adjustments.masks === adjustments.masks && now.adjustments.aiPatches === adjustments.aiPatches;
+        setAdjustments((prev) => ({ ...prev, ...change, ...(untouched ? { masks, aiPatches } : {}) }));
+      } catch (err) {
+        console.error('Masks could not follow the photo:', err);
+        setAdjustments((prev) => ({ ...prev, ...change }));
+      }
     },
     [setAdjustments],
   );
@@ -339,6 +360,7 @@ export function useEditorActions() {
   return {
     setAdjustments,
     handleRotate,
+    applyWarp,
     handleAutoAdjustments,
     handleLutSelect,
     setLutPreviewOverride,

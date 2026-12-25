@@ -290,6 +290,9 @@ pub struct V3Caches {
     pub detail: Mutex<Slots<DetailCache>>,
     pub neighbourhood: Mutex<Slots<NeighbourhoodCache>>,
     pub sampling: Mutex<Option<(u64, Arc<DynamicImage>)>>,
+    /// Held while that picture is made, so the highlight and the render that
+    /// both want it when a mask is drawn make it once.
+    sampling_made: Mutex<()>,
     pub masks: Mutex<std::collections::HashMap<u64, Arc<image::GrayImage>>>,
     /// The photograph's own colour noise (detail::photo_colour_noise),
     /// measured once so every render of it, preview, zoomed region or
@@ -354,6 +357,7 @@ impl V3Caches {
         Self {
             source: Mutex::new(Sources(frames)),
             sampling: Mutex::new(sampling),
+            sampling_made: Mutex::new(()),
             noise: Mutex::new(noise),
             ..Self::default()
         }
@@ -2026,6 +2030,38 @@ fn sampling_edits(edits: &Value) -> Value {
     neutral
 }
 
+fn patches_key(edits: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for patch in super::patches::visible(edits) {
+        super::patches::content_identity(patch).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// What the colour, luminance and clipped masks of a render with these edits
+/// sample, for the editor's highlight and for fills selected that way: the
+/// very picture, so what is shown is what is changed.
+pub fn picture_for_masks(
+    context: &GpuContext,
+    state: &AppState,
+    path: &str,
+    edits: &Value,
+) -> Result<Arc<DynamicImage>> {
+    let normalized = super::migration::normalize(edits)?;
+    let edits = normalized.as_ref();
+    sampling_image(
+        context,
+        state,
+        &state.v3,
+        Quality::Full,
+        path,
+        edits,
+        patches_key(edits),
+    )
+    .map(|(_, image)| image)
+}
+
 /// What a colour, luminance or clipped range mask samples: the picture as it
 /// stands before grading, in the warped source's frame, at full resolution.
 #[allow(clippy::too_many_arguments)]
@@ -2074,11 +2110,17 @@ fn sampling_image(
             .hash(&mut hasher);
     }
     let key = hasher.finish();
-    if let Ok(cache) = caches.sampling.lock()
-        && let Some((cached, image)) = cache.as_ref()
-        && *cached == key
-    {
-        return Ok((key, image.clone()));
+    let made = || {
+        let cache = caches.sampling.lock().ok()?;
+        let (cached, image) = cache.as_ref()?;
+        (*cached == key).then(|| (key, image.clone()))
+    };
+    if let Some(found) = made() {
+        return Ok(found);
+    }
+    let _making = caches.sampling_made.lock();
+    if let Some(found) = made() {
+        return Ok(found);
     }
     // Neutral: the same engine, the same transforms, no controls.
     // The sampling render goes through the same prepared-image cache as the
@@ -2474,14 +2516,7 @@ fn render(
     // Patches are part of what the prepared image *is*, so they belong in its
     // key. Without this, hiding a patch would leave the old composite on
     // screen until some unrelated edit happened to invalidate the cache.
-    let patches = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for patch in super::patches::visible(edits) {
-            super::patches::content_identity(patch).hash(&mut hasher);
-        }
-        hasher.finish()
-    };
+    let patches = patches_key(edits);
     let same = |p: &PreparedCache| {
         Arc::ptr_eq(&p.source, &source)
             && p.transform == transform

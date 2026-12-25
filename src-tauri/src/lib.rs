@@ -71,6 +71,7 @@ mod tagging_utils;
 pub mod versions;
 pub mod video;
 pub mod video_server;
+pub mod warp_map;
 pub mod watcher;
 pub mod white_balance;
 mod window_customizer;
@@ -111,7 +112,6 @@ use crate::image_processing::{
     apply_geometry_warp, get_or_init_gpu_context, render_adjustments_for_empty,
     warp_image_geometry,
 };
-use crate::mask_generation::resolve_warped_image_for_masks;
 use crate::window_customizer::PinchZoomDisablePlugin;
 pub use adjustment_utils::*;
 pub use android_integration::*;
@@ -2143,6 +2143,7 @@ pub fn run() {
             ai_commands::respot_enhance,
             ai_commands::reblend_replacement,
             ai_commands::apply_clone_patch,
+            warp_map::carry_through_warp,
             ai_commands::list_managed_luts,
             merge_discovery::discover_merge_candidates,
             flat_field::create_flat_profile,
