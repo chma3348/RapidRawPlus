@@ -245,8 +245,7 @@ function V3LookSection({
           onChange={(path: string) => {
             const preset = simulations.find((p) => p.path === path);
             if (!preset) return;
-            handleLutSelect(preset.path);
-            setAdjustments((prev: any) => ({ ...prev, lutInputSpace: preset.inputSpace }));
+            handleLutSelect(preset.path, preset.inputSpace);
           }}
         />
       )}
@@ -333,8 +332,7 @@ function BasicLook({
           }
           const preset = simulations.find((p) => p.path === path);
           if (!preset) return;
-          handleLutSelect(preset.path);
-          setAdjustments((prev: any) => ({ ...prev, lutInputSpace: preset.inputSpace }));
+          handleLutSelect(preset.path, preset.inputSpace);
         }}
       />
       {adjustments.lutPath && (

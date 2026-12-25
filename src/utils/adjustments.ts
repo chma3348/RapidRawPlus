@@ -941,7 +941,33 @@ export const COPYABLE_ADJUSTMENT_KEYS: string[] = [
     .flat()
     .flatMap((group) => group.keys),
   'v3',
+  'lutInputSpace',
+  'lutSimExposure',
 ];
+
+/**
+ * A LUT goes with how it is read: a film simulation taken for an ordinary
+ * LUT, or the other way round, gives wrong colours. So wherever a LUT is
+ * copied, pasted or kept in a preset, these go too, defaults included.
+ */
+export function withLutReading<T extends object>(settings: T, from: Partial<Adjustments>): T {
+  if (!('lutPath' in settings)) return settings;
+  return {
+    ...settings,
+    lutInputSpace: from.lutInputSpace ?? INITIAL_ADJUSTMENTS.lutInputSpace,
+    lutSimExposure: from.lutSimExposure ?? INITIAL_ADJUSTMENTS.lutSimExposure,
+  };
+}
+
+/**
+ * How a LUT just chosen is read, when its maker does not say: as the last
+ * one was if it comes from the same folder, and as an ordinary one if not.
+ */
+export function lutReadingFor(path: string, current: Partial<Adjustments>) {
+  const folder = (p: string) => p.slice(0, Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\')));
+  const alike = !!current.lutPath && folder(current.lutPath) === folder(path);
+  return (alike && current.lutInputSpace) || 'display';
+}
 
 /**
  * Which paste choice (a key in ADJUSTMENT_GROUPS) carries each of v3's own

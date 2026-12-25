@@ -99,6 +99,10 @@ export function useTauriListeners({
           toast.warn(event.payload, { autoClose: 12000 });
         }
       }),
+      // Every slider tick fails alike: one message, not one a tick.
+      listen('preview-failed', (event: any) => {
+        if (isEffectActive) toast.error(String(event.payload), { toastId: 'preview-failed' });
+      }),
       listen('preview-update-uncropped', (event: any) => {
         if (isEffectActive) useEditorStore.getState().setEditor({ uncroppedAdjustedPreviewUrl: event.payload });
       }),

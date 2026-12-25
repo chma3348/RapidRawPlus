@@ -580,6 +580,9 @@ fn start_preview_worker(app_handle: tauri::AppHandle) {
                 }
                 Err(e) => {
                     log::error!("Preview worker error: {}", e);
+                    // Said on screen too: otherwise the sliders just stop
+                    // doing anything.
+                    let _ = app_handle.emit("preview-failed", e);
                 }
             }
         }

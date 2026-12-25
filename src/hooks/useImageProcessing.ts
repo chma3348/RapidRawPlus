@@ -5,7 +5,7 @@ import { adjustmentsUnsaved, rememberSavedAdjustments, useEditorStore } from '..
 import { useUIStore } from '../store/useUIStore';
 import { useSettingsStore } from '../store/useSettingsStore';
 import { useLibraryStore } from '../store/useLibraryStore';
-import { Adjustments, COPYABLE_ADJUSTMENT_KEYS, changedV3, v3ForPaste } from '../utils/adjustments';
+import { Adjustments, COPYABLE_ADJUSTMENT_KEYS, changedV3, v3ForPaste, withLutReading } from '../utils/adjustments';
 import { Invokes, Panel } from '../components/ui/AppProperties';
 import { debouncedSave } from './useEditorActions';
 import { globalImageCache } from '../utils/ImageLRUCache';
@@ -676,7 +676,7 @@ export function useImageProcessing(
         if (otherPaths.length > 0) {
           const prev = prevAdjustmentsRef.current;
           if (prev && prev.path === selectedImage.path) {
-            const delta: Partial<Adjustments> = {};
+            let delta: Partial<Adjustments> = {};
             const includedKeys = appSettings?.copyPasteSettings?.includedAdjustments || COPYABLE_ADJUSTMENT_KEYS;
             for (const key of Object.keys(adjustments) as Array<keyof Adjustments>) {
               // v3's settings go part by part, below.
@@ -687,6 +687,12 @@ export function useImageProcessing(
                 }
               }
             }
+            // A LUT with how it is read, also when only that changed.
+            const reread =
+              adjustments.lutInputSpace !== prev.adjustments.lutInputSpace ||
+              adjustments.lutSimExposure !== prev.adjustments.lutSimExposure;
+            if (reread && includedKeys.includes('lutPath')) delta.lutPath = adjustments.lutPath;
+            delta = withLutReading(delta, adjustments);
             // Only the v3 settings just changed, and only those the paste choices cover.
             const v3 = v3ForPaste(changedV3(prev.adjustments.v3, adjustments.v3), includedKeys, false);
             if (v3) (delta as Record<string, unknown>).v3 = v3;

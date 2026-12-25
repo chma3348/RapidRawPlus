@@ -1,7 +1,13 @@
 import { useState, useEffect, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import debounce from 'lodash.debounce';
-import { Adjustments, COPYABLE_ADJUSTMENT_KEYS, ADJUSTMENT_GROUPS, INITIAL_ADJUSTMENTS } from '../utils/adjustments';
+import {
+  Adjustments,
+  COPYABLE_ADJUSTMENT_KEYS,
+  ADJUSTMENT_GROUPS,
+  INITIAL_ADJUSTMENTS,
+  withLutReading,
+} from '../utils/adjustments';
 import { Folder, Invokes, Preset } from '../components/ui/AppProperties';
 
 export enum PresetListType {
@@ -84,7 +90,7 @@ export function usePresets(currentAdjustments: Adjustments) {
     }
 
     const newPresetData: Preset = {
-      adjustments: presetAdjustments,
+      adjustments: withLutReading(presetAdjustments, currentAdjustments),
       id: crypto.randomUUID(),
       name,
       includeMasks,
@@ -226,6 +232,8 @@ export function usePresets(currentAdjustments: Adjustments) {
       }
     }
 
+    newAdjustments = withLutReading(newAdjustments, existingPreset.adjustments);
+
     if (!includeMasks) {
       for (const k of MASK_KEYS) delete newAdjustments[k];
     }
@@ -307,7 +315,7 @@ export function usePresets(currentAdjustments: Adjustments) {
       false;
     const presetType = existingPreset.presetType || 'style';
 
-    const presetAdjustments: Record<string, any> = {};
+    let presetAdjustments: Record<string, any> = {};
 
     for (const key of COPYABLE_ADJUSTMENT_KEYS) {
       if (!includeMasks && MASK_KEYS.includes(key)) continue;
@@ -326,6 +334,8 @@ export function usePresets(currentAdjustments: Adjustments) {
         }
       }
     }
+
+    presetAdjustments = withLutReading(presetAdjustments, currentAdjustments);
 
     let updatedPreset: Preset | null = null;
     const updatedPresets = presets.map((item: UserPreset) => {

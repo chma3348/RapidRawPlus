@@ -1125,7 +1125,12 @@ fn look(state: &AppState, edits: &Value) -> Result<Option<Look>> {
         .ok()
         .and_then(|c| c.get(path).cloned());
     let lut = if strict_cube {
-        let cube = super::cube::CubeLut::load(std::path::Path::new(path))?;
+        let cube = super::cube::CubeLut::load(std::path::Path::new(path)).with_context(|| {
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map_or(path.into(), |n| n.to_string_lossy());
+            format!("Could not read this photo's LUT, {name}. Reconnect the drive it is on, or choose another")
+        })?;
         // Converted once per cube version, not per render.
         Arc::new(crate::lut_processing::Lut {
             size: cube.size,

@@ -16,6 +16,8 @@ import {
   settleAiPatches,
   v3ForPaste,
   mergePastedV3,
+  lutReadingFor,
+  withLutReading,
 } from '../utils/adjustments';
 import { Invokes } from '../components/ui/AppProperties';
 import { globalImageCache } from '../utils/ImageLRUCache';
@@ -109,7 +111,7 @@ export function useEditorActions() {
   }, [setAdjustments]);
 
   const handleLutSelect = useCallback(
-    async (path: string) => {
+    async (path: string, inputSpace?: Adjustments['lutInputSpace']) => {
       const isAndroid = useSettingsStore.getState().osPlatform === 'android';
       try {
         const result: { size: number } = await invoke('load_and_parse_lut', { path });
@@ -122,6 +124,7 @@ export function useEditorActions() {
           lutName: name,
           lutSize: result.size,
           lutIntensity: 100,
+          lutInputSpace: inputSpace ?? lutReadingFor(path, prev),
           sectionVisibility: { ...(prev.sectionVisibility || INITIAL_ADJUSTMENTS.sectionVisibility), effects: true },
         }));
       } catch (err) {
@@ -142,6 +145,7 @@ export function useEditorActions() {
             lutPath: path,
             lutName: name,
             lutIntensity: state.adjustments.lutIntensity,
+            lutInputSpace: lutReadingFor(path, state.adjustments),
           },
         };
       });
@@ -226,7 +230,7 @@ export function useEditorActions() {
       if (!copiedAdjustments || !appSettings?.copyPasteSettings) return;
 
       const { mode, includedAdjustments } = appSettings.copyPasteSettings;
-      const adjustmentsToApply: Partial<Adjustments> = {};
+      let adjustmentsToApply: Partial<Adjustments> = {};
 
       for (const key of includedAdjustments) {
         // Persisted copy settings may predate the photo-owned field exclusion.
@@ -244,6 +248,8 @@ export function useEditorActions() {
           }
         }
       }
+
+      adjustmentsToApply = withLutReading(adjustmentsToApply, copiedAdjustments);
 
       // The new engine's settings that the chosen groups cover (Warmth with
       // White balance, its sharpening with Sharpness…), merged into each

@@ -16,7 +16,7 @@ interface EffectsPanelProps {
   adjustments: Adjustments;
   isForMask: boolean;
   setAdjustments(adjustments: Partial<Adjustments>): any;
-  handleLutSelect(path: string): void;
+  handleLutSelect(path: string, inputSpace?: Adjustments['lutInputSpace']): void;
   onLutHover?: (path: string | null) => void;
   appSettings: AppSettings | null;
   onDragStateChange?: (isDragging: boolean) => void;
@@ -45,11 +45,7 @@ export default function EffectsPanel({
   const handlePresetSelect = (path: string) => {
     const preset = lutPresets.find((p) => p.path === path);
     if (!preset) return;
-    handleLutSelect(preset.path);
-    setAdjustments((prev: Partial<Adjustments>) => ({
-      ...prev,
-      lutInputSpace: preset.inputSpace,
-    }));
+    handleLutSelect(preset.path, preset.inputSpace);
   };
 
   const handleAdjustmentChange = (key: string, value: string) => {

@@ -406,8 +406,7 @@ export default function PresetsPanel({ onNavigateToCommunity }: PresetsPanelProp
   }, []);
 
   const applyFilmSim = (sim: any) => {
-    handleLutSelect(sim.path);
-    setAdjustments((prev: any) => ({ ...prev, lutInputSpace: sim.inputSpace }));
+    handleLutSelect(sim.path, sim.inputSpace);
   };
 
   const clearFilmSim = () => {
