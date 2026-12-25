@@ -70,6 +70,12 @@ pub struct MaskDefinition {
 }
 
 impl MaskDefinition {
+    /// Made since masks were steadied, so free of what older ones must keep
+    /// to look as they were saved.
+    pub fn is_steady(&self) -> bool {
+        self.sub_masks.iter().any(|sm| is_steady(&sm.parameters))
+    }
+
     pub fn requires_warped_image(&self) -> bool {
         self.sub_masks.iter().any(|sm| {
             sm.mask_type == "color" || sm.mask_type == "luminance" || sm.mask_type == "clipped"

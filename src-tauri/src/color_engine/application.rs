@@ -1675,6 +1675,16 @@ fn block_means(image: &image::Rgba32FImage, side: usize) -> Vec<[f32; 3]> {
         .collect()
 }
 
+/// The same light in other primaries.
+fn convert(image: &mut image::Rgba32FImage, from: Primaries, to: Primaries) {
+    use rayon::prelude::*;
+    let m = spaces::conversion(from, to).as_mat3();
+    image.as_mut().par_chunks_mut(4).for_each(|p| {
+        let v = m * glam::Vec3::new(p[0], p[1], p[2]);
+        p[..3].copy_from_slice(&v.to_array());
+    });
+}
+
 /// Where the whole prepared picture's tones sit (`PhotoTones`), from the
 /// stored values, for a render of only part of it: exactly what a render of
 /// the whole computes.
@@ -2789,10 +2799,8 @@ fn render(
         transfer: Transfer::Linear,
         reference: source.color.reference,
     };
-    let working_luminance = {
-        let y = super::spaces::rgb_to_xyz(Primaries::DavinciWideGamut).row(1);
-        [y.x as f32, y.y as f32, y.z as f32]
-    };
+    let [working_luminance, own_luminance] = [Primaries::DavinciWideGamut, source.color.primaries]
+        .map(|p| super::spaces::rgb_to_xyz(p).row(1).as_vec3().to_array());
     for mask in active {
         let local = controls_for(&mask.adjustments, true)?;
         // Vignette, grain and the lens effects describe the whole frame; a
@@ -2850,16 +2858,44 @@ fn render(
         // primaries it is measured in, so this does to the picture what the
         // global stage would: a full-coverage mask matches global detail.
         let detailed;
+        let mut haze = None;
         let input = if local.detail.is_neutral() && light_is_neutral {
             &working
         } else {
             let mut copy = working.clone();
             let noise = (local.detail.color_noise > 0.).then(|| photo_noise(caches, &source));
+            // In the photo's own channels, as the global stage is: haze is
+            // read channel by channel, and the working space's hold twice
+            // as much of it as a RAW's.
+            let own = mask.is_steady() && source.color.primaries != working_color.primaries;
+            if own {
+                convert(&mut copy, working_color.primaries, source.color.primaries);
+            }
+            if mask.is_steady() && local.detail.dehaze != 0. {
+                let seen = super::detail::airlight(copy.as_raw());
+                haze = Some(match light {
+                    // The whole photo's, moved as the edit moved it in the
+                    // part shown, so a crop does not change it.
+                    Some(light) => {
+                        let was = super::detail::airlight(float_pixels(&unedited).as_raw());
+                        std::array::from_fn(|c| light.airlight[c] * seen[c] / was[c].max(1e-6))
+                    }
+                    None => seen,
+                });
+            }
             let whole = super::detail::Whole {
                 noise,
-                airlight: None,
+                airlight: haze,
             };
-            super::detail::apply(&mut copy, &local.detail, working_luminance, scale, whole);
+            let luminance = if own {
+                own_luminance
+            } else {
+                working_luminance
+            };
+            super::detail::apply(&mut copy, &local.detail, luminance, scale, whole);
+            if own {
+                convert(&mut copy, source.color.primaries, working_color.primaries);
+            }
             // The working image is already exposed, so no further gain.
             super::optics::add_light(&mut copy, &local_light, 0., Primaries::DavinciWideGamut);
             detailed = copy;
@@ -2869,11 +2905,19 @@ fn render(
             input.clone()
         } else {
             let blurs = neighbourhood_for(&local.tone);
+            let adds_haze = local.detail.dehaze < 0.;
             let mut local_plan = plan(working_color.clone(), local, None, None)?;
             if let Some(w) = &window {
                 local_plan.set_region(w.ext.0, w.ext.1, canvas.0, canvas.1);
             }
             in_domain(&mut local_plan);
+            if let Some(haze) = haze.filter(|_| adds_haze) {
+                let working =
+                    spaces::conversion(source.color.primaries, Primaries::DavinciWideGamut)
+                        .as_mat3()
+                        * glam::Vec3::from_array(haze);
+                local_plan.set_haze(working.to_array());
+            }
             if let Some((blurs, tones)) = blurs {
                 local_plan.set_neighbourhood(blurs, tones);
             }
