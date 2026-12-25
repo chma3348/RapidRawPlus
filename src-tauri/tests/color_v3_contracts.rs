@@ -2498,28 +2498,15 @@ fn output_space_contracts() {
     );
 }
 
-/// A zoomed-in editor is sent only the region on screen, rendered on its own
-/// with the margin its filters need. It must be exactly that part of the
-/// whole picture rendered at the same size: tone controls (which read a
-/// neighbourhood and the whole photo's tones), every detail control (Dehaze
-/// both ways, which reads the whole photo's haze colour, and colour noise
-/// reduction, which reads its noise), vignette and grain (which read where
-/// the pixel is in the whole), masks, and whole-frame effects (which make it
-/// render the whole and cut the region out).
-#[test]
-fn a_zoomed_region_is_exactly_that_part_of_the_whole() {
-    use darkroom_index::color_engine::application::{render_for_output, render_region_for_output};
-    use serde_json::json;
-    let context = gpu();
-    let directory = tempfile::tempdir().unwrap();
-    let photo = directory.path().join("region.png");
+/// A picture with texture, edges and shading everywhere.
+fn busy_photo(photo: &std::path::Path, width: u32, height: u32) {
     let noise = |x: u32, y: u32, k: u32| {
         let mut h = x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0x85EB_CA6B) ^ k;
         h ^= h >> 15;
         h = h.wrapping_mul(0x2545_F491);
         ((h >> 8) & 0xff) as f32 / 255.0 - 0.5
     };
-    ImageBuffer::from_fn(3600, 2400, |x, y| {
+    ImageBuffer::from_fn(width, height, |x, y| {
         let (fx, fy) = (x as f32, y as f32);
         let base = 0.4
             + 0.25 * (fx / 61.0).sin() * (fy / 47.0).cos()
@@ -2534,16 +2521,21 @@ fn a_zoomed_region_is_exactly_that_part_of_the_whole() {
         };
         Rgba([c(1, 1.0), c(2, 0.85), c(3, 0.7), 255])
     })
-    .save(&photo)
+    .save(photo)
     .unwrap();
-    let path = photo.to_str().unwrap();
+}
+
+/// Edits that read around a pixel, or the whole picture, for the renders
+/// of a part.
+fn wide_reaching_edits() -> [(&'static str, serde_json::Value); 3] {
+    use serde_json::json;
     let mask = json!([{
         "id":"m","name":"m","visible":true,"invert":false,"opacity":100,
         "adjustments":{"exposure":0.5,"v3":{"detail":{"clarity":40,"color_noise":30}}},
         "subMasks":[{"id":"l","type":"linear","visible":true,"mode":"additive",
             "parameters":{"startX":0,"startY":0,"endX":3600,"endY":2400,"range":600}}]
     }]);
-    let cases = [
+    [
         (
             "tone, detail, vignette, grain and a mask",
             json!({"processVersion":3,"shadows":40,"highlights":-30,"contrast":20,"whites":10,
@@ -2562,8 +2554,56 @@ fn a_zoomed_region_is_exactly_that_part_of_the_whole() {
             json!({"processVersion":3,"v3":{"detail":{"sharpening":40},
                 "effects":{"glow_amount":60}},"masks":[]}),
         ),
-    ];
-    for (name, edits) in cases {
+    ]
+}
+
+/// A large export is rendered in bands, which nobody can tell.
+#[test]
+fn an_export_in_bands_is_exactly_the_whole() {
+    use darkroom_index::color_engine::application::{render_for_export, render_for_output};
+    let context = gpu();
+    let directory = tempfile::tempdir().unwrap();
+    let photo = directory.path().join("bands.png");
+    busy_photo(&photo, 4200, 6000);
+    let path = photo.to_str().unwrap();
+    for (name, edits) in wide_reaching_edits() {
+        let state = darkroom_index::AppState::default();
+        let whole = render_for_output(&context, &state, path, &edits, None).unwrap();
+        let export = render_for_export(&context, &state, path, &edits, whole.space).unwrap();
+        assert!(export.region.is_none(), "{name}");
+        assert_eq!(export.full_size, whole.full_size, "{name}");
+        assert_eq!(
+            export.encoded_srgb.dimensions(),
+            whole.encoded_srgb.dimensions()
+        );
+        let worst = export
+            .encoded_srgb
+            .as_raw()
+            .iter()
+            .zip(whole.encoded_srgb.as_raw())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(worst < 1.0 / 4096.0, "{name}: {worst}");
+    }
+}
+
+/// A zoomed-in editor is sent only the region on screen, rendered on its own
+/// with the margin its filters need. It must be exactly that part of the
+/// whole picture rendered at the same size: tone controls (which read a
+/// neighbourhood and the whole photo's tones), every detail control (Dehaze
+/// both ways, which reads the whole photo's haze colour, and colour noise
+/// reduction, which reads its noise), vignette and grain (which read where
+/// the pixel is in the whole), masks, and whole-frame effects (which make it
+/// render the whole and cut the region out).
+#[test]
+fn a_zoomed_region_is_exactly_that_part_of_the_whole() {
+    use darkroom_index::color_engine::application::{render_for_output, render_region_for_output};
+    let context = gpu();
+    let directory = tempfile::tempdir().unwrap();
+    let photo = directory.path().join("region.png");
+    busy_photo(&photo, 3600, 2400);
+    let path = photo.to_str().unwrap();
+    for (name, edits) in wide_reaching_edits() {
         for size in [None, Some(1800)] {
             let state = darkroom_index::AppState::default();
             let whole = render_for_output(&context, &state, path, &edits, size).unwrap();

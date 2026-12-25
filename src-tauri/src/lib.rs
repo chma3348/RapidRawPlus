@@ -422,15 +422,38 @@ fn release_memory(state: &AppState, critical: bool) -> usize {
     freed
 }
 
+/// Give back to the system the memory the allocator is holding for reuse:
+/// a render's pictures are hundreds of megabytes, and what they were in
+/// stays counted against the app (over 4 GB after an export) until then.
+#[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+pub fn return_free_memory() {
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // It does nothing on a thread that has not allocated yet.
+    drop(std::hint::black_box(Box::new(0u64)));
+    // SAFETY: mimalloc is the global allocator, and may be asked from any
+    // thread to let go of what nobody holds.
+    unsafe { mi_collect(true) }
+}
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+pub fn return_free_memory() {}
+
 /// macOS asks apps to give memory back before it starts closing them. While
 /// it reports memory pressure, let go of the editor's caches, which are all
-/// rebuilt on demand (`release_memory`).
+/// rebuilt on demand (`release_memory`). And whenever nothing is being
+/// rendered, hand back what the last renders have finished with.
 fn start_memory_watch(app_handle: tauri::AppHandle) {
     #[cfg(target_os = "macos")]
     std::thread::spawn(move || {
         let mut since_trim = u32::MAX;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
+            // Not while a slider moves: the next tick would only have to ask
+            // for it again.
+            if color_engine::application::resting() {
+                return_free_memory();
+            }
             let level = memory_pressure_level();
             if level < 2 {
                 since_trim = u32::MAX;
@@ -442,6 +465,7 @@ fn start_memory_watch(app_handle: tauri::AppHandle) {
                 since_trim = 0;
                 let critical = level >= 4;
                 let freed = release_memory(&app_handle.state::<AppState>(), critical);
+                return_free_memory();
                 // Said only when something went: pressure from other apps
                 // can last, and repeating that nothing was left to free is
                 // noise in the log.

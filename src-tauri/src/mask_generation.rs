@@ -310,86 +310,98 @@ impl Default for ParametricMaskParameters {
     }
 }
 
-fn grayscale_dilate(image: &GrayImage, k: u8) -> GrayImage {
-    let (width, height) = image.dimensions();
-    if width == 0 || height == 0 {
-        return image.clone();
+/// `filter` run over the mask on every core: in bands, each read with the
+/// `reach` rows the filter looks past its own, so the result is exactly what
+/// it gives for the whole.
+fn in_bands(
+    mask: &GrayImage,
+    reach: u32,
+    filter: impl Fn(&GrayImage) -> GrayImage + Sync,
+) -> GrayImage {
+    let (width, height) = mask.dimensions();
+    let rows = height
+        .div_ceil(rayon::current_num_threads() as u32)
+        .max(reach)
+        .max(64);
+    if width == 0 || rows >= height {
+        return filter(mask);
     }
-    let w = width as usize;
-    let h = height as usize;
-    let r = k as i32;
-    let src = image.as_raw();
-
-    let mut temp = vec![0u8; w * h];
-    let mut out = vec![0u8; w * h];
-
-    for y in 0..h {
-        let row_offset = y * w;
-        for x in 0..w {
-            let mut max_val = 0;
-            let start = (x as i32 - r).max(0) as usize;
-            let end = (x as i32 + r).min((w - 1) as i32) as usize;
-            for xi in start..=end {
-                max_val = max_val.max(src[row_offset + xi]);
-            }
-            temp[row_offset + x] = max_val;
-        }
-    }
-
-    for x in 0..w {
-        for y in 0..h {
-            let mut max_val = 0;
-            let start = (y as i32 - r).max(0) as usize;
-            let end = (y as i32 + r).min((h - 1) as i32) as usize;
-            for yi in start..=end {
-                max_val = max_val.max(temp[yi * w + x]);
-            }
-            out[y * w + x] = max_val;
-        }
-    }
-
-    GrayImage::from_raw(width, height, out).unwrap()
+    let stride = width as usize;
+    let mut out = GrayImage::new(width, height);
+    out.par_chunks_mut(rows as usize * stride)
+        .enumerate()
+        .for_each(|(i, band)| {
+            let start = i as u32 * rows;
+            let top = start.saturating_sub(reach);
+            let bottom = (start + rows + reach).min(height);
+            let part = image::imageops::crop_imm(mask, 0, top, width, bottom - top).to_image();
+            let skip = (start - top) as usize * stride;
+            band.copy_from_slice(&filter(&part).as_raw()[skip..skip + band.len()]);
+        });
+    out
 }
 
-fn grayscale_erode(image: &GrayImage, k: u8) -> GrayImage {
+/// The brightest value within `r` along each row, whatever `r` costs the
+/// same (van Herk: the maximum over any `2r + 1` run is that of a prefix and
+/// a suffix of two neighbouring blocks).
+fn brightest_along_rows(src: &[u8], w: usize, r: usize) -> Vec<u8> {
+    let span = 2 * r + 1;
+    let padded = w + 2 * r;
+    let mut out = vec![0u8; src.len()];
+    out.par_chunks_mut(w).zip(src.par_chunks(w)).for_each_init(
+        || (vec![0u8; padded], vec![0u8; padded], vec![0u8; padded]),
+        |(line, ahead, behind), (out, row)| {
+            line[r..r + w].copy_from_slice(row);
+            for i in 0..padded {
+                ahead[i] = if i % span == 0 {
+                    line[i]
+                } else {
+                    ahead[i - 1].max(line[i])
+                };
+            }
+            for i in (0..padded).rev() {
+                behind[i] = if i + 1 == padded || (i + 1) % span == 0 {
+                    line[i]
+                } else {
+                    behind[i + 1].max(line[i])
+                };
+            }
+            for (x, o) in out.iter_mut().enumerate() {
+                *o = behind[x].max(ahead[x + 2 * r]);
+            }
+        },
+    );
+    out
+}
+
+fn turned(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; src.len()];
+    out.par_chunks_mut(h).enumerate().for_each(|(x, column)| {
+        for (y, o) in column.iter_mut().enumerate() {
+            *o = src[y * w + x];
+        }
+    });
+    out
+}
+
+fn grayscale_dilate(image: &GrayImage, k: u8) -> GrayImage {
     let (width, height) = image.dimensions();
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || k == 0 {
         return image.clone();
     }
-    let w = width as usize;
-    let h = height as usize;
-    let r = k as i32;
-    let src = image.as_raw();
+    let (w, h, r) = (width as usize, height as usize, k as usize);
+    let across = turned(&brightest_along_rows(image.as_raw(), w, r), w, h);
+    let both = turned(&brightest_along_rows(&across, h, r), h, w);
+    GrayImage::from_raw(width, height, both).expect("a filter keeps the size")
+}
 
-    let mut temp = vec![0u8; w * h];
-    let mut out = vec![0u8; w * h];
-
-    for y in 0..h {
-        let row_offset = y * w;
-        for x in 0..w {
-            let mut min_val = 255;
-            let start = (x as i32 - r).max(0) as usize;
-            let end = (x as i32 + r).min((w - 1) as i32) as usize;
-            for xi in start..=end {
-                min_val = min_val.min(src[row_offset + xi]);
-            }
-            temp[row_offset + x] = min_val;
-        }
-    }
-
-    for x in 0..w {
-        for y in 0..h {
-            let mut min_val = 255;
-            let start = (y as i32 - r).max(0) as usize;
-            let end = (y as i32 + r).min((h - 1) as i32) as usize;
-            for yi in start..=end {
-                min_val = min_val.min(temp[yi * w + x]);
-            }
-            out[y * w + x] = min_val;
-        }
-    }
-
-    GrayImage::from_raw(width, height, out).unwrap()
+/// The darkest value around: the brightest of the negative.
+fn grayscale_erode(image: &GrayImage, k: u8) -> GrayImage {
+    let mut negative = image.clone();
+    negative.par_iter_mut().for_each(|v| *v = 255 - *v);
+    let mut out = grayscale_dilate(&negative, k);
+    out.par_iter_mut().for_each(|v| *v = 255 - *v);
+    out
 }
 
 /// Resolve-style "clean": suppresses key speckle by blurring the matte and
@@ -410,17 +422,8 @@ fn apply_solidify(mask: &mut GrayImage, solidify: f32, scale: f32) {
         return;
     }
     let r = ((solidify / 100.0) * 18.0 * scale).round().clamp(1.0, 40.0) as u8;
-    let (w, h) = mask.dimensions();
-    // Close = dilate then erode; erode via dilating the inverse.
-    let dilated = grayscale_dilate(mask, r);
-    let mut inverted = GrayImage::new(w, h);
-    for (dst, src) in inverted.pixels_mut().zip(dilated.pixels()) {
-        dst[0] = 255 - src[0];
-    }
-    let eroded_inv = grayscale_dilate(&inverted, r);
-    for (dst, src) in mask.pixels_mut().zip(eroded_inv.pixels()) {
-        dst[0] = 255 - src[0];
-    }
+    // Close = dilate then erode.
+    *mask = grayscale_erode(&grayscale_dilate(mask, r), r);
 }
 
 /// Settings key of masks made since they were judged on the photo rather
@@ -469,15 +472,20 @@ fn apply_matte_clean(mask: &mut GrayImage, clean: f32, (width, height): (u32, u3
         return;
     }
     let radius = (1.0 + (clean / 100.0) * 5.0) * matte_reach(width, height);
-    let blurred = image::imageops::blur(mask, radius);
+    let blurred = in_bands(mask, (radius * 4.0).ceil() as u32 + 2, |m| {
+        image::imageops::blur(m, radius)
+    });
     let lo = 0.20 + (clean / 100.0) * 0.15;
     let hi = 1.0 - lo;
-    for (dst, src) in mask.pixels_mut().zip(blurred.pixels()) {
-        let v = src[0] as f32 / 255.0;
+    let table: [u8; 256] = std::array::from_fn(|i| {
+        let v = i as f32 / 255.0;
         let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
         let smooth = t * t * (3.0 - 2.0 * t);
-        dst[0] = (smooth * 255.0) as u8;
-    }
+        (smooth * 255.0) as u8
+    });
+    mask.par_iter_mut()
+        .zip(blurred.par_iter())
+        .for_each(|(dst, src)| *dst = table[*src as usize]);
 }
 
 fn apply_grow_and_feather(mask: &mut GrayImage, grow: f32, feather: f32, width: u32, height: u32) {
@@ -503,7 +511,9 @@ fn apply_grow_and_feather(mask: &mut GrayImage, grow: f32, feather: f32, width: 
         let sigma = (feather / 100.0) * base_dimension * MAX_FEATHER_SIGMA_PERCENTAGE;
 
         if sigma > 0.01 {
-            *mask = imageproc::filter::gaussian_blur_f32(mask, sigma);
+            *mask = in_bands(mask, (sigma * 2.0).ceil() as u32 + 1, |m| {
+                imageproc::filter::gaussian_blur_f32(m, sigma)
+            });
         }
     }
 }
@@ -706,6 +716,16 @@ fn render_stroke_layer_parallel(
     GrayImage::from_raw(bb_w, bb_h, out_pixels).unwrap()
 }
 
+/// Fill the mask with `value(x, y)`, on every core.
+fn each_pixel(mask: &mut GrayImage, value: impl Fn(u32, u32) -> u8 + Sync) {
+    let width = mask.width().max(1) as usize;
+    mask.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
+        for (x, out) in row.iter_mut().enumerate() {
+            *out = value(x as u32, y as u32);
+        }
+    });
+}
+
 fn generate_radial_bitmap(
     params_value: &Value,
     width: u32,
@@ -723,29 +743,27 @@ fn generate_radial_bitmap(
     let radius_y = params.radius_y as f32 * scale;
     let rotation_rad = params.rotation * PI / 180.0;
 
-    for y in 0..height {
-        for x in 0..width {
-            let dx = x as f32 - center_x as f32;
-            let dy = y as f32 - center_y as f32;
+    each_pixel(&mut mask, |x, y| {
+        let dx = x as f32 - center_x as f32;
+        let dy = y as f32 - center_y as f32;
 
-            let cos_rot = rotation_rad.cos();
-            let sin_rot = rotation_rad.sin();
+        let cos_rot = rotation_rad.cos();
+        let sin_rot = rotation_rad.sin();
 
-            let rot_dx = dx * cos_rot + dy * sin_rot;
-            let rot_dy = -dx * sin_rot + dy * cos_rot;
+        let rot_dx = dx * cos_rot + dy * sin_rot;
+        let rot_dy = -dx * sin_rot + dy * cos_rot;
 
-            let norm_x = rot_dx / radius_x.max(0.01);
-            let norm_y = rot_dy / radius_y.max(0.01);
+        let norm_x = rot_dx / radius_x.max(0.01);
+        let norm_y = rot_dy / radius_y.max(0.01);
 
-            let dist = (norm_x.powi(2) + norm_y.powi(2)).sqrt();
+        let dist = (norm_x.powi(2) + norm_y.powi(2)).sqrt();
 
-            let inner_bound = 1.0 - params.feather.clamp(0.0, 1.0);
-            let intensity = 1.0 - (dist - inner_bound) / (1.0 - inner_bound).max(0.01);
-            let clamped_intensity = intensity.clamp(0.0, 1.0);
+        let inner_bound = 1.0 - params.feather.clamp(0.0, 1.0);
+        let intensity = 1.0 - (dist - inner_bound) / (1.0 - inner_bound).max(0.01);
+        let clamped_intensity = intensity.clamp(0.0, 1.0);
 
-            mask.put_pixel(x, y, Luma([(clamped_intensity * 255.0) as u8]));
-        }
-    }
+        (clamped_intensity * 255.0) as u8
+    });
 
     mask
 }
@@ -781,25 +799,23 @@ fn generate_linear_bitmap(
 
     let half_width = range.max(0.01);
 
-    for y_u in 0..height {
-        for x_u in 0..width {
-            let x = x_u as f32;
-            let y = y_u as f32;
+    each_pixel(&mut mask, |x_u, y_u| {
+        let x = x_u as f32;
+        let y = y_u as f32;
 
-            let pixel_vec_x = x - start_x;
-            let pixel_vec_y = y - start_y;
+        let pixel_vec_x = x - start_x;
+        let pixel_vec_y = y - start_y;
 
-            let dist_perp = pixel_vec_x * perp_vec_x + pixel_vec_y * perp_vec_y;
+        let dist_perp = pixel_vec_x * perp_vec_x + pixel_vec_y * perp_vec_y;
 
-            let t = dist_perp / half_width;
+        let t = dist_perp / half_width;
 
-            let intensity = 0.5 - t * 0.5;
+        let intensity = 0.5 - t * 0.5;
 
-            let clamped_intensity = intensity.clamp(0.0, 1.0);
+        let clamped_intensity = intensity.clamp(0.0, 1.0);
 
-            mask.put_pixel(x_u, y_u, Luma([(clamped_intensity * 255.0) as u8]));
-        }
-    }
+        (clamped_intensity * 255.0) as u8
+    });
 
     mask
 }
@@ -2619,31 +2635,20 @@ fn compose_mask_bitmap(
             photo,
         ) {
             if sub_mask.invert {
-                for p in sub_bitmap.pixels_mut() {
-                    p[0] = 255 - p[0];
-                }
+                sub_bitmap.par_iter_mut().for_each(|p| *p = 255 - *p);
             }
 
             let opacity_multiplier = (sub_mask.opacity / 100.0).clamp(0.0, 1.0);
             if opacity_multiplier < 1.0 {
-                for pixel in sub_bitmap.pixels_mut() {
-                    pixel[0] = (pixel[0] as f32 * opacity_multiplier) as u8;
-                }
+                sub_bitmap
+                    .par_iter_mut()
+                    .for_each(|p| *p = (*p as f32 * opacity_multiplier) as u8);
             }
 
+            let both = final_mask.par_iter_mut().zip(sub_bitmap.par_iter());
             match sub_mask.mode {
-                SubMaskMode::Additive => {
-                    for (x, y, pixel) in final_mask.enumerate_pixels_mut() {
-                        let sub_pixel = sub_bitmap.get_pixel(x, y);
-                        pixel[0] = pixel[0].max(sub_pixel[0]);
-                    }
-                }
-                SubMaskMode::Subtractive => {
-                    for (x, y, pixel) in final_mask.enumerate_pixels_mut() {
-                        let sub_pixel = sub_bitmap.get_pixel(x, y);
-                        pixel[0] = pixel[0].saturating_sub(sub_pixel[0]);
-                    }
-                }
+                SubMaskMode::Additive => both.for_each(|(p, sub)| *p = (*p).max(*sub)),
+                SubMaskMode::Subtractive => both.for_each(|(p, sub)| *p = p.saturating_sub(*sub)),
                 SubMaskMode::Intersect => {
                     for (x, y, pixel) in final_mask.enumerate_pixels_mut() {
                         let sub_pixel = sub_bitmap.get_pixel(x, y);
@@ -3752,5 +3757,59 @@ mod wand_tests {
             "orientationSteps": 1});
         clicks_to_source(&mut unclicked, (w, h));
         assert_eq!(unclicked["targetX"], json!(-10000.0));
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    fn speckle(w: u32, h: u32) -> GrayImage {
+        GrayImage::from_fn(w, h, |x, y| {
+            let n = (x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0x85EB_CA6B)).wrapping_mul(31);
+            Luma([if (n >> 13) % 7 == 0 {
+                (n >> 20) as u8
+            } else {
+                0
+            }])
+        })
+    }
+
+    /// Spread across cores, the matte filters give what they gave in one go.
+    #[test]
+    fn banded_filters_change_nothing() {
+        for (w, h) in [(301, 977), (64, 700), (900, 40), (1, 300)] {
+            let mask = speckle(w, h);
+            for sigma in [0.4, 2.3, 9.7] {
+                let reach = (sigma * 2.0f32).ceil() as u32 + 1;
+                let blur = |m: &GrayImage| imageproc::filter::gaussian_blur_f32(m, sigma);
+                assert_eq!(in_bands(&mask, reach, blur), blur(&mask), "{w}x{h} {sigma}");
+                let reach = (sigma * 4.0f32).ceil() as u32 + 2;
+                let blur = |m: &GrayImage| image::imageops::blur(m, sigma);
+                assert_eq!(in_bands(&mask, reach, blur), blur(&mask), "{w}x{h} {sigma}");
+            }
+        }
+    }
+
+    #[test]
+    fn growing_takes_the_brightest_around() {
+        let (w, h) = (83, 61);
+        let mask = speckle(w, h);
+        for k in [1u8, 2, 7, 40, 90] {
+            let r = k as u32;
+            let around = |x: u32, y: u32, pick: fn(u8, u8) -> u8, start: u8| {
+                let mut out = start;
+                for v in y.saturating_sub(r)..=(y + r).min(h - 1) {
+                    for u in x.saturating_sub(r)..=(x + r).min(w - 1) {
+                        out = pick(out, mask.get_pixel(u, v)[0]);
+                    }
+                }
+                Luma([out])
+            };
+            let grown = GrayImage::from_fn(w, h, |x, y| around(x, y, u8::max, 0));
+            let shrunk = GrayImage::from_fn(w, h, |x, y| around(x, y, u8::min, 255));
+            assert_eq!(grayscale_dilate(&mask, k), grown, "{k}");
+            assert_eq!(grayscale_erode(&mask, k), shrunk, "{k}");
+        }
     }
 }

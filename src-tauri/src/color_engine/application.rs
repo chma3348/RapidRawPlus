@@ -213,9 +213,8 @@ pub struct HalfImage {
 }
 
 impl HalfImage {
-    fn new(image: &DynamicImage) -> Self {
+    fn new(pixels: &image::Rgba32FImage) -> Self {
         use rayon::prelude::*;
-        let pixels = float_pixels(image);
         Self {
             width: pixels.width(),
             height: pixels.height(),
@@ -578,6 +577,34 @@ struct Window {
     /// the view pans (`kept_window`, `part_to_make`), so a pan nearby finds
     /// them made; cut to `ext` for the render.
     kept: (u32, u32, u32, u32),
+    /// A band of an export: its detail is made (and `kept`) for the whole
+    /// picture, once, in strips of its own.
+    band: bool,
+}
+
+/// How much of the picture to render.
+#[derive(Clone, Copy)]
+enum Area {
+    Whole,
+    /// The part at normalised `(x, y, w, h)`.
+    Region((f32, f32, f32, f32)),
+    /// This band, counted from the top, of the `export_bands` a large
+    /// picture is exported in; the whole when it is not, or cannot be.
+    Band(u32),
+}
+
+/// How many bands a picture of this size is exported in. All in one go, a
+/// 33-megapixel photo's stages came to 5 GB; in bands of about seven
+/// megapixels they are under 1.5 GB, for a twentieth more time.
+fn export_bands((width, height): (u32, u32)) -> u32 {
+    let pixels = u64::from(width) * u64::from(height);
+    pixels.div_ceil(7_000_000).clamp(1, 32) as u32
+}
+
+/// The rows of band `i` of `n`.
+fn band_rect((width, height): (u32, u32), i: u32, n: u32) -> super::renderer::Rect {
+    let row = |i: u32| (u64::from(height) * u64::from(i) / u64::from(n)) as u32;
+    (0, row(i), width, row(i + 1) - row(i))
 }
 
 /// Whether a cache entry made over `held` (`None`: the whole picture) has
@@ -1333,7 +1360,7 @@ fn spatial(
             .iter()
             .any(|c| Arc::ptr_eq(&c.source, source) && c.key == key && c.window.is_some());
     }
-    let held = part_to_make(window, panning);
+    let held = part_to_make(window, panning || window.is_some_and(|w| w.band));
     let image = image(held);
     // Luminance in the source's own primaries: the prepared image has not
     // been converted to the working space yet.
@@ -1359,7 +1386,7 @@ fn spatial(
         controls.tone.exposure,
         source.color.primaries,
     );
-    let stored = HalfImage::new(&DynamicImage::ImageRgba32F(pixels));
+    let stored = HalfImage::new(&pixels);
     let result = cut(&stored, held);
     if let Ok(mut cache) = caches.detail.lock() {
         cache.put(DetailCache {
@@ -1516,31 +1543,42 @@ fn neighbourhood(
                 }
             });
     }
+    drop(pixels);
+    drop(image);
     // Sized by the whole picture, also when this is only part of it.
     let scale = short_edge as f32 / 1080.;
-    let blurred = |base: f32| -> Vec<Vec<f32>> {
+    // Its exact truncated kernel where that is affordable — at small radii
+    // the three-box approximation rounds to no blur at all — and the
+    // approximation for the wide one, where it is indistinguishable and the
+    // exact kernel would cost hundreds of taps per pixel.
+    let blurred = |plane: &[f32], base: f32| {
         let radius = (base * scale).ceil().max(1.) as usize;
-        planes
-            .iter()
-            .map(|p| {
-                // Its exact truncated kernel where that is affordable — at
-                // small radii the three-box approximation rounds to no blur
-                // at all — and the approximation for the wide one, where it
-                // is indistinguishable and the exact kernel would cost
-                // hundreds of taps per pixel.
-                if radius <= 24 {
-                    exact_gaussian(p, w, h, radius)
-                } else {
-                    let g = super::detail::Gaussian::new(radius as f32 / 2.);
-                    super::detail::blur(p, w, h, g)
-                }
-            })
-            .collect()
+        if radius <= 24 {
+            exact_gaussian(plane, w, h, radius)
+        } else {
+            let g = super::detail::Gaussian::new(radius as f32 / 2.);
+            super::detail::blur(plane, w, h, g)
+        }
     };
-    let (tonal, structure) = (blurred(3.5), blurred(40.));
+    // Each blur goes into the result as it is made, and each plane is let
+    // go once blurred: together they were most of an export's memory.
+    let mut blurs = vec![[0f32; 4]; w * h * 2];
+    let put = |blurs: &mut Vec<[f32; 4]>, which: usize, c: usize, values: &[f32]| {
+        use rayon::prelude::*;
+        blurs
+            .par_chunks_mut(2)
+            .zip(values.par_iter())
+            .for_each(|(out, v)| out[which][c] = *v);
+    };
+    for (c, plane) in planes.into_iter().enumerate() {
+        put(&mut blurs, 0, c, &blurred(&plane, 3.5));
+        put(&mut blurs, 1, c, &blurred(&plane, 40.));
+    }
     // Where the photo's tones sit, for the sliders that adapt to it as
     // Lightroom's do (Highlights to its middle, Whites to its brightest).
     let tones = super::plan::PhotoTones::of(&zone_key);
+    // Sigma 0.8% of the short edge, fitted on Resolve's Shadows exports.
+    let detail = blurred(&detail, DETAIL_BLUR_BASE);
     // The tone zones judge a region, not a pixel, so texture inside a
     // shadow lifts with it; an edge-aware average, so a dark subject against
     // a bright sky is its own region and lifts without a halo. Differences
@@ -1552,29 +1590,12 @@ fn neighbourhood(
         (ZONE_KEY_RADIUS * short_edge as f32).round().max(1.) as usize,
         ZONE_KEY_EPS,
     );
-    // Sigma 0.8% of the short edge, fitted on Resolve's Shadows exports.
-    let detail = {
-        let radius = (DETAIL_BLUR_BASE * scale).ceil().max(1.) as usize;
-        if radius <= 24 {
-            exact_gaussian(&detail, w, h, radius)
-        } else {
-            super::detail::blur(
-                &detail,
-                w,
-                h,
-                super::detail::Gaussian::new(radius as f32 / 2.),
-            )
-        }
-    };
-    let mut blurs = Vec::with_capacity(w * h * 2);
-    for i in 0..w * h {
-        blurs.push([tonal[0][i], tonal[1][i], tonal[2][i], 0.]);
-        blurs.push([
-            structure[0][i],
-            structure[1][i],
-            structure[2][i],
-            pack_keys(zone_key[i], detail[i]),
-        ]);
+    {
+        use rayon::prelude::*;
+        blurs
+            .par_chunks_mut(2)
+            .zip(zone_key.par_iter().zip(detail.par_iter()))
+            .for_each(|(out, (key, detail))| out[1][3] = pack_keys(*key, *detail));
     }
     let blurs = Arc::new(blurs);
     let result = cut(&blurs, held);
@@ -1741,14 +1762,15 @@ fn neighbourhood_reach(short_edge: usize) -> usize {
         .max(zone)
 }
 
-/// Whether, and how, to render only part of the picture: the region at
-/// normalised `roi` with the margin every filter in use needs. `None` when
+/// Whether, and how, to render only part of the picture: the pixels of
+/// `rect` with the margin every filter in use needs. `None` when
 /// something in use is a statistic of the whole frame that a part cannot
 /// reproduce (glow, halation and flare; chromatic aberration and Centre,
 /// which work from the frame's centre; Dehaze inside a mask), or when the
 /// region with its margin is most of the picture anyway.
 fn region_window(
-    roi: (f32, f32, f32, f32),
+    rect: super::renderer::Rect,
+    band: bool,
     canvas: (u32, u32),
     controls: &Controls,
     active: &[&crate::mask_generation::MaskDefinition],
@@ -1775,9 +1797,12 @@ fn region_window(
     };
     // The global detail's output is what a mask's detail reads, so their
     // reaches add; the neighbourhood is of the unedited picture.
-    let margin =
-        neighbourhood.max(super::detail::reach(&controls.detail, scale) + local_reach) as u32 + 2;
-    let rect = super::renderer::region_rect(roi, canvas);
+    let detail = if band {
+        0
+    } else {
+        super::detail::reach(&controls.detail, scale)
+    };
+    let margin = neighbourhood.max(detail + local_reach) as u32 + 2;
     let (x0, y0) = (rect.0.saturating_sub(margin), rect.1.saturating_sub(margin));
     let x1 = (rect.0 + rect.2 + margin).min(canvas.0);
     let y1 = (rect.1 + rect.3 + margin).min(canvas.1);
@@ -1789,7 +1814,12 @@ fn region_window(
     Ok(Some(Window {
         rect,
         ext,
-        kept: kept_window(rect, ext, canvas),
+        kept: if band {
+            (0, 0, canvas.0, canvas.1)
+        } else {
+            kept_window(rect, ext, canvas)
+        },
+        band,
     }))
 }
 
@@ -1829,13 +1859,8 @@ fn kept_window(
 
 /// Cut a render down to the region asked for: from the window processed
 /// (its margin trimmed) or, when the whole was rendered, from the whole.
-fn place(
-    frame: &mut RenderedFrame,
-    window: Option<Window>,
-    roi: Option<(f32, f32, f32, f32)>,
-    canvas: (u32, u32),
-) {
-    match (window, roi) {
+fn place(frame: &mut RenderedFrame, window: Option<Window>, area: Area, canvas: (u32, u32)) {
+    match (window, area) {
         (Some(w), _) => {
             let (x, y, width, height) = w.rect;
             frame.encoded_srgb = image::imageops::crop_imm(
@@ -1849,10 +1874,10 @@ fn place(
             frame.stages = None;
             frame.region = Some((w.rect, canvas));
         }
-        (None, Some(roi)) => {
+        (None, Area::Region(roi)) => {
             frame.crop_to_region(roi);
         }
-        (None, None) => {}
+        (None, _) => {}
     }
 }
 
@@ -2153,7 +2178,7 @@ fn sampling_image(
         None,
         false,
         OutputSpace::Srgb,
-        None,
+        Area::Whole,
     );
     if let (Some(entries), Ok(mut cache)) = (preview, caches.prepared.lock()) {
         *cache = entries;
@@ -2184,7 +2209,7 @@ pub fn render_file(
         max_dimension,
         false,
         OutputSpace::Srgb,
-        None,
+        Area::Whole,
     )
 }
 
@@ -2210,7 +2235,7 @@ pub fn render_thumbnail(
         Some(max_dimension),
         false,
         OutputSpace::Srgb,
-        None,
+        Area::Whole,
     )
 }
 
@@ -2234,7 +2259,7 @@ pub fn render_aside(
         max_dimension,
         false,
         OutputSpace::Srgb,
-        None,
+        Area::Whole,
     )
 }
 
@@ -2251,18 +2276,96 @@ pub fn render_for_export(
     space: OutputSpace,
 ) -> Result<RenderedFrame> {
     let caches = V3Caches::aside(&state.v3, path);
-    render(
-        context,
-        state,
-        &caches,
-        Quality::Full,
-        path,
-        edits,
-        None,
-        false,
-        space,
-        None,
-    )
+    let part = |i| {
+        render(
+            context,
+            state,
+            &caches,
+            Quality::Full,
+            path,
+            edits,
+            None,
+            false,
+            space,
+            Area::Band(i),
+        )
+    };
+    // A large picture is rendered in bands: each is exactly that part of the
+    // whole, and only one band's stages are in memory at a time.
+    let mut frame = part(0)?;
+    let Some((_, canvas)) = frame.region else {
+        return Ok(frame);
+    };
+    let row = canvas.0 as usize * 4;
+    let mut whole = image::Rgba32FImage::new(canvas.0, canvas.1);
+    for i in 0..export_bands(canvas) {
+        if i > 0 {
+            // The last band's neighbourhood is no use to this one.
+            if let Ok(mut c) = caches.neighbourhood.lock() {
+                c.clear();
+            }
+            frame = part(i)?;
+        }
+        let ((_, y, _, h), _) = frame.region.context("An export band lost its place")?;
+        whole.as_mut()[y as usize * row..(y + h) as usize * row]
+            .copy_from_slice(frame.encoded_srgb.as_raw());
+    }
+    frame.encoded_srgb = whole;
+    frame.region = None;
+    Ok(frame)
+}
+
+/// When the last render started or ended, in milliseconds since the first.
+static LAST_RENDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn render_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// Whether nothing has been rendered for a moment.
+pub fn resting() -> bool {
+    render_clock().saturating_sub(LAST_RENDER.load(std::sync::atomic::Ordering::Relaxed)) > 1500
+}
+
+/// Held by a render while it runs.
+struct Rendering;
+impl Rendering {
+    fn mark() {
+        LAST_RENDER.store(render_clock(), std::sync::atomic::Ordering::Relaxed);
+    }
+    fn begin() -> Self {
+        Self::mark();
+        Self
+    }
+}
+impl Drop for Rendering {
+    fn drop(&mut self) {
+        Self::mark();
+    }
+}
+
+/// The memory the system counts against this process now, in bytes.
+fn footprint() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: an all-zero `rusage_info_v4` is valid, and the call fills
+        // in the one it is given.
+        unsafe {
+            let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+            let ok = libc::proc_pid_rusage(
+                std::process::id() as i32,
+                libc::RUSAGE_INFO_V4,
+                (&mut info as *mut libc::rusage_info_v4).cast(),
+            );
+            if ok == 0 { info.ri_phys_footprint } else { 0 }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    0
 }
 
 /// Stage timings on stderr when `RAPIDRAW_V3_PROFILE` is set. Costs nothing
@@ -2276,8 +2379,9 @@ impl Stopwatch {
     fn lap(&mut self, stage: &str) {
         if let Some(t) = &mut self.0 {
             eprintln!(
-                "  v3 {stage:24} {:>6.1} ms",
-                t.elapsed().as_secs_f64() * 1000.0
+                "  v3 {stage:24} {:>6.1} ms {:>6} MB",
+                t.elapsed().as_secs_f64() * 1000.0,
+                footprint() >> 20
             );
             *t = std::time::Instant::now();
         }
@@ -2319,7 +2423,7 @@ pub fn render_for_output(
         max_dimension,
         false,
         output_space(state),
-        None,
+        Area::Whole,
     )
 }
 
@@ -2344,7 +2448,7 @@ pub fn render_region_for_output(
         max_dimension,
         false,
         output_space(state),
-        Some(roi),
+        Area::Region(roi),
     )
 }
 
@@ -2366,7 +2470,7 @@ pub fn render_file_with_capture(
         max_dimension,
         capture,
         OutputSpace::Srgb,
-        None,
+        Area::Whole,
     )
 }
 
@@ -2509,11 +2613,12 @@ fn render(
     max_dimension: Option<u32>,
     capture: bool,
     space: OutputSpace,
-    roi: Option<(f32, f32, f32, f32)>,
+    area: Area,
 ) -> Result<RenderedFrame> {
     let normalized = super::migration::normalize(edits)?;
     let edits = normalized.as_ref();
     validate_features(edits)?;
+    let _rendering = Rendering::begin();
     let mut watch = Stopwatch::start();
     let mut controls = controls(edits)?;
     if crate::formats::is_raw_file(path) {
@@ -2562,19 +2667,17 @@ fn render(
             let pixels = cropped.as_ref().unwrap_or(&source.pixels);
             let resampled = max_dimension
                 .and_then(|dim| crate::image_processing::resample_rgba32f(pixels, dim, dim));
-            let image = match (resampled, cropped) {
-                (Some(small), _) => small,
-                (None, Some(cropped)) => cropped,
-                (None, None) => source.pixels.clone(),
-            };
-            (DynamicImage::ImageRgba32F(image), offset, (w, h))
+            (
+                HalfImage::new(resampled.as_ref().unwrap_or(pixels)),
+                offset,
+                (w, h),
+            )
         } else {
-            prepare_copy(&source, &pair, path, edits, max_dimension)?
+            let (image, offset, full) = prepare_copy(&source, &pair, path, edits, max_dimension)?;
+            (HalfImage::new(&float_pixels(&image)), offset, full)
         };
-        let full_width = full.0;
-        let scale = image.width() as f32 / full_width as f32;
-        let stored = Arc::new(HalfImage::new(&image));
-        drop(image);
+        let scale = image.width as f32 / full.0 as f32;
+        let stored = Arc::new(image);
         // Unless a render alongside made the same meanwhile.
         if let Ok(mut prepared) = caches.prepared.lock()
             && prepared.find(same).is_none()
@@ -2614,9 +2717,17 @@ fn render(
     // Part of the picture (a zoomed-in editor's view): only that part, with
     // the margin its filters need, when that gives exactly what the whole
     // would; otherwise the whole, cut down at the end.
-    let window = match roi {
-        Some(roi) => region_window(roi, canvas, &controls, &active, scale, capture)?,
-        None => None,
+    let window = {
+        let part =
+            |rect, band| region_window(rect, band, canvas, &controls, &active, scale, capture);
+        match area {
+            Area::Whole => None,
+            Area::Region(roi) => part(super::renderer::region_rect(roi, canvas), false)?,
+            Area::Band(i) => match export_bands(canvas) {
+                1 => None,
+                n => part(band_rect(canvas, i, n), true)?,
+            },
+        }
     };
     let image = match &window {
         Some(w) => stored.crop(w.ext),
@@ -2697,6 +2808,11 @@ fn render(
             whole_airlight,
         )?
     };
+    if window.is_some_and(|w| w.band) {
+        // What the detail stage worked in would otherwise be held while the
+        // band's own stages take as much again.
+        crate::return_free_memory();
+    }
     watch.lap("prepare + detail");
     // Colour and luminance range masks need something to sample. The
     // previous engine hands them the geometrically-warped source before any
@@ -2758,6 +2874,7 @@ fn render(
     }
     in_domain(&mut initial_plan);
     let photo_tones = initial_blurs.as_ref().map(|(_, tones)| *tones);
+    watch.lap("neighbourhood");
     if let Some((blurs, tones)) = initial_blurs {
         initial_plan.set_neighbourhood(blurs, tones);
     }
@@ -2774,9 +2891,10 @@ fn render(
             initial_plan.set_look(look)?;
         }
         let mut frame = engine.render(&float_pixels(&image), &initial_plan, capture)?;
+        watch.lap("only pass");
         frame.full_size = full;
         frame.tones = photo_tones;
-        place(&mut frame, window, roi, canvas);
+        place(&mut frame, window, area, canvas);
         finish_space(&mut frame, space, initial_native);
         return Ok(frame);
     }
@@ -2924,15 +3042,18 @@ fn render(
             engine.render_graded(input, &local_plan)?
         };
         watch.lap("mask pass");
-        for ((base, edited), alpha) in working
-            .pixels_mut()
-            .zip(adjusted.pixels())
-            .zip(bitmap.pixels())
         {
-            let a = alpha[0] as f32 / 255.;
-            for c in 0..3 {
-                base[c] += (edited[c] - base[c]) * a;
-            }
+            use rayon::prelude::*;
+            working
+                .par_chunks_mut(4)
+                .zip(adjusted.par_chunks(4))
+                .zip(bitmap.par_iter())
+                .for_each(|((base, edited), alpha)| {
+                    let a = *alpha as f32 / 255.;
+                    for c in 0..3 {
+                        base[c] += (edited[c] - base[c]) * a;
+                    }
+                });
         }
     }
     watch.lap("mask blends");
@@ -2961,7 +3082,7 @@ fn render(
     let mut frame = engine.render(&working, &final_plan, capture)?;
     frame.full_size = full;
     frame.tones = photo_tones;
-    place(&mut frame, window, roi, canvas);
+    place(&mut frame, window, area, canvas);
     finish_space(&mut frame, space, final_native);
     if let (Some(stages), Some(original)) = (&mut frame.stages, original_working) {
         stages.working = original;
@@ -3113,7 +3234,7 @@ pub fn auto_hdr_controls(context: &GpuContext, state: &AppState, path: &str) -> 
             Some(384),
             capture,
             OutputSpace::Srgb,
-            None,
+            Area::Whole,
         )
     };
     let neutral = ungraded(&Value::Null);
