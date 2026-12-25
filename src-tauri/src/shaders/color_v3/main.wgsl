@@ -215,9 +215,18 @@ fn vignette(rgb: vec3<f32>, position: vec2<f32>, dims: vec2<f32>) -> vec3<f32> {
     let v = parameters.effects[0];
     if v.x == 0.0 { return rgb; }
     let uv = (position / dims - vec2<f32>(0.5)) * 2.0;
-    let shaped = sign(uv) * pow(abs(uv), vec2<f32>(1.0 - v.z));
     let aspect = dims.y / dims.x;
-    let reach = length(shaped * vec2<f32>(1.0, aspect)) / max(length(vec2<f32>(1.0, aspect)), 1e-4);
+    var reach: f32;
+    if v.z < 0.0 {
+        // Toward the frame's own shape: a rectangle with rounded corners.
+        let p = 2.0 - 6.0 * v.z;
+        let tall = mix(aspect, 1.0, -v.z);
+        reach = pow((pow(abs(uv.x), p) + pow(abs(uv.y) * tall, p)) / (1.0 + pow(tall, p)), 1.0 / p);
+    } else {
+        // Toward a circle that touches the frame's far sides.
+        let corner = length(vec2<f32>(1.0, aspect));
+        reach = length(uv * vec2<f32>(1.0, aspect)) / max(mix(corner, max(1.0, aspect), v.z), 1e-4);
+    }
     let start = v.y * 0.6;
     // Lightroom's darkening reaches a little further into the frame than
     // the previous engine's shape; its lightening does not.
@@ -265,7 +274,8 @@ fn calibrate(working: vec3<f32>) -> vec3<f32> {
     let sum = c.r + c.g + c.b;
     var share = vec3<f32>(0.0);
     if sum > 0.001 { share = c / sum; }
-    c += (c - vec3<f32>(luma)) * dot(share, vec3<f32>(a.z, b.x, b.z));
+    let boost = dot(share, vec3<f32>(a.z, b.x, b.z));
+    c += (c - vec3<f32>(luma)) * boost * select(1.0, colour_room(working), boost > 0.0);
     if abs(a.x) > 0.001 {
         let shadow = 1.0 - smoothstep(0.0, 0.3, dot(max(c, vec3<f32>(0.0)), weights));
         let tint = vec3<f32>(1.0 + a.x * 0.25, 1.0 - a.x * 0.25, 1.0 + a.x * 0.25);
@@ -291,8 +301,8 @@ fn centre(rgb: vec3<f32>, position: vec2<f32>, dims: vec2<f32>) -> vec3<f32> {
     let m = centre_weight(position, dims);
     let lifted = rgb * exp2(m * c * 0.5);
     let chroma = max(1.0 + m * c * 0.7 - (1.0 - m) * c * 0.8, 0.0);
-    let lab = to_lab_work(lifted);
-    return from_lab_work(vec3<f32>(lab.x, lab.yz * chroma));
+    let start = editable(lifted);
+    return finish_edit(start, vec3<f32>(start.lab.x, start.lab.yz * chroma));
 }
 
 // Film saturation, as the previous engine had it: chroma eased toward
@@ -300,12 +310,13 @@ fn centre(rgb: vec3<f32>, position: vec2<f32>, dims: vec2<f32>) -> vec3<f32> {
 fn film_saturation(rgb: vec3<f32>) -> vec3<f32> {
     let amount = parameters.effects[2].y;
     if amount <= 0.001 { return rgb; }
-    let lab = to_lab_work(rgb);
+    let start = editable(rgb);
+    let lab = start.lab;
     let l = clamp(lab.x, 0.0, 1.2);
     let highlight = smoothstep(0.78, 1.05, l);
     let shadow = 1.0 - smoothstep(0.05, 0.28, l);
     let desat = clamp((highlight * 0.75 + shadow * 0.55) * amount, 0.0, 0.9);
-    return from_lab_work(vec3<f32>(lab.x, lab.yz * (1.0 - desat)));
+    return finish_edit(start, vec3<f32>(lab.x, lab.yz * (1.0 - desat)));
 }
 
 fn grain_hash(p: vec2<f32>) -> f32 {

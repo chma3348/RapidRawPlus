@@ -32,6 +32,94 @@ fn from_lab_work(lab: vec3<f32>) -> vec3<f32> {
 }
 // The output stage works in the destination's own primaries, so it keeps the
 // fixed linear-sRGB cone matrix rather than the working-space one.
+
+// The strongest blues (a blue stage light, a laser, a finished picture's pure
+// blue taken back through Resolve's input transform) are beyond what an eye
+// can see: one cone response, or the luminance itself, comes out negative. A
+// cube root of that swings the hue to aqua and doubles the chroma, with a
+// hard edge around it. Such a colour is brought just inside, along the line
+// to its own grey, for as long as it is being edited, and taken back out the
+// same distance after. Every colour a camera or sRGB can hold is left alone.
+const CONE_KNEE: f32 = 0.12;
+const CONE_FLOOR: f32 = 0.04;
+const LUMA_KNEE: f32 = 0.2;
+const LUMA_FLOOR: f32 = 0.08;
+fn eased(v: f32, knee: f32, floor_: f32) -> f32 {
+    return floor_ + (knee - floor_) * exp((v - knee) / (knee - floor_));
+}
+fn own_grey(rgb: vec3<f32>) -> f32 {
+    return dot(max(rgb, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+/// A working-space colour made fit to edit in Lab, and what `finish_edit`
+/// needs to take it back: its Lab, its grey and how far it was brought in.
+///
+/// `spent` is how nearly a finished picture's blue is already all the blue a
+/// screen has (0..1): a boost in Lab only turns it pale or purple, so that
+/// share of a boost is made on screen values instead (`boost_on_screen`).
+struct Editable { lab: vec3<f32>, grey: f32, scale: f32, least: f32, spent: f32 }
+fn editable(rgb: vec3<f32>) -> Editable {
+    let grey = own_grey(rgb);
+    let cones = parameters.work_to_lms * rgb;
+    let least = min(cones.x, min(cones.y, cones.z));
+    if grey <= 1e-6 { return Editable(lms_to_lab(cube_root(cones)), grey, 1.0, -1e6, 0.0); }
+    let r = least / grey;
+    var spent = 0.0;
+    if parameters.domain.x == 1u && rgb.b > max(rgb.r, rgb.g) {
+        // The strongest blues at any brightness, and any blue near full
+        // brightness: a sky in a JPEG.
+        let blue = smoothstep(0.0, 0.4, 1.0 - max(rgb.r, rgb.g) / rgb.b);
+        let bright = smoothstep(0.5, 0.9, to_display_domain(rgb).b);
+        spent = max(1.0 - smoothstep(0.25, 0.45, r), bright * blue);
+    }
+    if r >= CONE_KNEE { return Editable(lms_to_lab(cube_root(cones)), grey, 1.0, CONE_KNEE, spent); }
+    let scale = (1.0 - eased(r, CONE_KNEE, CONE_FLOOR)) / (1.0 - r);
+    return Editable(to_lab_work(vec3<f32>(grey) + (rgb - vec3<f32>(grey)) * scale), grey, scale, r, spent);
+}
+fn finish_edit(start: Editable, lab: vec3<f32>) -> vec3<f32> {
+    var rgb = from_lab_work(lab);
+    if start.scale != 1.0 {
+        let lightness = max(lab.x, 0.0) / max(start.lab.x, 1e-4);
+        let grey = vec3<f32>(start.grey * lightness * lightness * lightness);
+        // As much of the way back out as there is colour left.
+        let left = clamp(length(lab.yz) / max(length(start.lab.yz), 1e-4), 0.0, 1.0);
+        rgb = grey + (rgb - grey) * mix(1.0, 1.0 / start.scale, left);
+    }
+    // An edit carries no colour much further out than it already was: there
+    // is nothing there to show, and the rendering turns it pale or black.
+    let grey = own_grey(rgb);
+    if grey <= 1e-6 { return rgb; }
+    let cones = parameters.work_to_lms * rgb;
+    let r = min(cones.x, min(cones.y, cones.z)) / grey;
+    if r >= start.least { return rgb; }
+    let held = eased(r, start.least, start.least - (CONE_KNEE - CONE_FLOOR));
+    return vec3<f32>(grey) + (rgb - vec3<f32>(grey)) * ((1.0 - held) / (1.0 - r));
+}
+/// Luminance, held above zero for the same colours.
+fn work_luminance(rgb: vec3<f32>) -> f32 {
+    let y = dot(rgb, vec3<f32>(0.27411851, 0.87363190, -0.14775041));
+    let grey = own_grey(rgb);
+    if grey <= 1e-6 || y >= LUMA_KNEE * grey { return y; }
+    return grey * eased(y / grey, LUMA_KNEE, LUMA_FLOOR);
+}
+/// More colour (`saturate` >= 1) with the brightest channel held, and lighter
+/// (`lighten` >= 1) toward white, on the values the screen shows.
+fn boost_on_screen(rgb: vec3<f32>, saturate_by: f32, lighten: f32) -> vec3<f32> {
+    if saturate_by <= 1.0 && lighten <= 1.0 { return rgb; }
+    var shown = linear_to_srgb(to_display_domain(rgb));
+    let brightest = vec3<f32>(max(shown.r, max(shown.g, shown.b)));
+    shown = max(brightest - (brightest - shown) * saturate_by, vec3<f32>(0.0));
+    shown = vec3<f32>(1.0) - (vec3<f32>(1.0) - shown) / lighten;
+    return from_display_domain(srgb_to_linear(shown));
+}
+/// How much of a boost in colour a pixel takes: all of it, but less and less
+/// toward white in a finished picture. Its last few steps below white stand
+/// for a great range of light, so a tint of one step in 255 there would
+/// otherwise come out as pure colour.
+fn colour_room(rgb: vec3<f32>) -> f32 {
+    if parameters.domain.x != 1u { return 1.0; }
+    let shown = to_display_domain(rgb);
+    return 1.0 - smoothstep(0.6, 1.0, min(shown.r, min(shown.g, shown.b)));
+}
 fn to_lab_srgb(rgb: vec3<f32>) -> vec3<f32> {
     return lms_to_lab(cube_root(vec3<f32>(dot(rgb,vec3<f32>(0.4122214708,0.5363325363,0.0514459929)),dot(rgb,vec3<f32>(0.2119034982,0.6806995451,0.1073969566)),dot(rgb,vec3<f32>(0.0883024619,0.2817188376,0.6299787005)))));
 }
@@ -368,9 +456,9 @@ fn haze_veil(rgb: vec3<f32>) -> vec3<f32> {
     if amount < 0.0 && y > 1e-6 {
         veil_ab = to_lab_work(max(haze, vec3<f32>(0.0)) * (0.5 / y)).yz * parameters.haze_style.z;
     }
-    let lab = to_lab_work(veiled);
-    let ab = lab.yz * keep + veil_ab * (1.0 - keep);
-    return max(from_lab_work(vec3<f32>(lab.x, ab)), vec3<f32>(0.0));
+    let start = editable(veiled);
+    let ab = start.lab.yz * keep + veil_ab * (1.0 - keep);
+    return max(finish_edit(start, vec3<f32>(start.lab.x, ab)), vec3<f32>(0.0));
 }
 
 fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_base:f32) -> vec3<f32> {
@@ -424,7 +512,7 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
     rgb=apply_exposure_shape(rgb, toned);
     // After Exposure, as in Lightroom, so the pivot follows the exposed picture.
     rgb=apply_contrast(rgb);
-    let y=dot(rgb,vec3<f32>(0.27411851,0.87363190,-0.14775041));
+    let y=work_luminance(rgb);
     // DWG's blue coefficient is negative, so a non-physical pixel can land at
     // or below zero luminance. Fade the curve out across the bottom of the
     // floor instead of switching it off at a threshold, which used to put a
@@ -446,11 +534,12 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
         rgb = vec3<f32>(channel_curve(rgb.r, 0u), channel_curve(rgb.g, 1u), channel_curve(rgb.b, 2u));
         // The wheels read the same image the ranges select from: after the
         // curves, which move luminance too.
-        graded_y = dot(rgb, vec3<f32>(0.27411851, 0.87363190, -0.14775041));
+        graded_y = work_luminance(rgb);
     }
     rgb=resolve_saturation(rgb);
     if parameters.flags.z == 0u { return rgb; }
-    var lab=to_lab_work(rgb);
+    let start=editable(rgb);
+    var lab=start.lab;
     let chroma=length(lab.yz);
     let angle=atan2(lab.z,lab.y);
     let protect=smoothstep(0.005,0.05,chroma/max(abs(lab.x),0.01));
@@ -519,11 +608,19 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
     // shift does not depend on it.
     let vivid=pow(min(chroma/0.17,1.0),1.3);
     let sat_reach=0.62+0.3*vivid;
-    var band_chroma=exp2(delta.y*MIXER_SATURATE*sat_reach);
+    let room=colour_room(rgb);
+    var band_chroma=exp2(delta.y*MIXER_SATURATE*sat_reach*room);
     if delta.y<0.0 { band_chroma=max(1.0+delta.y*sat_reach,0.0); }
     let band_lightness=select(MIXER_LIGHTEN,MIXER_DARKEN,delta.z<0.0)*vivid;
-    let c=chroma*vibrance*band_chroma;
-    lab=vec3<f32>(lab.x*deepen*exp2(delta.z*band_lightness),cos(h)*c,sin(h)*c);
+    vibrance=1.0+(vibrance-1.0)*select(1.0,room,vibrance>1.0);
+    // The share of a boost made on screen values: a strong blue's, in a
+    // finished picture.
+    let lighter=exp2(delta.z*band_lightness);
+    let more=max(vibrance*band_chroma,1.0);
+    let c=chroma*vibrance*band_chroma*pow(more,-start.spent);
+    let held=c*mix(1.0,min(lighter,1.0),start.spent);
+    let in_lab=lighter*pow(max(lighter,1.0),-start.spent);
+    lab=vec3<f32>(lab.x*deepen*in_lab,cos(h)*held,sin(h)*held);
     // Wheels key off the tone-mapped luminance, the same image the custom
     // ranges select from and the one on screen: set exposure and contrast
     // first, then tint the shadows you can actually see.
@@ -549,5 +646,7 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
         +parameters.grading[2]*mid*GRADE_MIDTONES
         +parameters.grading[3]*highlight*GRADE_HIGHLIGHTS;
     lab+=vec3<f32>(g.z,g.x*tint_gate*bright,g.y*tint_gate*bright);
-    return from_lab_work(lab);
+    let done=finish_edit(start,lab);
+    if start.spent == 0.0 { return done; }
+    return boost_on_screen(done,pow(more,start.spent),pow(max(lighter,1.0),start.spent));
 }

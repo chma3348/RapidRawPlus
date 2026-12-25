@@ -858,10 +858,7 @@ fn process(
     };
     let luminance: Vec<f32> = (0..pixels)
         .into_par_iter()
-        .map(|i| {
-            let p = &rgba[i * 4..i * 4 + 3];
-            weights[0] * p[0] + weights[1] * p[1] + weights[2] * p[2]
-        })
+        .map(|i| brightness(&rgba[i * 4..i * 4 + 3], weights).0)
         .collect();
     let log: Vec<f32> = luminance
         .par_iter()
@@ -1052,7 +1049,7 @@ fn process(
         }
         let y = (graded[i].exp2() - LOG_FLOOR).max(0.0);
         match &opponent {
-            Some([o1, o2]) => {
+            Some([o1, o2]) if !brightness(px, weights).1 => {
                 match rebuild(o1[i], o2[i], y, weights) {
                     Some(rgb) => px[..3].copy_from_slice(&rgb),
                     // Its own colour at the new luminance instead.
@@ -1064,7 +1061,7 @@ fn process(
                     }
                 }
             }
-            None => {
+            _ => {
                 let ratio = y / luminance[i];
                 for v in px.iter_mut().take(3) {
                     *v *= ratio;
@@ -1073,6 +1070,22 @@ fn process(
         }
     });
     out
+}
+
+/// The luminance the detail controls work on, and whether it was eased: the
+/// strongest blues in wide-gamut primaries have a luminance near or below
+/// zero, which outlined a blue light in black wherever it crossed over. As
+/// `work_luminance` in the shader.
+fn brightness(p: &[f32], weights: [f32; 3]) -> (f32, bool) {
+    const KNEE: f32 = 0.2;
+    const FLOOR: f32 = 0.08;
+    let y = weights[0] * p[0] + weights[1] * p[1] + weights[2] * p[2];
+    let grey = 0.2126 * p[0].max(0.) + 0.7152 * p[1].max(0.) + 0.0722 * p[2].max(0.);
+    if grey <= 1e-6 || y >= KNEE * grey {
+        return (y, false);
+    }
+    let eased = FLOOR + (KNEE - FLOOR) * ((y / grey - KNEE) / (KNEE - FLOOR)).exp();
+    (grey * eased, true)
 }
 
 /// Light with opponent colour (`o1` = red less green, `o2` = blue less
@@ -1173,10 +1186,7 @@ fn dehaze(
     let raw: Vec<f32> = dark.par_iter().map(|d| 1.0 - omega * d).collect();
     let guide: Vec<f32> = (0..pixels)
         .into_par_iter()
-        .map(|i| {
-            let p = &rgba[i * 4..i * 4 + 3];
-            weights[0] * p[0] + weights[1] * p[1] + weights[2] * p[2]
-        })
+        .map(|i| brightness(&rgba[i * 4..i * 4 + 3], weights).0)
         .collect();
     let transmission = guided(&guide, &raw, width, height, guide_radius, 1e-3);
     out.par_chunks_mut(4)
@@ -1604,6 +1614,39 @@ mod tests {
 
     fn edge_contrast(img: &image::Rgba32FImage, y: u32) -> f32 {
         edge_contrast_at(img, y, 3)
+    }
+
+    #[test]
+    fn a_strong_blue_gets_no_outline() {
+        // Wide-gamut primaries weigh blue negatively: across this ramp the
+        // plain luminance crosses zero, which drew a dark line there.
+        let row =
+            super::super::spaces::rgb_to_xyz(super::super::config::Primaries::DavinciWideGamut)
+                .row(1)
+                .as_vec3()
+                .to_array();
+        let mut img = image(160, 48, |x, _| {
+            let t = x as f32 / 160.0;
+            [0.12 + 0.5 * t, 0.19 + 0.5 * t, 2.6 + t]
+        });
+        let before = img.clone();
+        let detail = Detail {
+            clarity: 80.0,
+            structure: 80.0,
+            texture: 80.0,
+            sharpening: 100.0,
+            ..Detail::default()
+        };
+        apply(&mut img, &detail, row, 1.0, Whole::default());
+        let gain = |x: u32| img.get_pixel(x, 24)[2] / before.get_pixel(x, 24)[2];
+        for x in 8..150 {
+            assert!(
+                (gain(x) / gain(x + 1) - 1.0).abs() < 0.03,
+                "a line at {x}: {} then {}",
+                gain(x),
+                gain(x + 1)
+            );
+        }
     }
 
     #[test]

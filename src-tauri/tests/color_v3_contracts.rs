@@ -2266,6 +2266,91 @@ fn saturation_is_resolves_log_mix() {
     }
 }
 
+/// The strongest blues (a blue stage light) have a negative cone response in
+/// Oklab, which used to swing their hue to aqua with a hard edge: the mixer's
+/// Aqua turned blue lights green, and its Blue missed them.
+#[test]
+fn the_strongest_blues_are_still_blue() {
+    let engine = ColorEngine::new(gpu()).unwrap();
+    // From the edge of what an eye can see to well beyond it.
+    let blues = ImageBuffer::from_fn(256, 1, |x, _| {
+        let t = x as f32 / 255.0;
+        Rgba([0.1 + 0.6 * t, 0.17 + 0.6 * t, 2.6 + 1.4 * t, 1.0])
+    });
+    let graded = |edit: &dyn Fn(&mut PipelineConfig)| {
+        let mut c = config();
+        c.source = SourceColor {
+            primaries: Primaries::DavinciWideGamut,
+            transfer: Transfer::Linear,
+            reference: ReferenceDomain::Scene,
+        };
+        c.output_rendering = OutputRendering::SceneLuminanceV1;
+        edit(&mut c);
+        let plan = RenderPlan::build(c).unwrap();
+        let stages = engine.render(&blues, &plan, true).unwrap().stages.unwrap();
+        stages.graded
+    };
+    let apart = |a: &Rgba<f32>, b: &Rgba<f32>| (0..3).map(|c| (a[c] - b[c]).abs()).sum::<f32>();
+    for edit in [[40.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 0.0, -100.0]] {
+        let aqua = graded(&|c| c.controls.bands[4] = edit);
+        for (was, now) in blues.pixels().zip(aqua.pixels()) {
+            assert!(
+                apart(was, now) < 0.02 * was[2],
+                "Aqua {edit:?} moved blue {was:?} to {now:?}"
+            );
+        }
+        let blue = graded(&|c| c.controls.bands[5] = edit);
+        for (was, now) in blues.pixels().zip(blue.pixels()) {
+            assert!(
+                apart(was, now) > 0.05 * was[2],
+                "Blue {edit:?} left {was:?} alone"
+            );
+        }
+        for (x, y) in blue.pixels().zip(blue.pixels().skip(1)) {
+            assert!(
+                apart(x, y) < 0.06 * x[2].max(1.0),
+                "Blue {edit:?} broke between {x:?} and {y:?}"
+            );
+        }
+    }
+    let grey = graded(&|c| c.controls.bands[5] = [0.0, -100.0, 0.0]);
+    for (was, now) in blues.pixels().zip(grey.pixels()) {
+        let spread = |p: &Rgba<f32>| p[2] - p[0].min(p[1]);
+        assert!(
+            now[0].min(now[1]) >= 0.0 && spread(now) < 0.35 * spread(was),
+            "Blue -100 left {was:?} as {now:?}"
+        );
+    }
+}
+
+/// Roundness changes where a vignette falls, never how dark the frame gets:
+/// at +100 it used to darken every pixel as much as the corner.
+#[test]
+fn vignette_roundness_is_a_shape() {
+    let engine = ColorEngine::new(gpu()).unwrap();
+    let grey = ImageBuffer::from_pixel(300, 200, Rgba([0.5f32, 0.5, 0.5, 1.0]));
+    let render = |roundness: f32| {
+        let mut c = config();
+        c.controls.effects.vignette_amount = -70.0;
+        c.controls.effects.vignette_roundness = roundness;
+        let mut plan = RenderPlan::build(c).unwrap();
+        plan.set_render_scale(1.0);
+        engine.render(&grey, &plan, false).unwrap().encoded_srgb
+    };
+    let [square, plain, round] = [-100.0, 0.0, 100.0].map(render);
+    let at = |v: &ImageBuffer<Rgba<f32>, Vec<f32>>, x, y| v.get_pixel(x, y)[0];
+    for v in [&square, &plain, &round] {
+        assert!((at(v, 150, 100) - 0.5).abs() < 2e-3, "the middle darkened");
+        assert!((at(v, 0, 0) - at(&plain, 0, 0)).abs() < 0.01);
+    }
+    // A rectangle darkens the middle of all four sides alike; a circle, the
+    // far sides more than the near ones.
+    assert!((at(&square, 0, 100) - at(&square, 150, 0)).abs() < 0.02);
+    assert!(at(&square, 150, 0) < at(&plain, 150, 0) - 0.02);
+    assert!(at(&round, 0, 100) < at(&plain, 0, 100) - 0.02);
+    assert!(at(&round, 0, 100) < at(&round, 150, 0) - 0.05);
+}
+
 fn gpu() -> GpuContext {
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
