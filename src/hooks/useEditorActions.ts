@@ -22,9 +22,14 @@ import { globalImageCache } from '../utils/ImageLRUCache';
 import { syncFillAdjustmentMasks } from '../utils/fillAdjustmentMasks';
 import { carryShapes, carryThroughWarp, turnPhoto } from '../utils/orientation';
 
+/** Records an undo step once changes settle. A slider held still is not settled: one drag is one step, recorded when it is let go. */
 export const debouncedSetHistory = debounce((newAdj: Adjustments) => {
-  useEditorStore.getState().pushHistory(newAdj);
+  if (useEditorStore.getState().isSliderDragging) debouncedSetHistory(newAdj);
+  else useEditorStore.getState().pushHistory(newAdj);
 }, 500);
+useEditorStore.subscribe((state, before) => {
+  if (before.isSliderDragging && !state.isSliderDragging) debouncedSetHistory.flush();
+});
 
 export const debouncedSave = debounce((path: string, adjustmentsToSave: Adjustments) => {
   invoke(Invokes.SaveMetadataAndUpdateThumbnail, { path, adjustments: settleAiPatches(adjustmentsToSave) }).catch(

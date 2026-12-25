@@ -169,6 +169,11 @@ const Slider = ({
         shiftKey = hasFineAdjustmentModifier(e);
         if (e.cancelable) e.preventDefault();
       } else {
+        // The button was let go where the window could not see it.
+        if ((e as MouseEvent).buttons === 0) {
+          handlePointerUp();
+          return;
+        }
         clientX = (e as MouseEvent).clientX;
         shiftKey = hasFineAdjustmentModifier(e);
       }
