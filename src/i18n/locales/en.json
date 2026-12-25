@@ -730,7 +730,9 @@
         "pasteSettings": "Paste Settings",
         "resetSectionSettings": "Reset {{section}} Settings",
         "select": "Select",
-        "selectPresetTooltip": "Select a preset to apply"
+        "selectPresetTooltip": "Select a preset to apply",
+        "showHighlight": "Show highlight",
+        "showHighlightTooltip": "The red over the masked area. It goes when you adjust; O brings it back"
       },
       "toggleAnalyticsTooltip": "Toggle Analytics Display",
       "tooltips": {

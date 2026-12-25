@@ -611,7 +611,9 @@
         "pasteSettings": "Incolla Impostazioni",
         "resetSectionSettings": "Ripristina Impostazioni {{section}}",
         "select": "Seleziona",
-        "selectPresetTooltip": "Seleziona un predefinito da applicare"
+        "selectPresetTooltip": "Seleziona un predefinito da applicare",
+        "showHighlight": "Mostra evidenziazione",
+        "showHighlightTooltip": "Il rosso sull’area mascherata. Sparisce quando regoli; O lo riporta"
       },
       "toggleAnalyticsTooltip": "Attiva/Disattiva Visualizzazione Analitiche",
       "tooltips": {

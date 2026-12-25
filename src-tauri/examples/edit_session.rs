@@ -6,6 +6,8 @@
 //!
 //!   edit_session info PHOTO OUT_DIR            neutral.jpg, size.json, sky.json, subject.json
 //!   edit_session render PHOTO EDITS.json OUT.jpg [MAX] [X,Y,W,H]
+//!   edit_session batch PHOTO LIST.json OUT_DIR   ([{name, edits, max?, region?, mask?}, ...]: a PNG
+//!                                   each, or mask N as renders place it; decoded once)
 //!   edit_session auto PHOTO [EDITS.json|hdr]   (what Auto sets; hdr: a merge's Auto settings)
 //!   edit_session retouch PHOTO EDITS.json PATCH.json OUT.json remove|heal|clone
 //!                                   (Remove, content-aware, or Heal/Clone: the patch's data)
@@ -109,6 +111,17 @@ fn render(
         Some(roi) => application::render_region_for_output(context, &state, photo, edits, max, roi),
         None => application::render_file(context, &state, photo, edits, max),
     }?;
+    if out.extension().is_some_and(|e| e == "png") {
+        let rgb = image::RgbImage::from_fn(
+            frame.encoded_srgb.width(),
+            frame.encoded_srgb.height(),
+            |x, y| {
+                let p = frame.encoded_srgb.get_pixel(x, y);
+                image::Rgb([0, 1, 2].map(|c| (p[c].clamp(0.0, 1.0) * 255.0).round() as u8))
+            },
+        );
+        return Ok(rgb.save(out)?);
+    }
     save_jpeg(&frame.encoded_srgb, out)
 }
 
@@ -231,6 +244,40 @@ fn main() -> Result<()> {
                 region,
                 Path::new(&args[3]),
             )?;
+        }
+        "batch" => {
+            let list: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&args[2])?)?;
+            let out = PathBuf::from(&args[3]);
+            std::fs::create_dir_all(&out)?;
+            let context = gpu()?;
+            let (w, h) = edit_harness::open(&handle, &photo).map_err(anyhow::Error::msg)?;
+            println!("size {w} {h}");
+            for case in &list {
+                let name = case["name"].as_str().context("a case's name")?;
+                let mut edits = neutral.clone();
+                for (k, v) in case["edits"].as_object().into_iter().flatten() {
+                    edits[k] = v.clone();
+                }
+                let file = out.join(format!("{name}.png"));
+                let started = std::time::Instant::now();
+                let done = match case["mask"].as_u64() {
+                    Some(index) => edit_harness::mask_bitmap(&handle, &edits, index as usize)
+                        .map_err(anyhow::Error::msg)
+                        .and_then(|m| Ok(m.save(&file)?)),
+                    None => {
+                        let max = case["max"].as_u64().map(|m| m as u32);
+                        let region: Option<Vec<f32>> =
+                            serde_json::from_value(case["region"].clone()).ok();
+                        let region = region.filter(|r| r.len() == 4);
+                        let region = region.map(|r| (r[0], r[1], r[2], r[3]));
+                        render(&handle, &context, &photo, &edits, max, region, &file)
+                    }
+                };
+                match done {
+                    Ok(()) => println!("ok {name} {}", started.elapsed().as_millis()),
+                    Err(e) => println!("FAILED {name} {e:#}"),
+                }
+            }
         }
         "subject" => {
             let v: Vec<f64> = args[2]

@@ -487,10 +487,14 @@ fn render_lut_swatch(
     size: u32,
     lut_path: &str,
 ) -> Option<String> {
-    let edits = serde_json::json!({
-        "processVersion": 3, "toneMapper": "resolve",
-        "lutPath": lut_path, "lutIntensity": 100
-    });
+    let edits = crate::color_engine::application::in_shown_profile(
+        state,
+        photo_path,
+        serde_json::json!({
+            "processVersion": 3, "toneMapper": "resolve",
+            "lutPath": lut_path, "lutIntensity": 100
+        }),
+    );
     let bytes =
         crate::color_engine::application::preview_bytes(context, state, photo_path, &edits, size)
             .ok()?;

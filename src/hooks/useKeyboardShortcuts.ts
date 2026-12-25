@@ -20,6 +20,7 @@ import { LIBRARY_REFRESH_EVENT } from '../utils/stacks';
 import { Invokes } from '../components/ui/AppProperties';
 import { invoke } from '@tauri-apps/api/core';
 import type { OverlayMode } from '../components/panel/right/CropPanel';
+import { showsMaskHighlight } from '../utils/maskHighlight';
 
 /** The stores, as the shortcut handlers read them. */
 interface StoreState {
@@ -659,9 +660,26 @@ export const useKeyboardShortcuts = ({
         },
       },
       crop_overlay_cycle: {
-        shouldFire: (s: StoreState) => !!s.editor.selectedImage && s.ui.activeRightPanel === Panel.Crop,
+        // As in Lightroom, O is the overlay of whichever tool is open: the
+        // crop's guides, or the mask highlight.
+        shouldFire: (s: StoreState) =>
+          !!s.editor.selectedImage &&
+          (s.ui.activeRightPanel === Panel.Crop ||
+            (s.ui.activeRightPanel === Panel.Masks && !!s.editor.activeMaskContainerId)),
         execute: (e: KeyboardEvent, s: StoreState) => {
           e.preventDefault();
+          if (s.ui.activeRightPanel === Panel.Masks) {
+            const mask = s.editor.adjustments.masks.find((m) => m.id === s.editor.activeMaskContainerId);
+            const shown = showsMaskHighlight({
+              mask,
+              chosen: s.editor.maskHighlightChosen,
+              hovered: false,
+              shaping: false,
+              matte: false,
+            });
+            s.editor.setEditor({ maskHighlightChosen: !shown });
+            return;
+          }
           const next = overlays[(overlays.indexOf(s.editor.overlayMode) + 1) % overlays.length];
           s.editor.setEditor({ overlayMode: next });
         },

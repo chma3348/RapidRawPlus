@@ -417,6 +417,35 @@ fn apply_solidify(mask: &mut GrayImage, solidify: f32, scale: f32) {
     }
 }
 
+/// Settings key of masks made since they were judged on the photo rather
+/// than on what the crop leaves of it: their Feather, Grow and Clean keep
+/// their size whatever the crop, and colour and luminance are read from a
+/// smoothed copy of the photo, so noise does not speckle the selection.
+/// Masks saved without it stay as they were.
+const STEADY: &str = "steady";
+
+fn is_steady(params: &Value) -> bool {
+    params[STEADY].as_bool().unwrap_or(false)
+}
+
+/// Where in each output pixel a mask reads the photo, added to its crop
+/// offset: the centre, or for an earlier mask the corner, which moved the
+/// mask across the picture by a pixel when the photo was flipped.
+fn read_from(params: &Value, crop_offset: (f32, f32)) -> (f32, f32) {
+    let centre = if is_steady(params) { 0.5 } else { 0.0 };
+    (crop_offset.0 + centre, crop_offset.1 + centre)
+}
+
+/// The frame a mask's edge filters are sized by: the whole photo's, at this
+/// scale, or for an earlier mask the cropped one's. `source` is the photo.
+fn edge_frame(params: &Value, source: (u32, u32), scale: f32, cropped: (u32, u32)) -> (u32, u32) {
+    if !is_steady(params) {
+        return cropped;
+    }
+    let at = |v: u32| ((v as f32 * scale).round() as u32).max(1);
+    (at(source.0), at(source.1))
+}
+
 /// The long edge, in pixels, at which the matte filters' pixel radii were
 /// tuned: the editor's default preview size.
 const MATTE_TUNED_AT: f32 = 1920.0;
@@ -429,11 +458,10 @@ fn matte_reach(width: u32, height: u32) -> f32 {
     (width.max(height) as f32 / MATTE_TUNED_AT).max(f32::EPSILON)
 }
 
-fn apply_matte_clean(mask: &mut GrayImage, clean: f32) {
+fn apply_matte_clean(mask: &mut GrayImage, clean: f32, (width, height): (u32, u32)) {
     if clean <= 0.5 {
         return;
     }
-    let (width, height) = mask.dimensions();
     let radius = (1.0 + (clean / 100.0) * 5.0) * matte_reach(width, height);
     let blurred = image::imageops::blur(mask, radius);
     let lo = 0.20 + (clean / 100.0) * 0.15;
@@ -1101,7 +1129,7 @@ impl TransformParams {
             width,
             height,
             scale,
-            crop_offset,
+            crop_offset: read_from(params, crop_offset),
         }
     }
 }
@@ -1166,7 +1194,11 @@ fn generate_ai_bitmap_from_full_mask(
     final_mask
 }
 
-fn generate_ai_bitmap_from_base64(data_url: &str, tf: &TransformParams) -> Option<GrayImage> {
+/// The matte placed on the picture, and the photo's own size.
+fn generate_ai_bitmap_from_base64(
+    data_url: &str,
+    tf: &TransformParams,
+) -> Option<(GrayImage, (u32, u32))> {
     let b64_data = if let Some(idx) = data_url.find(',') {
         &data_url[idx + 1..]
     } else {
@@ -1176,7 +1208,10 @@ fn generate_ai_bitmap_from_base64(data_url: &str, tf: &TransformParams) -> Optio
     let decoded_bytes = general_purpose::STANDARD.decode(b64_data).ok()?;
     let full_mask_image = image::load_from_memory(&decoded_bytes).ok()?.to_luma8();
 
-    Some(generate_ai_bitmap_from_full_mask(&full_mask_image, tf))
+    Some((
+        generate_ai_bitmap_from_full_mask(&full_mask_image, tf),
+        full_mask_image.dimensions(),
+    ))
 }
 
 fn generate_ai_sky_bitmap(
@@ -1193,7 +1228,8 @@ fn generate_ai_sky_bitmap(
     let data_url = params.mask_data_base64?;
 
     let tf = TransformParams::new(params_value, photo, width, height, scale, crop_offset);
-    let mut mask = generate_ai_bitmap_from_base64(&data_url, &tf)?;
+    let (mut mask, source) = generate_ai_bitmap_from_base64(&data_url, &tf)?;
+    let (width, height) = edge_frame(params_value, source, scale, (width, height));
 
     apply_grow_and_feather(
         &mut mask,
@@ -1221,7 +1257,8 @@ fn generate_ai_depth_bitmap(
 
     let tf = TransformParams::new(params_value, photo, width, height, scale, crop_offset);
 
-    let depth_map = generate_ai_bitmap_from_base64(&data_url, &tf)?;
+    let (depth_map, source) = generate_ai_bitmap_from_base64(&data_url, &tf)?;
+    let (width, height) = edge_frame(params_value, source, scale, (width, height));
 
     let (w, h) = depth_map.dimensions();
     let mut mask = GrayImage::new(w, h);
@@ -1276,7 +1313,8 @@ fn generate_ai_foreground_bitmap(
     let data_url = params.mask_data_base64?;
 
     let tf = TransformParams::new(params_value, photo, width, height, scale, crop_offset);
-    let mut mask = generate_ai_bitmap_from_base64(&data_url, &tf)?;
+    let (mut mask, source) = generate_ai_bitmap_from_base64(&data_url, &tf)?;
+    let (width, height) = edge_frame(params_value, source, scale, (width, height));
 
     apply_grow_and_feather(
         &mut mask,
@@ -1303,7 +1341,8 @@ fn generate_ai_subject_bitmap(
     let data_url = params.mask_data_base64?;
 
     let tf = TransformParams::new(params_value, photo, width, height, scale, crop_offset);
-    let mut mask = generate_ai_bitmap_from_base64(&data_url, &tf)?;
+    let (mut mask, source) = generate_ai_bitmap_from_base64(&data_url, &tf)?;
+    let (width, height) = edge_frame(params_value, source, scale, (width, height));
 
     // Shift uncertain coverage without moving confident foreground/background.
     // Work from the saved soft matte so this slider never re-runs inference.
@@ -1373,6 +1412,7 @@ fn color_key_distance(px: (f32, f32, f32), r: (f32, f32, f32)) -> f32 {
 
 /// Visits each output pixel whose point of the photo lies on the source,
 /// with that source pixel: `visit(x_out, y_out, x_src, y_src)`.
+#[cfg(test)]
 fn for_each_source_pixel(
     width: u32,
     height: u32,
@@ -1397,6 +1437,148 @@ fn for_each_source_pixel(
     }
 }
 
+/// A mask made pixel by pixel from the photo: `value(x, y)` for each output
+/// pixel whose point of the source, there, lies on it; nothing elsewhere.
+fn mask_from_source(
+    width: u32,
+    height: u32,
+    scale: f32,
+    crop_offset: (f32, f32),
+    map: &SourceMap,
+    source: (u32, u32),
+    value: impl Fn(f32, f32) -> u8 + Sync,
+) -> GrayImage {
+    let mut mask = GrayImage::new(width, height);
+    if width == 0 || height == 0 {
+        return mask;
+    }
+    let inv_scale = 1.0 / scale;
+    mask.par_chunks_mut(width as usize)
+        .enumerate()
+        .for_each(|(y_out, row)| {
+            let y = (y_out as f32 + crop_offset.1) * inv_scale;
+            for (x_out, out) in row.iter_mut().enumerate() {
+                let (sx, sy) = map.map((x_out as f32 + crop_offset.0) * inv_scale, y);
+                if sx >= 0.0 && sy >= 0.0 && sx < source.0 as f32 && sy < source.1 as f32 {
+                    *out = value(sx, sy);
+                }
+            }
+        });
+    mask
+}
+
+/// The photo that colour and luminance masks read, smoothed over a few
+/// pixels: halved when it is large (most of the smoothing, and a quarter of
+/// the memory), then blurred by one of the pixels left.
+struct Calm {
+    w: usize,
+    h: usize,
+    cell: u32,
+    data: Vec<[u8; 3]>,
+}
+
+impl Calm {
+    fn of(image: &DynamicImage) -> Self {
+        let (sw, sh) = image.dimensions();
+        let cell = if sw.max(sh) > 3000 { 2 } else { 1 };
+        let (w, h) = (sw.div_ceil(cell) as usize, sh.div_ceil(cell) as usize);
+        let flat = image.as_rgba8();
+        let pixel = |x: u32, y: u32| match flat {
+            Some(rgba) => rgba.get_pixel(x, y).0,
+            None => image.get_pixel(x, y).0,
+        };
+        // Sixteenths of a level, so blurring does not round twice.
+        let mut cells = vec![[0u16; 3]; w * h];
+        cells.par_chunks_mut(w).enumerate().for_each(|(cy, row)| {
+            for (cx, out) in row.iter_mut().enumerate() {
+                let (mut sum, mut n) = ([0u32; 3], 0u32);
+                for y in cy as u32 * cell..((cy as u32 + 1) * cell).min(sh) {
+                    for x in cx as u32 * cell..((cx as u32 + 1) * cell).min(sw) {
+                        let p = pixel(x, y);
+                        for c in 0..3 {
+                            sum[c] += p[c] as u32;
+                        }
+                        n += 1;
+                    }
+                }
+                *out = sum.map(|v| (v * 16 / n.max(1)) as u16);
+            }
+        });
+        const KERNEL: [u32; 5] = [1, 4, 6, 4, 1];
+        let near = |i: usize, k: usize, n: usize| (i + k).saturating_sub(2).min(n - 1);
+        let mut across = vec![[0u16; 3]; w * h];
+        across
+            .par_chunks_mut(w)
+            .zip(cells.par_chunks(w))
+            .for_each(|(out, row)| {
+                for (x, o) in out.iter_mut().enumerate() {
+                    *o = std::array::from_fn(|c| {
+                        let sum: u32 = (0..5)
+                            .map(|k| KERNEL[k] * row[near(x, k, w)][c] as u32)
+                            .sum();
+                        (sum / 16) as u16
+                    });
+                }
+            });
+        let mut data = vec![[0u8; 3]; w * h];
+        data.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+            for (x, o) in out.iter_mut().enumerate() {
+                *o = std::array::from_fn(|c| {
+                    let sum: u32 = (0..5)
+                        .map(|k| KERNEL[k] * across[near(y, k, h) * w + x][c] as u32)
+                        .sum();
+                    ((sum + 128) / 256) as u8
+                });
+            }
+        });
+        Self { w, h, cell, data }
+    }
+
+    /// The colour at a point of the source, between the cells around it.
+    fn at(&self, x: f32, y: f32) -> [f32; 3] {
+        let place = |v: f32, n: usize| {
+            let v = (v / self.cell as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+            let i = v as usize;
+            (i, (i + 1).min(n - 1), v - i as f32)
+        };
+        let ((x0, x1, fx), (y0, y1, fy)) = (place(x, self.w), place(y, self.h));
+        let [a, b, c, d] =
+            [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| self.data[y * self.w + x]);
+        std::array::from_fn(|i| {
+            let top = a[i] as f32 * (1.0 - fx) + b[i] as f32 * fx;
+            let bottom = c[i] as f32 * (1.0 - fx) + d[i] as f32 * fx;
+            top * (1.0 - fy) + bottom * fy
+        })
+    }
+}
+
+/// What a colour or luminance mask reads the photo from.
+enum Reading<'a> {
+    Pixels(&'a DynamicImage),
+    Calm(Calm),
+}
+
+impl<'a> Reading<'a> {
+    fn of(params: &Value, image: &'a DynamicImage) -> Self {
+        if is_steady(params) {
+            Self::Calm(Calm::of(image))
+        } else {
+            Self::Pixels(image)
+        }
+    }
+
+    /// Red, green and blue, 0..255, at a point of the source.
+    fn at(&self, x: f32, y: f32) -> [f32; 3] {
+        match self {
+            Self::Pixels(image) => {
+                let p = image.get_pixel(x as u32, y as u32);
+                [p[0] as f32, p[1] as f32, p[2] as f32]
+            }
+            Self::Calm(calm) => calm.at(x, y),
+        }
+    }
+}
+
 /// How strongly a pixel `d` away (`color_key_distance`) from a sample is
 /// selected at `tolerance`: fully up to half the reach, fading to none at it.
 #[inline]
@@ -1407,11 +1589,13 @@ fn key_alpha(d: f32, tolerance: f32) -> f32 {
 
 #[inline]
 fn hsv_of(p: [u8; 3]) -> (f32, f32, f32) {
-    rgb_to_hsv_f(
-        p[0] as f32 / 255.0,
-        p[1] as f32 / 255.0,
-        p[2] as f32 / 255.0,
-    )
+    hsv_at(p.map(|v| v as f32))
+}
+
+/// `hsv_of`, of a colour between levels.
+#[inline]
+fn hsv_at(p: [f32; 3]) -> (f32, f32, f32) {
+    rgb_to_hsv_f(p[0] / 255.0, p[1] / 255.0, p[2] / 255.0)
 }
 
 /// A clicked sample: its colour, and where it is on the source.
@@ -1445,6 +1629,13 @@ fn generate_color_bitmap(
     let swatch = extras
         .swatch_hue
         .map(|h| (h, extras.swatch_width.unwrap_or(45.0)));
+    // The wand reads cells of its own.
+    let wand = extras.contiguous && swatch.is_none();
+    let reading = if wand {
+        Reading::Pixels(warped)
+    } else {
+        Reading::of(params_value, warped)
+    };
     let mut refs: Vec<ColorRef> = Vec::new();
     if swatch.is_none() {
         let mut pts: Vec<(f64, f64, bool)> = extras
@@ -1458,9 +1649,8 @@ fn generate_color_bitmap(
         }
         for (x, y, subtract) in pts {
             if let Some((sx, sy)) = clicked.pixel(x, y, source) {
-                let p = warped.get_pixel(sx, sy);
                 refs.push(ColorRef {
-                    hsv: hsv_of([p[0], p[1], p[2]]),
+                    hsv: hsv_at(reading.at(sx as f32, sy as f32)),
                     at: (sx, sy),
                     subtract,
                 });
@@ -1475,13 +1665,13 @@ fn generate_color_bitmap(
     let map = photo
         .unwrap_or_else(|| Orientation::recorded(params_value))
         .to_source(source);
-    let mut mask = if extras.contiguous && swatch.is_none() {
+    let mut mask = if wand {
         wand_bitmap(
             &refs,
             params.tolerance,
             (width, height),
             scale,
-            crop_offset,
+            read_from(params_value, crop_offset),
             &map,
             warped,
             wand_options(),
@@ -1491,17 +1681,15 @@ fn generate_color_bitmap(
             refs.iter().filter(|r| !r.subtract).map(|r| r.hsv).collect();
         let subs: Vec<(f32, f32, f32)> =
             refs.iter().filter(|r| r.subtract).map(|r| r.hsv).collect();
-        let mut mask = GrayImage::new(width, height);
-        for_each_source_pixel(
+        mask_from_source(
             width,
             height,
             scale,
-            crop_offset,
+            read_from(params_value, crop_offset),
             &map,
             source,
-            |x_out, y_out, x_src, y_src| {
-                let pixel = warped.get_pixel(x_src, y_src);
-                let px = hsv_of([pixel[0], pixel[1], pixel[2]]);
+            |x, y| {
+                let px = hsv_at(reading.at(x, y));
                 let alpha = if let Some((hue, width_deg)) = swatch {
                     // Generic hue-band selection: membership by hue
                     // distance, gated so near-neutrals and near-black
@@ -1533,16 +1721,18 @@ fn generate_color_bitmap(
                     alpha
                 };
                 if alpha > 0.003 {
-                    mask.put_pixel(x_out, y_out, Luma([(alpha * 255.0) as u8]));
+                    (alpha * 255.0) as u8
+                } else {
+                    0
                 }
             },
-        );
-        mask
+        )
     };
 
     apply_solidify(&mut mask, params.solidify, scale);
-    apply_matte_clean(&mut mask, params.clean);
-    apply_grow_and_feather(&mut mask, params.grow, params.feather, width, height);
+    let frame = edge_frame(params_value, source, scale, (width, height));
+    apply_matte_clean(&mut mask, params.clean, frame);
+    apply_grow_and_feather(&mut mask, params.grow, params.feather, frame.0, frame.1);
     // Hand refinement, as for the clipped selection, has the final say.
     let refine: BrushMaskParameters =
         serde_json::from_value(params_value.clone()).unwrap_or_default();
@@ -2082,19 +2272,18 @@ fn generate_clipped_bitmap(
         return None;
     }
 
-    let mut mask = GrayImage::new(width, height);
     let map = photo
         .unwrap_or_else(|| Orientation::recorded(params_value))
         .to_source(source);
-    for_each_source_pixel(
+    let mut mask = mask_from_source(
         width,
         height,
         scale,
-        crop_offset,
+        read_from(params_value, crop_offset),
         &map,
         source,
-        |x_out, y_out, x_src, y_src| {
-            let p = warped.get_pixel(x_src, y_src);
+        |x, y| {
+            let p = warped.get_pixel(x as u32, y as u32);
             let r = p[0] as f32 / 255.0;
             let g = p[1] as f32 / 255.0;
             let b = p[2] as f32 / 255.0;
@@ -2108,14 +2297,17 @@ fn generate_clipped_bitmap(
                 alpha = alpha.max((((t + 0.03) - max_c) / 0.03).clamp(0.0, 1.0));
             }
             if alpha > 0.003 {
-                mask.put_pixel(x_out, y_out, Luma([(alpha * 255.0) as u8]));
+                (alpha * 255.0) as u8
+            } else {
+                0
             }
         },
     );
 
     apply_solidify(&mut mask, params.solidify, scale);
-    apply_matte_clean(&mut mask, params.clean);
-    apply_grow_and_feather(&mut mask, params.grow, params.feather, width, height);
+    let frame = edge_frame(params_value, source, scale, (width, height));
+    apply_matte_clean(&mut mask, params.clean, frame);
+    apply_grow_and_feather(&mut mask, params.grow, params.feather, frame.0, frame.1);
 
     // Refine strokes run LAST — after thresholds, clean, grow, feather — so
     // a hand-erased region stays erased when the sliders move, and painted
@@ -2145,37 +2337,38 @@ fn generate_luminance_bitmap(
     let (target_x, target_y) = Orientation::recorded(params_value)
         .to_source(source)
         .pixel(params.target_x, params.target_y, source)?;
-    let ref_pixel = warped.get_pixel(target_x, target_y);
-    let ref_luma =
-        0.299 * ref_pixel[0] as f32 + 0.587 * ref_pixel[1] as f32 + 0.114 * ref_pixel[2] as f32;
+    let reading = Reading::of(params_value, warped);
+    let luma_at = |x: f32, y: f32| {
+        let p = reading.at(x, y);
+        0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]
+    };
+    let ref_luma = luma_at(target_x as f32, target_y as f32);
 
-    let mut mask = GrayImage::new(width, height);
     let tolerance_val = (params.tolerance * 2.55).max(1.0);
     let map = photo
         .unwrap_or_else(|| Orientation::recorded(params_value))
         .to_source(source);
-    for_each_source_pixel(
+    let mut mask = mask_from_source(
         width,
         height,
         scale,
-        crop_offset,
+        read_from(params_value, crop_offset),
         &map,
         source,
-        |x_out, y_out, x_src, y_src| {
-            let pixel = warped.get_pixel(x_src, y_src);
-            let luma = 0.299 * pixel[0] as f32 + 0.587 * pixel[1] as f32 + 0.114 * pixel[2] as f32;
-            let dist = (luma - ref_luma).abs();
-
+        |x, y| {
+            let dist = (luma_at(x, y) - ref_luma).abs();
             if dist <= tolerance_val {
-                let intensity = 1.0 - (dist / tolerance_val);
-                mask.put_pixel(x_out, y_out, Luma([(intensity * 255.0) as u8]));
+                ((1.0 - dist / tolerance_val) * 255.0) as u8
+            } else {
+                0
             }
         },
     );
 
     apply_solidify(&mut mask, params.solidify, scale);
-    apply_matte_clean(&mut mask, params.clean);
-    apply_grow_and_feather(&mut mask, params.grow, params.feather, width, height);
+    let frame = edge_frame(params_value, source, scale, (width, height));
+    apply_matte_clean(&mut mask, params.clean, frame);
+    apply_grow_and_feather(&mut mask, params.grow, params.feather, frame.0, frame.1);
     Some(mask)
 }
 
@@ -2757,6 +2950,85 @@ mod geometry_tests {
         }
     }
 
+    /// A noisy photo's colour and luminance masks made now select the same
+    /// pixels whatever the crop, a flip or a turn, at the size of a preview;
+    /// and noise doesn't speckle them, as it does the ones made before.
+    #[test]
+    fn steady_masks_hold_through_crops_flips_and_turns() {
+        let (w, h) = (240u32, 160u32);
+        let mut seed = 7u32;
+        let image = DynamicImage::ImageRgba8(RgbaImage::from_fn(w, h, |x, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (seed >> 26) as i32 - 32;
+            let base = if x < w / 2 {
+                [150, 70, 60]
+            } else {
+                [70, 90, 150]
+            };
+            let [r, g, b] = base.map(|v: i32| (v + noise).clamp(0, 255) as u8);
+            Rgba([r, g, b, 255])
+        }));
+        let make = |kind: &str, steady: bool, photo: &Value, crop: (u32, u32, u32, u32)| {
+            let params = json!({"targetX": 60.0, "targetY": 80.0, "tolerance": 22.0,
+                "feather": 40.0, "grow": 30.0, "clean": 20.0, "steady": steady});
+            let photo = Some(Orientation::of_photo(photo));
+            let (offset, scale) = ((crop.0 as f32, crop.1 as f32), 0.5);
+            let of = match kind {
+                "color" => generate_color_bitmap,
+                _ => generate_luminance_bitmap,
+            };
+            of(&params, crop.2, crop.3, scale, offset, Some(&image), photo).unwrap()
+        };
+        let plain = geometry(0, false, false, 0.0);
+        let far = |a: &GrayImage, b: &GrayImage| {
+            assert_eq!(a.dimensions(), b.dimensions());
+            let sum: u64 = a
+                .pixels()
+                .zip(b.pixels())
+                .map(|(p, q)| p[0].abs_diff(q[0]) as u64)
+                .sum();
+            sum as f64 / (a.width() * a.height()) as f64
+        };
+        for kind in ["color", "luminance"] {
+            let whole = make(kind, true, &plain, (0, 0, 120, 80));
+            let flipped = make(kind, true, &geometry(0, true, false, 0.0), (0, 0, 120, 80));
+            assert!(
+                far(&image::imageops::flip_horizontal(&whole), &flipped) < 0.1,
+                "{kind}"
+            );
+            let turned = make(kind, true, &geometry(1, false, false, 0.0), (0, 0, 80, 120));
+            assert!(
+                far(&image::imageops::rotate90(&whole), &turned) < 0.1,
+                "{kind}"
+            );
+            let cut = |m: &GrayImage| image::imageops::crop_imm(m, 38, 24, 40, 30).to_image();
+            let cropped = make(kind, true, &plain, (30, 16, 60, 46));
+            let inner = image::imageops::crop_imm(&cropped, 8, 8, 40, 30).to_image();
+            assert!(
+                far(&cut(&whole), &inner) < 0.5,
+                "{kind}: {}",
+                far(&cut(&whole), &inner)
+            );
+            let rough = |m: &GrayImage| {
+                let inside = image::imageops::crop_imm(m, 8, 8, 40, 60).to_image();
+                let mean = inside.pixels().map(|p| p[0] as f64).sum::<f64>() / 2400.0;
+                (inside
+                    .pixels()
+                    .map(|p| (p[0] as f64 - mean).powi(2))
+                    .sum::<f64>()
+                    / 2400.0)
+                    .sqrt()
+            };
+            let before = make(kind, false, &plain, (0, 0, 120, 80));
+            assert!(
+                rough(&whole) < rough(&before) * 0.6,
+                "{kind}: {} {}",
+                rough(&whole),
+                rough(&before)
+            );
+        }
+    }
+
     /// A red square on grey, in the source's frame.
     fn picture() -> (DynamicImage, GrayImage) {
         let (w, h) = (120u32, 80u32);
@@ -2896,7 +3168,7 @@ mod geometry_tests {
             };
             fill(100, 100, 2);
             fill(300, 200, 40);
-            apply_matte_clean(&mut mask, clean);
+            apply_matte_clean(&mut mask, clean, (w, h));
             (
                 mask.get_pixel(101 * scale, 101 * scale)[0],
                 mask.get_pixel(320 * scale, 220 * scale)[0],
@@ -3277,7 +3549,7 @@ mod wand_tests {
             },
         );
         apply_solidify(&mut mask, params.solidify, scale);
-        apply_matte_clean(&mut mask, params.clean);
+        apply_matte_clean(&mut mask, params.clean, (width, height));
         apply_grow_and_feather(&mut mask, params.grow, params.feather, width, height);
         Some(mask)
     }

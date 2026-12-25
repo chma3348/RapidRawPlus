@@ -611,7 +611,9 @@
         "pasteSettings": "Einstellungen einfügen",
         "resetSectionSettings": "{{section}}-Einstellungen zurücksetzen",
         "select": "Auswählen",
-        "selectPresetTooltip": "Eine Vorgabe zum Anwenden auswählen"
+        "selectPresetTooltip": "Eine Vorgabe zum Anwenden auswählen",
+        "showHighlight": "Markierung zeigen",
+        "showHighlightTooltip": "Das Rot über dem maskierten Bereich. Es verschwindet beim Anpassen; O holt es zurück"
       },
       "toggleAnalyticsTooltip": "Analyseanzeige umschalten",
       "tooltips": {

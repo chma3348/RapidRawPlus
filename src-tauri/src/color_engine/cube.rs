@@ -480,6 +480,18 @@ fn to_p3(pixels: &mut image::Rgba32FImage) {
 }
 
 pub fn apply_input_transform(cube: &CubeLut, pixels: &mut image::Rgba32FImage) {
+    // Once per photograph, but on every photograph opened in v3 — in
+    // parallel, it costs a fraction of the decode it follows.
+    use rayon::prelude::*;
+    pixels.as_mut().par_chunks_mut(4).for_each(|pixel| {
+        let out = input_transform(cube, [pixel[0], pixel[1], pixel[2]]);
+        pixel[..3].copy_from_slice(&out);
+    });
+}
+
+/// One linear display colour through a captured input transform, to the
+/// working space's linear light.
+pub fn input_transform(cube: &CubeLut, rgb: [f32; 3]) -> [f32; 3] {
     let encode = |v: f32| {
         if v <= 0.0031308 {
             12.92 * v
@@ -494,16 +506,8 @@ pub fn apply_input_transform(cube: &CubeLut, pixels: &mut image::Rgba32FImage) {
             (v / 0.07329248 - 7.0).exp2() - 0.0075
         }
     };
-    // Once per photograph, but on every photograph opened in v3 — in
-    // parallel, it costs a fraction of the decode it follows.
-    use rayon::prelude::*;
-    pixels.as_mut().par_chunks_mut(4).for_each(|pixel| {
-        let encoded: [f32; 3] = std::array::from_fn(|c| encode(pixel[c].clamp(0.0, 1.0)));
-        let logged = cube.sample(encoded);
-        for c in 0..3 {
-            pixel[c] = decode_intermediate(logged[c]);
-        }
-    });
+    cube.sample(rgb.map(|v| encode(v.clamp(0.0, 1.0))))
+        .map(decode_intermediate)
 }
 
 #[cfg(test)]

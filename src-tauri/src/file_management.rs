@@ -68,6 +68,7 @@ fn thumbnail_renderer_digest() -> &'static [u8; 32] {
             include_str!("color_engine/raw_look.rs"),
             include_str!("color_engine/camera_profile.rs"),
             include_str!("color_engine/raw_look_table.rs"),
+            include_str!("color_engine/raw_tones_table.rs"),
             include_str!("color_engine/rcd.rs"),
             include_str!("color_engine/config.rs"),
             include_str!("color_engine/selection.rs"),

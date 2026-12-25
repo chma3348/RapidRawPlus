@@ -300,6 +300,8 @@ pub struct V3Caches {
     /// Where the whole prepared picture's tones sit, for renders of part of
     /// it (the tone sliders adapt to the whole photo, not the part shown).
     tones: Mutex<Option<(std::sync::Weak<HalfImage>, super::plan::PhotoTones)>>,
+    /// The whole photo's light (`PhotoLight`), measured once per photo.
+    light: Mutex<Option<(Weak<DecodedFrame>, PhotoLight)>>,
     /// The RAW last developed for the editor, and through which profile:
     /// what its patches must be made from.
     shown: Mutex<Option<(PathBuf, super::camera_profile::ProfileId)>>,
@@ -308,7 +310,7 @@ pub struct V3Caches {
 impl V3Caches {
     const SUMMARIES: usize = 64;
 
-    fn shown_profile(&self, path: &Path) -> Option<super::camera_profile::ProfileId> {
+    pub(crate) fn shown_profile(&self, path: &Path) -> Option<super::camera_profile::ProfileId> {
         self.shown
             .lock()
             .ok()?
@@ -446,6 +448,9 @@ impl V3Caches {
             *c = None;
         }
         if let Ok(mut c) = self.tones.lock() {
+            *c = None;
+        }
+        if let Ok(mut c) = self.light.lock() {
             *c = None;
         }
         if let Ok(mut c) = self.prepared.lock() {
@@ -663,12 +668,28 @@ pub fn decoded_source(state: &AppState, path: &str) -> Result<Arc<DecodedFrame>>
     source_for(&state.v3, path, &pair, Quality::Full)
 }
 
+/// `edits` with the camera profile the photo open in the editor is shown
+/// through, for pictures made of it with other settings (LUT swatches, what
+/// Sky Replace matches a sky to).
+pub fn in_shown_profile(state: &AppState, path: &str, mut edits: Value) -> Value {
+    let (source, _) = crate::file_management::parse_virtual_path(path);
+    if let Some(profile) = state.v3.shown_profile(&source) {
+        edits[super::camera_profile::KEY] = profile.as_str().into();
+    }
+    edits
+}
+
 /// A RAW as patch-making tools must see it: v3's decoded picture, divided by
 /// its `raw_patch_scale` so it fits the eight bits patches are stored in.
-pub fn raw_patch_base(state: &AppState, path: &str) -> Result<DynamicImage> {
+/// Patches made from it keep that scale (`patches::tag_raw_scale`).
+pub fn raw_patch_base(
+    state: &AppState,
+    path: &str,
+) -> Result<(DynamicImage, super::patches::RawScales)> {
     use rayon::prelude::*;
     let frame = decoded_source(state, path)?;
-    let scale = super::patches::raw_patch_scale(&frame.pixels);
+    let scales = super::patches::RawScales::of(&frame);
+    let scale = scales.now;
     let (w, h) = frame.pixels.dimensions();
     let rgb: Vec<f32> = frame
         .pixels
@@ -676,9 +697,8 @@ pub fn raw_patch_base(state: &AppState, path: &str) -> Result<DynamicImage> {
         .par_chunks(4)
         .flat_map_iter(|p| [p[0] / scale, p[1] / scale, p[2] / scale])
         .collect();
-    Ok(DynamicImage::ImageRgb32F(
-        image::Rgb32FImage::from_raw(w, h, rgb).context("raw patch base")?,
-    ))
+    let base = image::Rgb32FImage::from_raw(w, h, rgb).context("raw patch base")?;
+    Ok((DynamicImage::ImageRgb32F(base), scales))
 }
 
 /// What identifies a photo's decoded picture, and how it is to be read.
@@ -844,7 +864,9 @@ fn source_for_cancellable(
             if quality == Quality::Full
                 && wants_previews
                 && crate::smart_preview::in_cloud_folder(&path)
-                && !crate::smart_preview::is_current(&path)
+                && (!crate::smart_preview::is_current(&path)
+                    || (frame.provenance.calibration.is_some()
+                        && crate::smart_preview::lacks_calibration(&path)))
             {
                 let pending = crate::smart_preview::prepare(&path, &frame);
                 let photo = path.clone();
@@ -870,6 +892,8 @@ fn source_for_cancellable(
         let profiled = match (&input, &pair.output) {
             _ if pair.profile.is_classic() => false,
             (Some(captured), Some(_)) => {
+                frame.classic_patch_scale =
+                    Some(super::patches::classic_patch_scale(&frame.pixels));
                 match super::camera_profile::apply(&mut frame, &pair.profile, captured) {
                     Ok(()) => true,
                     Err(e) => {
@@ -888,6 +912,7 @@ fn source_for_cancellable(
             _ => false,
         };
         if !profiled {
+            frame.classic_patch_scale = None;
             super::raw_look::apply(&mut frame.pixels);
             frame
                 .provenance
@@ -1573,6 +1598,79 @@ fn zone_key_of(working: [f32; 3]) -> f32 {
     spaces::encode_intermediate(y as f64) as f32
 }
 
+/// What the lighting sliders and Dehaze adapt to: measured on the whole
+/// photo as it was taken, so cropping, turning or straightening it never
+/// changes its light, as in Lightroom, and a preview and an export agree.
+#[derive(Clone, Copy)]
+struct PhotoLight {
+    tones: super::plan::PhotoTones,
+    airlight: [f32; 3],
+}
+
+/// Settings key: "crop" on edits made while the light was measured inside
+/// the crop, which keep it (`camera_profile::stamp`); the whole photo's
+/// otherwise.
+pub(crate) const LIGHT_FROM: &str = "v3LightFrom";
+
+fn photo_light(caches: &V3Caches, source: &Arc<DecodedFrame>) -> PhotoLight {
+    if let Ok(cache) = caches.light.lock()
+        && let Some((photo, light)) = cache.as_ref()
+        && photo.upgrade().is_some_and(|p| Arc::ptr_eq(&p, source))
+    {
+        return *light;
+    }
+    let small = block_means(&source.pixels, 1024);
+    let to_working = spaces::conversion(source.color.primaries, Primaries::DavinciWideGamut)
+        .transpose()
+        .to_cols_array_2d()
+        .map(|r| r.map(|v| v as f32));
+    let keys: Vec<f32> = small
+        .iter()
+        .map(|p| {
+            zone_key_of(std::array::from_fn(|c| {
+                to_working[c][0] * p[0] + to_working[c][1] * p[1] + to_working[c][2] * p[2]
+            }))
+        })
+        .collect();
+    let light = PhotoLight {
+        tones: super::plan::PhotoTones::of(&keys),
+        airlight: super::detail::airlight_of(small.len(), |i| small[i]),
+    };
+    if let Ok(mut cache) = caches.light.lock() {
+        *cache = Some((Arc::downgrade(source), light));
+    }
+    light
+}
+
+/// The picture as the means of square blocks, about `side` along its longer
+/// edge: enough for a statistic of it, without the noise of single pixels.
+fn block_means(image: &image::Rgba32FImage, side: usize) -> Vec<[f32; 3]> {
+    use rayon::prelude::*;
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let block = w.max(h).div_ceil(side).max(1);
+    // Every other pixel each way of a large block is plenty.
+    let step = if block >= 4 { 2 } else { 1 };
+    let data = image.as_raw();
+    (0..h.div_ceil(block))
+        .into_par_iter()
+        .flat_map_iter(|by| {
+            (0..w.div_ceil(block)).map(move |bx| {
+                let (mut sum, mut n) = ([0f32; 3], 0f32);
+                for y in (by * block..((by + 1) * block).min(h)).step_by(step) {
+                    for x in (bx * block..((bx + 1) * block).min(w)).step_by(step) {
+                        let i = (y * w + x) * 4;
+                        for c in 0..3 {
+                            sum[c] += data[i + c];
+                        }
+                        n += 1.;
+                    }
+                }
+                sum.map(|v| v / n)
+            })
+        })
+        .collect()
+}
+
 /// Where the whole prepared picture's tones sit (`PhotoTones`), from the
 /// stored values, for a render of only part of it: exactly what a render of
 /// the whole computes.
@@ -2249,18 +2347,15 @@ fn prepare_copy(
         } else {
             None
         };
-        let raw_scale = if crate::formats::is_raw_file(path) {
-            super::patches::raw_patch_scale(&source.pixels)
-        } else {
-            1.0
-        };
+        let scales =
+            crate::formats::is_raw_file(path).then(|| super::patches::RawScales::of(source));
         super::patches::composite(
             &mut patched,
             edits,
             &source.color,
             source.source_profile.as_deref(),
             captured.as_ref().zip(source.input_domain),
-            raw_scale,
+            scales,
         )?;
     }
     // Flat-field correction divides linear light in the unwarped frame,
@@ -2483,10 +2578,18 @@ fn render(
         None => stored.picture(),
     };
     // Statistics of the whole photo, which a part cannot give.
-    let whole_airlight = window
-        .filter(|_| controls.detail.dehaze != 0.)
-        .map(|_| stored.airlight());
-    let whole_tones = window.map(|_| whole_tones(caches, &source, &stored));
+    let from_crop = edits[LIGHT_FROM] == "crop";
+    let light = (!from_crop).then(|| photo_light(caches, &source));
+    let whole_airlight = match light {
+        Some(light) => Some(light.airlight),
+        None => window
+            .filter(|_| controls.detail.dehaze != 0.)
+            .map(|_| stored.airlight()),
+    };
+    let whole_tones = match light {
+        Some(light) => Some(light.tones),
+        None => window.map(|_| whole_tones(caches, &source, &stored)),
+    };
     // Built lazily: only a pass whose tone controls move needs it.
     let domain = display_domain(&pair, &source)?;
     // The window's part is in each entry (`covers`), not in the key.
@@ -2521,13 +2624,13 @@ fn render(
             (blurs, whole_tones.unwrap_or(tones))
         })
     };
-    // A RAW on a camera profile keeps its colour when brightened, as in
-    // Lightroom. One on the classic look was edited with the paler Exposure,
-    // and keeps that.
-    let raw_exposure = crate::formats::is_raw_file(path) && !pair.profile.is_classic();
+    // A RAW on a camera profile has lighting sliders fitted on that
+    // rendering. One on the classic look was edited with the earlier ones,
+    // and keeps them.
+    let raw_tones = crate::formats::is_raw_file(path) && !pair.profile.is_classic();
     let in_domain = |plan: &mut RenderPlan| {
-        if raw_exposure {
-            plan.set_exposure_colour(super::plan::RAW_EXPOSURE_COLOUR);
+        if raw_tones {
+            plan.use_raw_tones();
         }
         if let Some((input, output)) = &domain {
             plan.set_shared_display_domain(input, output);
@@ -2542,7 +2645,8 @@ fn render(
             &source,
             &kept,
             &controls,
-            (transform, patches, max_dimension),
+            // Dehaze reads the haze of the photo or of the crop.
+            (transform ^ u64::from(from_crop), patches, max_dimension),
             window,
             scale,
             whole_airlight,

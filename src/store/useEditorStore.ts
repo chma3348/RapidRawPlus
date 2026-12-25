@@ -32,6 +32,12 @@ interface EditorState {
   colorV3Error: string | null;
   maskMatteView: boolean;
   setMaskMatteView: (v: boolean) => void;
+  // The mask highlight (utils/maskHighlight.ts): what O chose, null while it
+  // comes and goes by itself; the mask or part pointed at in the list; and
+  // whether a shape slider is held.
+  maskHighlightChosen: boolean | null;
+  hoveredMaskId: string | null;
+  isMaskShaping: boolean;
   // Core Image & Adjustments
   selectedImage: SelectedImage | null;
   adjustments: Adjustments;
@@ -193,6 +199,9 @@ export const useEditorStore = create<EditorState>((set) => ({
 
   zoom: 1,
   maskMatteView: false,
+  maskHighlightChosen: null,
+  hoveredMaskId: null,
+  isMaskShaping: false,
   setMaskMatteView: (v: boolean) => set({ maskMatteView: v }),
   displaySize: { width: 0, height: 0 },
   previewSize: { width: 0, height: 0 },

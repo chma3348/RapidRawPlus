@@ -37,6 +37,14 @@ Against Lightroom's exports of seven unedited RAWs (Oklab x100, through the app'
 
 Exposure paled every RAW: at +1, saturation was about 60% of Lightroom's. `EXPOSURE_COLOUR` takes a quarter of the colour away on the first stop. That is right for JPEGs (their best value too, of five tried), but the pooled fit applied it to RAWs. They have `RAW_EXPOSURE_COLOUR` now, which adds colour instead. The mean colour difference at +1 fell from 2.68 to 0.90 on three RAWs. Classic photos keep the old one.
 
+## Highlights near white
+
+The camera's profile rolls bright light to white, and the exposure sliders then had only grey left to bring back. Near white, colour and detail are now read from the same pixel developed 2 stops darker (`camera_profile::with_headroom`, `cube::input_transform`), so pulling a sky down brings back its gold instead of grey.
+
+## Its lighting and Saturation sliders
+
+Exposure, Highlights, Shadows, Whites, Blacks, Saturation and Vibrance have their own tables on a camera profile (`raw_tones_table.rs`, `RAW_SATURATION` in primary.wgsl), fitted by `tools/fit_raw_tones.py` on seven RAWs against Lightroom's exports. Average difference over 217 pairs: lightness 2.4 before, 1.4 now; colour 3.3 before, 2.4 now. JPEGs and classic RAWs keep the shared tables. Lightroom's Saturation and Vibrance exports were made with Tint 0, so score those with each photo's own white balance nudge, or the difference looks like a hue error.
+
 ## Which photos get it
 
 - **The edit key is `v3RawProfile`:** `adobe-color` (the default), `adobe-portrait`, `adobe-neutral`, `adobe-standard`, `camera:<name>` for the camera's own looks, or `classic`.

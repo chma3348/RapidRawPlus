@@ -28,6 +28,7 @@ import { TEXT_COLOR_KEYS, TextColors, TextVariants, TextWeights } from '../../..
 import { useEditorStore } from '../../../store/useEditorStore';
 import { useUIStore } from '../../../store/useUIStore';
 import { useEditorActions } from '../../../hooks/useEditorActions';
+import { flipPhoto, turnPhoto } from '../../../utils/orientation';
 
 const BASE_RATIO = 1.618;
 const ORIGINAL_RATIO = 0;
@@ -422,16 +423,7 @@ export default function CropPanel() {
   };
 
   const handleStepRotate = (degrees: number) => {
-    const increment = degrees > 0 ? 1 : 3;
-    setAdjustments((prev: Adjustments) => {
-      const newAspectRatio = prev.aspectRatio && prev.aspectRatio !== 0 ? 1 / prev.aspectRatio : null;
-      return {
-        ...prev,
-        aspectRatio: newAspectRatio,
-        orientationSteps: ((prev.orientationSteps || 0) + increment) % 4,
-        rotation: 0,
-      };
-    });
+    setAdjustments((prev: Adjustments) => turnPhoto(prev, degrees > 0, selectedImage));
   };
 
   const resetFineRotation = () => {
@@ -756,10 +748,7 @@ export default function CropPanel() {
                       : 'bg-surface text-text-secondary hover:bg-card-active hover:text-text-primary',
                   )}
                   onClick={() =>
-                    setAdjustments((prev: Adjustments) => ({
-                      ...prev,
-                      flipHorizontal: !prev.flipHorizontal,
-                    }))
+                    setAdjustments((prev: Adjustments) => flipPhoto(prev, 'flipHorizontal', selectedImage))
                   }
                   data-tooltip={t('editor.crop.tooltips.flipHoriz')}
                   whileTap={{ scale: 0.98 }}
@@ -775,7 +764,7 @@ export default function CropPanel() {
                       ? 'bg-accent text-button-text'
                       : 'bg-surface text-text-secondary hover:bg-card-active hover:text-text-primary',
                   )}
-                  onClick={() => setAdjustments((prev: Adjustments) => ({ ...prev, flipVertical: !prev.flipVertical }))}
+                  onClick={() => setAdjustments((prev: Adjustments) => flipPhoto(prev, 'flipVertical', selectedImage))}
                   data-tooltip={t('editor.crop.tooltips.flipVert')}
                   whileTap={{ scale: 0.98 }}
                   transition={{ type: 'spring', stiffness: 400, damping: 17 }}

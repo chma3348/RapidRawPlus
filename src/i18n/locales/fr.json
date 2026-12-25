@@ -611,7 +611,9 @@
         "pasteSettings": "Coller les paramètres",
         "resetSectionSettings": "Réinitialiser les paramètres de la section {{section}}",
         "select": "Sélectionner",
-        "selectPresetTooltip": "Sélectionner un paramètre prédéfini à appliquer"
+        "selectPresetTooltip": "Sélectionner un paramètre prédéfini à appliquer",
+        "showHighlight": "Afficher la surbrillance",
+        "showHighlightTooltip": "Le rouge sur la zone masquée. Il disparaît au premier réglage ; O le rappelle"
       },
       "toggleAnalyticsTooltip": "Basculer l'affichage des analyses",
       "tooltips": {

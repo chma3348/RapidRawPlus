@@ -916,6 +916,7 @@ pub fn decode_float_dng(bytes: &[u8]) -> Result<DecodedFrame> {
         source_profile: None,
         rendered_origin: false,
         input_domain: None,
+        classic_patch_scale: None,
     })
 }
 

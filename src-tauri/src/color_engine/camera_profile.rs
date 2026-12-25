@@ -18,6 +18,7 @@
 //! (raw_look.rs), until the person changes it; so does one whose camera has
 //! no profile here.
 use super::{
+    application::LIGHT_FROM,
     config::{Primaries, ReferenceDomain, SourceColor, Transfer},
     cube::CapturedInput,
     input::DecodedFrame,
@@ -83,13 +84,81 @@ impl ProfileId {
 /// under the person. An unedited photo has nothing to keep.
 pub fn stamp<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
     let mut adjustments = <Value as serde::Deserialize>::deserialize(deserializer)?;
-    if adjustments.get(KEY).is_none()
-        && crate::image_processing::is_image_edited(&adjustments, true, None)
-        && let Some(edits) = adjustments.as_object_mut()
-    {
-        edits.insert(KEY.into(), CLASSIC.into());
+    if has_a_look_to_keep(&adjustments) {
+        // Edits on a camera profile measure the whole photo's light; those
+        // from before measured what was left by the crop and straightening.
+        let classic = adjustments.get(KEY).is_none_or(|p| p == CLASSIC);
+        if classic && is_cropped(&adjustments) {
+            name(&mut adjustments, LIGHT_FROM, "crop");
+        }
+        name_profile(&mut adjustments, ProfileId::classic());
     }
     Ok(adjustments)
+}
+
+/// Whether saved adjustments were chosen on what the photo looked like then.
+/// Stricter than the grid's "edited" badge (`is_image_edited`), which leaves
+/// out settings that move no slider: a look pinned as it was, highlight
+/// recovery turned off, flat-field correction, and a crop from the photo's
+/// top left corner.
+fn has_a_look_to_keep(adjustments: &Value) -> bool {
+    let set = |key: &str| adjustments.get(key).is_some_and(|v| !v.is_null());
+    crate::image_processing::is_image_edited(adjustments, true, None)
+        || set("v3Pipeline")
+        || set("flatFieldProfile")
+        || set("crop")
+        || adjustments
+            .get("v3RawRecovery")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r == "off")
+}
+
+/// Whether the picture shown is not all of the photo, or has black corners.
+fn is_cropped(adjustments: &Value) -> bool {
+    use crate::image_processing::{get_geometry_params_from_json, is_geometry_identity};
+    adjustments.get("crop").is_some_and(|c| !c.is_null())
+        || adjustments["rotation"].as_f64().is_some_and(|r| r != 0.0)
+        || !is_geometry_identity(&get_geometry_params_from_json(adjustments))
+}
+
+fn name_profile(adjustments: &mut Value, profile: ProfileId) {
+    name(adjustments, KEY, profile.0);
+}
+
+fn name(adjustments: &mut Value, key: &str, value: impl Into<Value>) {
+    if adjustments.get(key).is_none()
+        && let Some(edits) = adjustments.as_object_mut()
+    {
+        edits.insert(key.into(), value.into());
+    }
+}
+
+/// Takes the profile off a photo that isn't a RAW: it has none, and reading
+/// a sidecar's text alone can't tell. The photo's name is the sidecar's,
+/// less its extension and, for a virtual copy, the copy's id.
+pub fn only_for_raws(sidecar: &std::path::Path, adjustments: &mut Value) {
+    let photo = sidecar.with_extension("");
+    if !crate::formats::is_raw_file(&photo)
+        && !crate::formats::is_raw_file(photo.with_extension(""))
+    {
+        if has_a_look_to_keep(adjustments) && is_cropped(adjustments) {
+            name(adjustments, LIGHT_FROM, "crop");
+        }
+        if let Some(edits) = adjustments.as_object_mut() {
+            edits.remove(KEY);
+        }
+    }
+}
+
+/// Before a sidecar changed by a library command is saved (settings pasted,
+/// Auto Adjust, a merge's own settings): a photo with no edit until now was
+/// showing the default profile, and its first edit has to say so, or the
+/// next read would take it for one that predates profiles.
+pub fn name_default(adjustments: &mut Value) {
+    if has_a_look_to_keep(adjustments) {
+        name_profile(adjustments, ProfileId::default());
+        name(adjustments, LIGHT_FROM, "photo");
+    }
 }
 
 // ---- The base curve ----
@@ -972,7 +1041,15 @@ fn light(c: [f32; 3]) -> f32 {
 /// out 4 degrees redder and 8% paler than the same picture without noise;
 /// steadied, within one degree and 3%. The sensor reads red and blue only
 /// every other pixel, so no real colour detail is lost.
-fn develop(pixels: &mut image::Rgba32FImage, development: &Development, undo: &Rows) {
+///
+/// `shown` takes the finished picture to the scene light the output
+/// transform shows as it; see `with_headroom`.
+fn develop(
+    pixels: &mut image::Rgba32FImage,
+    development: &Development,
+    undo: &Rows,
+    shown: &(dyn Fn([f32; 3]) -> [f32; 3] + Sync),
+) {
     const STRIP: usize = 64;
     let (width, height) = (pixels.width() as usize, pixels.height() as usize);
     if width == 0 || height == 0 {
@@ -984,6 +1061,7 @@ fn develop(pixels: &mut image::Rgba32FImage, development: &Development, undo: &R
             .collect()
     };
     let samples: &mut [f32] = pixels.as_mut();
+    let ceiling = green_ceiling(samples, undo);
     // The rows either side of each strip, read before any is written.
     let edges: Vec<[Vec<[f32; 3]>; 2]> = (0..height.div_ceil(STRIP))
         .map(|i| {
@@ -1014,10 +1092,119 @@ fn develop(pixels: &mut image::Rgba32FImage, development: &Development, undo: &R
                         }
                     }
                     let scale = light(rows[y + 1][x]).max(0.0) / light(mean).max(1e-6);
-                    p[..3].copy_from_slice(&development.pixel(mean.map(|v| v * scale)));
+                    let camera = mean.map(|v| v * scale);
+                    p[..3].copy_from_slice(&with_headroom(development, shown, camera, ceiling));
                 }
             }
         });
+}
+
+/// Where green clips. A little past one on cameras whose stated white level
+/// is below the sensor's own; merged brackets go well past and never do.
+///
+/// The brightest greens pile up at the ceiling, so it is what nine in ten of
+/// them stay under. The very brightest is no guide: demosaicing overshoots.
+fn green_ceiling(samples: &[f32], undo: &Rows) -> f32 {
+    const LOWEST: f32 = 0.98;
+    const STEP: f32 = 0.002;
+    const BINS: usize = 100;
+    let counts = samples
+        .par_chunks(1 << 16)
+        .map(|part| {
+            let mut counts = [0usize; BINS];
+            for p in part.chunks_exact(4) {
+                let green = mul(undo, [p[0], p[1], p[2]])[1];
+                if green >= LOWEST {
+                    counts[(((green - LOWEST) / STEP) as usize).min(BINS - 1)] += 1;
+                }
+            }
+            counts
+        })
+        .reduce(
+            || [0usize; BINS],
+            |a, b| std::array::from_fn(|i| a[i] + b[i]),
+        );
+    let total: usize = counts.iter().sum();
+    let mut below = 0;
+    for (i, n) in counts.iter().enumerate() {
+        below += n;
+        if below * 10 >= total * 9 {
+            return if total == 0 {
+                1.0
+            } else if i + 1 == BINS {
+                f32::INFINITY
+            } else {
+                (LOWEST + (i + 1) as f32 * STEP).max(1.0)
+            };
+        }
+    }
+    1.0
+}
+
+/// The scene light for a pixel of the finished picture, with what lies past
+/// white kept.
+///
+/// The finished picture stops at white, and just below it a step of one part
+/// in a hundred is a stop of light: taken back to scene light on its own, a
+/// sunset gave Highlights nothing but noise. The sun became a grey patch in
+/// a khaki sky, specks around its edge. So as a pixel nears white, its
+/// colour and detail come from the same pixel developed `HEADROOM` stops
+/// darker, at the brightness that still shows it as white as before.
+fn with_headroom(
+    development: &Development,
+    shown: &(dyn Fn([f32; 3]) -> [f32; 3] + Sync),
+    camera: [f32; 3],
+    ceiling: f32,
+) -> [f32; 3] {
+    const HEADROOM: f32 = 2.0;
+    /// Where the darker development starts to take over, and has.
+    const FROM: f32 = 0.7;
+    const TO: f32 = 0.96;
+    /// How far the light shown as almost white is above the darker one's.
+    const LIFT: f32 = 6.0;
+    /// How much further where every channel clipped: brighter than it reads.
+    const CORE: f32 = 1.0;
+    /// How far red may lead green in the gold beside a clipped light.
+    const GOLD: f32 = 0.6;
+    let picture = development.pixel(camera);
+    let light = shown(picture);
+    let ease = |v: f32, from: f32, to: f32| {
+        let t = ((v - from) / (to - from)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let near_white = ease(luma(picture), FROM, TO);
+    if near_white <= 0.0 {
+        return light;
+    }
+    // Red and blue, lifted by white balance, go on rising after green has
+    // stopped. They are held near it as it nears its ceiling: a sun goes from
+    // orange to gold to white, never to magenta.
+    let (mut within, mut core) = (camera, 0.0);
+    if ceiling.is_finite() {
+        let held = ease(camera[1], 0.6 * ceiling, 0.99 * ceiling);
+        let green = camera[1].min(ceiling);
+        let lead = 1.0 + GOLD * (1.0 - camera[2] / green.max(1e-6)).clamp(0.0, 1.0);
+        within[0] += (camera[0].min(green * lead) - camera[0]) * held;
+        within[2] += (camera[2].min(green) - camera[2]) * held;
+        core = ease(
+            camera[0].min(camera[1]).min(camera[2]),
+            0.8 * ceiling,
+            0.99 * ceiling,
+        );
+    }
+    let scale = (-HEADROOM).exp2();
+    let dark = shown(development.pixel(within.map(|v| v * scale)));
+    let (now, below) = (luma(light), luma(dark));
+    if now <= 0.0 || below <= 0.0 {
+        return light;
+    }
+    let lift = LIFT * (1.0 + CORE * core) / scale;
+    let level = ((now / below).ln() * (1.0 - near_white) + lift.ln() * near_white).exp();
+    std::array::from_fn(|c| light[c] + near_white * (dark[c] * level - light[c]))
+}
+
+fn luma(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
 
 /// Develop a decoded RAW (calibrated scene-linear sRGB) through profile `id`,
@@ -1058,16 +1245,12 @@ pub fn apply(frame: &mut DecodedFrame, id: &ProfileId, input: &CapturedInput) ->
     if let Some(original) = &frame.unrecovered {
         original.restore(&mut frame.pixels);
     }
-    develop(&mut frame.pixels, &development, &undo);
-    super::cube::apply_input_transform(&input.srgb, &mut frame.pixels);
     let back = rows(spaces::conversion(
         Primaries::DavinciWideGamut,
         Primaries::Srgb,
     ));
-    frame.pixels.par_chunks_mut(4).for_each(|p| {
-        let out = mul(&back, [p[0], p[1], p[2]]);
-        p[..3].copy_from_slice(&out);
-    });
+    let shown = |c: [f32; 3]| mul(&back, super::cube::input_transform(&input.srgb, c));
+    develop(&mut frame.pixels, &development, &undo, &shown);
     frame.color = SourceColor {
         primaries: Primaries::Srgb,
         transfer: Transfer::Linear,
@@ -1239,6 +1422,49 @@ mod tests {
     /// Noise must not change what colour a dark patch is on average, and
     /// brightness detail must come through as sharp as it was.
     #[test]
+    fn a_clipped_sun_goes_to_white_without_magenta() {
+        let d = development();
+        let shown = |c: [f32; 3]| c;
+        // Outward from the core: every channel at its limit, then less blue.
+        for blue in [1.6, 1.2, 0.9, 0.6] {
+            let c = with_headroom(&d, &shown, [2.0, 1.0, blue], 1.0);
+            assert!(c.iter().all(|v| v.is_finite() && *v >= 0.0), "{c:?}");
+            assert!(c[1] >= 0.98 * c[2] && c[0] >= 0.98 * c[1], "{blue}: {c:?}");
+        }
+        // A sensor said to go past one, and a merged bracket with no limit.
+        let frame = |g: f32| -> Vec<f32> {
+            (0..1000)
+                .flat_map(|i| {
+                    let g = if i < 990 { g } else { g + 0.05 };
+                    [g, g, g, 1.0]
+                })
+                .collect()
+        };
+        let same = rows(DMat3::IDENTITY);
+        assert!((green_ceiling(&frame(1.066), &same) - 1.066).abs() < 0.005);
+        assert_eq!(green_ceiling(&frame(0.5), &same), 1.0);
+        assert_eq!(green_ceiling(&frame(6.0), &same), f32::INFINITY);
+    }
+
+    #[test]
+    fn light_past_white_is_kept_for_highlights() {
+        let d = development();
+        // The picture's own light, as a transform that is exact would give.
+        let shown = |c: [f32; 3]| c;
+        let at = |v: f32| luma(with_headroom(&d, &shown, [v; 3], 1.0));
+        let mut last = 0.0;
+        for i in 1..=100 {
+            let v = i as f32 / 50.0;
+            let now = at(v);
+            assert!(now > last, "stops rising at {v}");
+            assert!(now >= luma(d.pixel([v; 3])) - 1e-6, "darker at {v}");
+            last = now;
+        }
+        // Ordinary tones are the picture's, untouched.
+        assert_eq!(at(0.05), luma(d.pixel([0.05; 3])));
+    }
+
+    #[test]
     fn noise_does_not_shift_colour() {
         let d = development();
         let same = rows(DMat3::IDENTITY);
@@ -1265,7 +1491,7 @@ mod tests {
         let paleness = |c: [f32; 3]| c[2] / c[0];
         let clean = d.pixel(mean(&noisy));
         let mut steadied = noisy.clone();
-        develop(&mut steadied, &d, &same);
+        develop(&mut steadied, &d, &same, &|c| c);
         let mut alone = noisy;
         for p in alone.pixels_mut() {
             let c = d.pixel([p[0], p[1], p[2]]);
@@ -1276,13 +1502,13 @@ mod tests {
 
         // A one-pixel grey line, crossing strips, stays as bright and sharp.
         let mut line = image::Rgba32FImage::from_fn(9, 150, |x, _| {
-            let v = if x == 4 { 0.5 } else { 0.1 };
+            let v = if x == 4 { 0.2 } else { 0.1 };
             image::Rgba([v, v, v, 1.0])
         });
-        develop(&mut line, &d, &same);
+        develop(&mut line, &d, &same, &|c| c);
         for y in 0..150 {
             for x in 0..9 {
-                let want = d.pixel([if x == 4 { 0.5 } else { 0.1 }; 3]);
+                let want = d.pixel([if x == 4 { 0.2 } else { 0.1 }; 3]);
                 let got = line.get_pixel(x, y);
                 assert!((got[1] - want[1]).abs() < 1e-4, "{x},{y}: {got:?} {want:?}");
             }
@@ -1439,5 +1665,111 @@ mod tests {
         );
         assert!(names.contains(&"Camera ST".to_string()), "{names:?}");
         assert!(choices("Nobody", "Camera 1").is_empty());
+    }
+
+    #[test]
+    fn a_look_kept_without_a_slider_stays_classic() {
+        let read = |json: &str| -> Value {
+            let text = format!(r#"{{"version":1,"rating":0,"adjustments":{json}}}"#);
+            serde_json::from_str::<crate::image_processing::ImageMetadata>(&text)
+                .unwrap()
+                .adjustments
+        };
+        for kept in [
+            r#"{"v3Pipeline":{"engine":"x"}}"#,
+            r#"{"v3RawRecovery":"off"}"#,
+            r#"{"crop":{"x":0,"y":0,"width":3000,"height":2000}}"#,
+            r#"{"flatFieldProfile":"some-profile"}"#,
+        ] {
+            assert!(ProfileId::from_edits(&read(kept)).is_classic(), "{kept}");
+        }
+        for open in [
+            "null",
+            "{}",
+            r#"{"processVersion":3,"crop":null,"v3Pipeline":null,"flatFieldProfile":null}"#,
+        ] {
+            assert!(!ProfileId::from_edits(&read(open)).is_classic(), "{open}");
+        }
+    }
+
+    /// Highlights, Dehaze and the like used to measure what the crop left of
+    /// the photo. Edits cropped then keep that; everything else measures the
+    /// whole photo, so cropping no longer changes the light.
+    #[test]
+    fn only_crops_from_before_measure_the_crop() {
+        use crate::exif_processing::load_sidecar;
+        let dir = tempfile::tempdir().unwrap();
+        let from = |photo: &str, json: &str| {
+            let sidecar = dir.path().join(format!("{photo}.dri"));
+            let text = format!(r#"{{"version":1,"rating":0,"adjustments":{json}}}"#);
+            std::fs::write(&sidecar, text).unwrap();
+            let edits = load_sidecar(&sidecar).adjustments;
+            edits.get(LIGHT_FROM).and_then(Value::as_str) == Some("crop")
+        };
+        let crop = r#""crop":{"x":9,"y":9,"width":300,"height":200}"#;
+        for photo in ["a.ARW", "a.jpg"] {
+            for before in [
+                format!(r#"{{"highlights":-50,{crop}}}"#),
+                r#"{"highlights":-50,"rotation":2.5}"#.into(),
+                r#"{"highlights":-50,"transformVertical":20}"#.into(),
+            ] {
+                assert!(from(photo, &before), "{photo} {before}");
+            }
+            for whole in [
+                "null".into(),
+                r#"{"highlights":-50}"#.into(),
+                format!(r#"{{"highlights":-50,"v3LightFrom":"photo",{crop}}}"#),
+            ] {
+                assert!(!from(photo, &whole), "{photo} {whole}");
+            }
+        }
+        // A RAW on a camera profile was edited since.
+        let since = format!(r#"{{"highlights":-50,"v3RawProfile":"adobe-color",{crop}}}"#);
+        assert!(!from("a.ARW", &since));
+    }
+
+    /// Settings pasted in the library onto a photo never edited: it was
+    /// showing the default profile, and must go on showing it.
+    #[test]
+    fn a_first_edit_from_the_library_keeps_the_profile_shown() {
+        use crate::exif_processing::{load_sidecar, modify_sidecar};
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("a.ARW.dri");
+        let brighten = || {
+            modify_sidecar(&sidecar, |m| {
+                if !m.adjustments.is_object() {
+                    m.adjustments = serde_json::json!({});
+                }
+                m.adjustments["exposure"] = 0.5.into();
+                true
+            })
+            .unwrap();
+        };
+        brighten();
+        assert_eq!(load_sidecar(&sidecar).adjustments[KEY], DEFAULT);
+        // One edited before profiles stays classic.
+        std::fs::write(
+            &sidecar,
+            r#"{"version":1,"rating":0,"adjustments":{"contrast":20}}"#,
+        )
+        .unwrap();
+        brighten();
+        assert_eq!(load_sidecar(&sidecar).adjustments[KEY], CLASSIC);
+        // A photo that isn't a RAW has no profile.
+        let jpeg = dir.path().join("a.jpg.dri");
+        std::fs::write(
+            &jpeg,
+            r#"{"version":1,"rating":0,"adjustments":{"contrast":20}}"#,
+        )
+        .unwrap();
+        assert!(load_sidecar(&jpeg).adjustments.get(KEY).is_none());
+        // A rating is not an edit.
+        std::fs::remove_file(&sidecar).unwrap();
+        modify_sidecar(&sidecar, |m| {
+            m.rating = 3;
+            true
+        })
+        .unwrap();
+        assert!(load_sidecar(&sidecar).adjustments.get(KEY).is_none());
     }
 }

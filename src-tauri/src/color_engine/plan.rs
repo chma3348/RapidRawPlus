@@ -143,6 +143,8 @@ pub const RAW_EXPOSURE_COLOUR: [f32; 4] = [0.3, -0.1, 0.0, 0.0];
 pub struct PhotoTones {
     pub median: f32,
     pub brightest: f32,
+    /// The mean, by which a RAW's Highlights adapts (`raw_zone_tables`).
+    pub mean: f32,
 }
 
 impl PhotoTones {
@@ -157,8 +159,10 @@ impl PhotoTones {
             return Self {
                 median: 0.5,
                 brightest: 0.9,
+                mean: 0.5,
             };
         }
+        let mean = sample.iter().map(|k| *k as f64).sum::<f64>() / sample.len() as f64;
         let mut at = |q: f32| {
             let i = ((sample.len() - 1) as f32 * q).round() as usize;
             *sample.select_nth_unstable_by(i, |a, b| a.total_cmp(b)).1
@@ -166,6 +170,7 @@ impl PhotoTones {
         Self {
             median: at(0.5),
             brightest: at(0.99),
+            mean: mean as f32,
         }
     }
 
@@ -175,6 +180,7 @@ impl PhotoTones {
         Self {
             median: super::tone_zones_table::HIGHLIGHTS_CENTRE,
             brightest: if b == 0. { 0.9 } else { (1. - a) / b },
+            mean: super::tone_zones_table::HIGHLIGHTS_CENTRE,
         }
     }
 
@@ -185,6 +191,33 @@ impl PhotoTones {
         let [a, b, lo, hi] = WHITES_LIFT;
         let whites = (a + b * self.brightest).clamp(lo, hi);
         [[0., 0., shift, 0.], [1., 1., 1., whites], [1.; 4]]
+    }
+
+    /// The zones' tables for a RAW shown through a camera profile, [+100,
+    /// -100, +50, -50], this photo's own: Whites and Highlights read between
+    /// the kinds of photo they were fitted on (`raw_tones_table`).
+    fn raw_zone_tables(&self) -> [[[f32; 4]; super::tone_zones_table::KNOTS]; 4] {
+        use super::raw_tones_table::{
+            BLACKS, HIGHLIGHTS, HIGHLIGHTS_SPAN, NODES, SHADOWS, WHITES, WHITES_SPAN,
+        };
+        let between = |span: [f32; 2], at: f32| {
+            let x = ((at - span[0]) / (span[1] - span[0])).clamp(0., 1.) * (NODES - 1) as f32;
+            let i = (x as usize).min(NODES - 2);
+            (i, x - i as f32)
+        };
+        let (h, hf) = between(HIGHLIGHTS_SPAN, self.mean);
+        let (w, wf) = between(WHITES_SPAN, self.brightest);
+        let mix = |a: f32, b: f32, f: f32| a + (b - a) * f;
+        std::array::from_fn(|slot| {
+            std::array::from_fn(|k| {
+                [
+                    BLACKS[slot][k],
+                    SHADOWS[slot][k],
+                    mix(HIGHLIGHTS[slot][h][k], HIGHLIGHTS[slot][h + 1][k], hf),
+                    mix(WHITES[slot][w][k], WHITES[slot][w + 1][k], wf),
+                ]
+            })
+        })
     }
 }
 
@@ -241,6 +274,8 @@ pub struct RenderPlan {
     pub(crate) neighbourhood: Option<std::sync::Arc<Vec<[f32; 4]>>>,
     /// The captured input and output transforms, for the display domain.
     pub(crate) domain: Option<(std::sync::Arc<CubeLut>, std::sync::Arc<CubeLut>)>,
+    /// A RAW shown through a camera profile (`use_raw_tones`).
+    raw_tones: bool,
 }
 
 impl RenderPlan {
@@ -519,6 +554,7 @@ impl RenderPlan {
         };
         Ok(Self {
             config,
+            raw_tones: false,
             parameters,
             cube,
             look: None,
@@ -569,7 +605,16 @@ impl RenderPlan {
     pub fn set_neighbourhood(&mut self, blurs: std::sync::Arc<Vec<[f32; 4]>>, tones: PhotoTones) {
         self.neighbourhood = Some(blurs);
         self.parameters.basic_flags[2] = 1;
-        self.parameters.zone_adapt = tones.zone_adapt();
+        if self.raw_tones {
+            let [lift, cut, lift_half, cut_half] = tones.raw_zone_tables();
+            self.parameters.zone_lift = lift;
+            self.parameters.zone_cut = cut;
+            self.parameters.zone_lift_half = lift_half;
+            self.parameters.zone_cut_half = cut_half;
+            self.parameters.zone_adapt = [[0.; 4], [1.; 4], [1.; 4]];
+        } else {
+            self.parameters.zone_adapt = tones.zone_adapt();
+        }
     }
 
     /// Run the shared controls on display values: `input` is the captured
@@ -584,8 +629,22 @@ impl RenderPlan {
         );
     }
 
-    pub fn set_exposure_colour(&mut self, colour: [f32; 4]) {
-        self.parameters.exposure_colour = colour;
+    /// Lighting sliders for a RAW shown through a camera profile, fitted on
+    /// that rendering (tools/fit_raw_tones.py). Set before
+    /// `set_neighbourhood`, which brings the photo's own tones.
+    pub fn use_raw_tones(&mut self) {
+        use super::raw_tones_table::EXPOSURE;
+        self.raw_tones = true;
+        self.parameters.basic_flags[3] = 1;
+        if self.parameters.color[0] != 1. {
+            // Its Saturation runs with the selective colour stage.
+            self.parameters.flags[2] = 1;
+        }
+        self.parameters.exposure_colour = RAW_EXPOSURE_COLOUR;
+        // The table's slots are [+2.5, -2.5, +1, -1] stops; the engine's
+        // [+1, +2.5, -1, -2.5].
+        self.parameters.exposure_shape =
+            std::array::from_fn(|k| [2, 0, 3, 1].map(|slot: usize| EXPOSURE[slot][k]));
     }
 
     /// Reuse cached lattices; do not copy millions of entries per slider move.

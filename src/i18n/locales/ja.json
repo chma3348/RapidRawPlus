@@ -611,7 +611,9 @@
         "pasteSettings": "設定を貼り付け",
         "resetSectionSettings": "{{section}}設定をリセット",
         "select": "選択",
-        "selectPresetTooltip": "適用するプリセットを選択"
+        "selectPresetTooltip": "適用するプリセットを選択",
+        "showHighlight": "ハイライトを表示",
+        "showHighlightTooltip": "マスク範囲の赤い表示。調整すると消え、O で戻ります"
       },
       "toggleAnalyticsTooltip": "アナリティクス表示の切り替え",
       "tooltips": {

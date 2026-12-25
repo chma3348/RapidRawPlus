@@ -473,7 +473,7 @@ fn develop(
     // orientation by carrying a marker plane along.
     let unrecovered = unrecovered.oriented(camera.width as u32, camera.height as u32, orientation);
     check_cancel()?;
-    Ok(DecodedFrame { pixels, unrecovered: Some(unrecovered), color: SourceColor {primaries: Primaries::Srgb,transfer: Transfer::Linear,reference: ReferenceDomain::Scene}, source_profile: None, rendered_origin: false, input_domain: None, provenance: InputProvenance {
+    Ok(DecodedFrame { pixels, unrecovered: Some(unrecovered), color: SourceColor {primaries: Primaries::Srgb,transfer: Transfer::Linear,reference: ReferenceDomain::Scene}, source_profile: None, rendered_origin: false, input_domain: None, classic_patch_scale: None, provenance: InputProvenance {
         source_hash: String::new(), transform_decision: "camera_calibration_to_linear_srgb_scene".into(),
         decoder_revision: "v3-bayer-input-1-rawler-424cc109", interpretation: "calibrated_scene_linear_srgb".into(),
         profile_hash: None, calibration: Some(record),

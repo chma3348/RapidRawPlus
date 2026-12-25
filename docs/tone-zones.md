@@ -97,6 +97,10 @@ were left out):
 The photo's median and brightest tones (`PhotoTones` in plan.rs) are taken
 from the unedited picture's tonal key, computed with the zones' regional key.
 
+## Measured on the whole photo
+
+Highlights, Whites, Shadows and Dehaze adapt to the photo. They used to measure what the crop left of it, so cropping changed the light (up to 12 levels on Highlights -80). They now measure the whole decoded photo once (`photo_light`). Edits cropped before this carry `v3LightFrom: "crop"` and render as they did. Dehaze inside a mask still measures the crop.
+
 ## Fit (16 photos: 7 RAWs, 8 JPEGs, the chart)
 
 Typical per-photo error against Lightroom (median over photos of each

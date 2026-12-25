@@ -75,6 +75,7 @@ import {
 } from '../../../utils/adjustments';
 import { useContextMenu } from '../../../context/ContextMenuContext';
 import { OPTION_SEPARATOR, Orientation } from '../../ui/AppProperties';
+import { showsMaskHighlight } from '../../../utils/maskHighlight';
 import { createSubMask } from '../../../utils/maskUtils';
 import { usePresets } from '../../../hooks/usePresets';
 import Text from '../../ui/Text';
@@ -662,6 +663,13 @@ export default function MasksPanel() {
   );
   const onSelectContainer = useCallback((id: string | null) => setEditor({ activeMaskContainerId: id }), [setEditor]);
   const onSelectMask = useCallback((id: string | null) => setEditor({ activeMaskId: id }), [setEditor]);
+
+  // What O chose is for the mask it was pressed on, and nothing is pointed at
+  // or held once the panel is gone (rows can go without a mouse-leave).
+  useEffect(() => {
+    setEditor({ maskHighlightChosen: null });
+  }, [activeMaskContainerId, activeMaskId, setEditor]);
+  useEffect(() => () => setEditor({ hoveredMaskId: null, isMaskShaping: false }), [setEditor]);
 
   const [expandedContainers, setExpandedContainers] = useState<Set<string>>(new Set());
   const [activeDragItem, setActiveDragItem] = useState<DragData | null>(null);
@@ -1900,6 +1908,8 @@ function ContainerRow({
         className={`flex items-center gap-2 p-2 rounded-md transition-colors group
              ${isSelected ? 'bg-surface' : 'hover:bg-card-active'}
              ${borderClass}`}
+        onMouseEnter={() => useEditorStore.getState().setEditor({ hoveredMaskId: container.id })}
+        onMouseLeave={() => useEditorStore.getState().setEditor({ hoveredMaskId: null })}
         onClick={(e) => {
           e.stopPropagation();
           onSelect();
@@ -2073,9 +2083,11 @@ function SubMaskRow({
       hoverTimeoutRef.current = null;
     }
     setIsHovered(true);
+    useEditorStore.getState().setEditor({ hoveredMaskId: subMask.id });
   };
 
   const handleMouseLeave = () => {
+    useEditorStore.getState().setEditor({ hoveredMaskId: null });
     hoverTimeoutRef.current = setTimeout(() => {
       setIsHovered(false);
     }, 1000);
@@ -2379,12 +2391,17 @@ function SettingsPanel({
   const isAiMask = activeSubMask && ['ai-subject', 'ai-foreground', 'ai-sky', 'ai-depth'].includes(activeSubMask.type);
   const isComponentMode = !!activeSubMask;
   const maskMatteView = useEditorStore((st) => st.maskMatteView);
+  const maskHighlightChosen = useEditorStore((st) => st.maskHighlightChosen);
 
   const setMaskContainerAdjustments = (updater: any) => {
     if (!isActive) return;
     const currentAdjustments = container.adjustments;
     const newAdjustments = typeof updater === 'function' ? updater(currentAdjustments) : updater;
     updateContainer(container.id, { adjustments: newAdjustments });
+    // An adjustment is there to be seen: the highlight goes, even one O brought.
+    if (useEditorStore.getState().maskHighlightChosen) {
+      useEditorStore.getState().setEditor({ maskHighlightChosen: null });
+    }
   };
 
   return (
@@ -2415,7 +2432,22 @@ function SettingsPanel({
         canToggleVisibility={false}
         isContentVisible={true}
       >
-        <div className="space-y-4 pt-2">
+        <div
+          className="space-y-4 pt-2"
+          // Shaping the mask shows its area for as long as the slider is held.
+          onPointerDown={(e) => {
+            if (!(e.target as HTMLElement).closest('input[type="range"]')) return;
+            const { setEditor } = useEditorStore.getState();
+            setEditor({ isMaskShaping: true });
+            const release = () => {
+              setEditor({ isMaskShaping: false });
+              window.removeEventListener('pointerup', release);
+              window.removeEventListener('pointercancel', release);
+            };
+            window.addEventListener('pointerup', release);
+            window.addEventListener('pointercancel', release);
+          }}
+        >
           {/* A brush part's Size and Feather first, where they're seen while painting. */}
           {isComponentMode &&
             subMaskConfig.showBrushTools &&
@@ -2435,6 +2467,18 @@ function SettingsPanel({
                 onDragStateChange={onDragStateChange}
               />
             ))}
+          <Switch
+            checked={showsMaskHighlight({
+              mask: displayContainer,
+              chosen: maskHighlightChosen,
+              hovered: false,
+              shaping: false,
+              matte: false,
+            })}
+            label={t('editor.masks.settings.showHighlight')}
+            tooltip={t('editor.masks.settings.showHighlightTooltip')}
+            onChange={(v: boolean) => useEditorStore.getState().setEditor({ maskHighlightChosen: v })}
+          />
           <Switch
             checked={!!(isComponentMode ? activeSubMask.invert : displayContainer.invert)}
             label={isComponentMode ? t('editor.masks.settings.invertComponent') : t('editor.masks.settings.invertMask')}
@@ -2577,11 +2621,7 @@ function SettingsPanel({
         </div>
       </CollapsibleSection>
 
-      <div
-        onMouseEnter={() => setIsMaskControlHovered(true)}
-        onMouseLeave={() => setIsMaskControlHovered(false)}
-        className="flex flex-col gap-2"
-      >
+      <div className="flex flex-col gap-2">
         <ColorV3Controls
           adjustments={displayContainer.adjustments}
           setAdjustments={setMaskContainerAdjustments}

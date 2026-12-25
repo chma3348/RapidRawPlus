@@ -880,9 +880,12 @@ fn main() -> anyhow::Result<()> {
             let adjustments = json!({"aiPatches": [{
                 "id": "p", "visible": true, "patchData": payload,
             }]});
-            let composite =
-                darkroom_index::image_loader::composite_patches_on_image(&opened, &adjustments)?
-                    .to_rgba8();
+            let composite = darkroom_index::image_loader::composite_patches_on_image(
+                &opened,
+                &adjustments,
+                None,
+            )?
+            .to_rgba8();
             if used_mask.is_none() {
                 let m = payload["mask"].as_str().unwrap_or_default();
                 let bytes = general_purpose::STANDARD.decode(m)?;

@@ -240,6 +240,9 @@ export interface Adjustments {
   v3RawRecovery?: 'off' | 'neutral_green_v1';
   /** The camera profile a RAW is developed through; 'classic' is the look before there were profiles. */
   v3RawProfile?: string;
+  /** What Highlights, Whites and Dehaze adapt to: the whole photo, or, on
+   *  edits from before it was so, what the crop left. */
+  v3LightFrom?: 'photo' | 'crop';
   /** Diagnostic source snapshot refreshed by the backend when saving. */
   v3Input?: Record<string, unknown>;
   transformDistortion: number;
@@ -306,6 +309,8 @@ export interface AiPatchResultVariant {
   color: string;
   mask: string;
   encoding?: 'gamma' | 'linear' | string;
+  /** The scale a RAW's patch was made at; none for one that predates camera profiles. */
+  rawScale?: number | null;
   prompt?: string;
   debugRunId?: string;
   debugDir?: string | null;
@@ -633,6 +638,7 @@ export const INITIAL_ADJUSTMENTS: Adjustments = {
   orientationSteps: 0,
   processVersion: 3,
   v3RawProfile: 'adobe-color',
+  v3LightFrom: 'photo',
   rotation: 0,
   saturation: 0,
   sectionVisibility: {

@@ -47,6 +47,8 @@ export default function LUTControl({
   const selectedImagePath = useEditorStore((state) => state.selectedImage?.path ?? null);
   const isImageReady = useEditorStore((state) => state.selectedImage?.isReady ?? false);
 
+  const profile = useEditorStore((state) => state.adjustments.v3RawProfile ?? '');
+
   const [isExpanded, setIsExpanded] = useState(false);
   const [entries, setEntries] = useState<LutEntry[]>([]);
   const [previews, setPreviews] = useState<Record<string, string | null>>({});
@@ -100,7 +102,7 @@ export default function LUTControl({
     if (!isExpanded || !selectedImagePath || !isImageReady || entries.length === 0) {
       return;
     }
-    const cacheKey = `${selectedImagePath}|${entries.map((entry) => entry.path).join(',')}`;
+    const cacheKey = `${selectedImagePath}|${profile}|${entries.map((entry) => entry.path).join(',')}`;
     const cached = previewCache.current.get(cacheKey);
     if (cached) {
       setPreviews(cached);
@@ -129,7 +131,7 @@ export default function LUTControl({
     return () => {
       isActive = false;
     };
-  }, [isExpanded, selectedImagePath, isImageReady, entries]);
+  }, [isExpanded, selectedImagePath, isImageReady, entries, profile]);
 
   const handleImport = async () => {
     try {

@@ -611,7 +611,9 @@
         "pasteSettings": "Colar Configurações",
         "resetSectionSettings": "Redefinir Configurações de {{section}}",
         "select": "Selecionar",
-        "selectPresetTooltip": "Selecione uma predefinição para aplicar"
+        "selectPresetTooltip": "Selecione uma predefinição para aplicar",
+        "showHighlight": "Mostrar destaque",
+        "showHighlightTooltip": "O vermelho sobre a área da máscara. Some ao ajustar; O traz de volta"
       },
       "toggleAnalyticsTooltip": "Alternar Exibição de Análises",
       "tooltips": {

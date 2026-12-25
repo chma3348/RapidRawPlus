@@ -313,6 +313,13 @@ pub fn is_current(photo: &Path) -> bool {
     })
 }
 
+/// Whether `photo`'s preview lacks how its sensor was read: made before
+/// camera profiles, it shows the classic look where the photo itself does
+/// not.
+pub fn lacks_calibration(photo: &Path) -> bool {
+    read_header(&path_for(photo)).is_some_and(|(h, _)| h.calibration.is_none())
+}
+
 fn read_header(path: &Path) -> Option<(Header, u64)> {
     let mut f = fs::File::open(path).ok()?;
     let mut magic = [0u8; 8];
@@ -578,6 +585,7 @@ pub fn read_frame(photo: &Path) -> Result<Option<DecodedFrame>> {
             .and_then(|p| general_purpose::STANDARD.decode(p).ok()),
         rendered_origin: false,
         input_domain: None,
+        classic_patch_scale: None,
     }))
 }
 
@@ -710,6 +718,7 @@ mod tests {
             source_profile: None,
             rendered_origin: false,
             input_domain: None,
+            classic_patch_scale: None,
         }
     }
 

@@ -611,7 +611,9 @@
         "pasteSettings": "Pegar ajustes",
         "resetSectionSettings": "Restablecer ajustes de {{section}}",
         "select": "Seleccionar",
-        "selectPresetTooltip": "Selecciona un ajuste preestablecido para aplicar"
+        "selectPresetTooltip": "Selecciona un ajuste preestablecido para aplicar",
+        "showHighlight": "Mostrar resaltado",
+        "showHighlightTooltip": "El rojo sobre el área enmascarada. Desaparece al ajustar; O lo recupera"
       },
       "toggleAnalyticsTooltip": "Alternar vista de análisis",
       "tooltips": {

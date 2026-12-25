@@ -165,6 +165,11 @@ fn compress_gamut(rgb: [f32; 3]) -> [f32; 3] {
 
 /// Develop a decoded RAW's pixels (calibrated scene-linear sRGB) in place.
 pub fn apply(pixels: &mut Rgba32FImage) {
+    apply_to(pixels);
+}
+
+/// The same for any run of RGBA pixels.
+pub fn apply_to(pixels: &mut [f32]) {
     let m = spaces::conversion(Primaries::Srgb, Primaries::DavinciWideGamut)
         .transpose()
         .to_cols_array_2d();

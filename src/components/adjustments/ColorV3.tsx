@@ -67,7 +67,8 @@ function RawProfile({ adjustments, setAdjustments }: { adjustments: any; setAdju
     let current = true;
     setProfiles([]);
     if (path && ready) {
-      const edits = { v3RawProfile: useEditorStore.getState().adjustments.v3RawProfile };
+      const { v3RawProfile, v3RawRecovery } = useEditorStore.getState().adjustments as any;
+      const edits = { v3RawProfile, v3RawRecovery };
       invoke<Array<{ id: string; name: string }>>('raw_profiles', { path, edits })
         .then((found) => current && setProfiles(found))
         .catch((e) => console.warn('Could not list camera profiles:', e));
@@ -454,8 +455,9 @@ export default function ColorV3Controls({
 }) {
   const { t } = useTranslation();
   // A RAW opens with Lightroom's default sharpening and colour noise
-  // reduction, so its sliders start (and reset) there.
-  const isRaw = useEditorStore((s) => s.selectedImage?.isRaw) ?? false;
+  // reduction, so its sliders start (and reset) there. A mask (which has no
+  // effects) starts at nothing: its amounts come on top of the photo's.
+  const isRaw = (useEditorStore((s) => s.selectedImage?.isRaw) ?? false) && showEffects;
   const values: V3Controls = { ...defaultV3Controls(isRaw), ...adjustments.v3 };
   const renderError = useEditorStore((s) => s.colorV3Error);
   const selectedPath = useEditorStore((s) => s.selectedImage?.path);

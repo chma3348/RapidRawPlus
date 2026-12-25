@@ -611,7 +611,9 @@
         "pasteSettings": "설정 붙여넣기",
         "resetSectionSettings": "{{section}} 설정 초기화",
         "select": "선택",
-        "selectPresetTooltip": "적용할 프리셋 선택"
+        "selectPresetTooltip": "적용할 프리셋 선택",
+        "showHighlight": "강조 표시",
+        "showHighlightTooltip": "마스크 영역의 빨간 표시. 조정하면 사라지고 O로 다시 표시됩니다"
       },
       "toggleAnalyticsTooltip": "분석 표시 전환",
       "tooltips": {

@@ -444,6 +444,7 @@ pub fn load_image_with_orientation(
 pub fn composite_patches_on_image(
     base_image: &DynamicImage,
     current_adjustments: &Value,
+    raw_scales: Option<crate::color_engine::patches::RawScales>,
 ) -> Result<DynamicImage> {
     let patches_val = match current_adjustments.get("aiPatches") {
         Some(val) => val,
@@ -538,6 +539,12 @@ pub fn composite_patches_on_image(
         // deep-shadow values survive 8-bit storage; decode back to linear
         // here before compositing onto the linear base image.
         let gamma_encoded = patch_data.get("encoding").and_then(|v| v.as_str()) == Some("gamma");
+        // A RAW's patch made on another camera profile may be scaled
+        // differently from the picture it goes onto here.
+        let gain = match raw_scales {
+            Some(s) if gamma_encoded => s.of_patch(patch_data) / s.now,
+            _ => 1.0,
+        };
 
         let color_b64 = patch_data
             .get("color")
@@ -570,7 +577,7 @@ pub fn composite_patches_on_image(
                         let patch_pixel = color_image_f32.get_pixel(x as u32, y as u32);
                         let decode = |v: f32| {
                             if gamma_encoded {
-                                v.powf(crate::ai_processing::LAMA_GAMMA)
+                                v.powf(crate::ai_processing::LAMA_GAMMA) * gain
                             } else {
                                 v
                             }

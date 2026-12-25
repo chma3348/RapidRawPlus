@@ -56,15 +56,69 @@ pub fn visible(edits: &Value) -> Vec<&Value> {
 
 /// The scale a RAW's patches are made at: the picture divided by this fits
 /// eight bits but for its brightest 0.1% (specular highlights). A power of
-/// two, so the tool that makes a patch and the render that places it, both
-/// measuring the same decoded picture, can never disagree.
+/// two. It depends on the profile the RAW is developed through, so a patch
+/// keeps the one it was made at (`tag_raw_scale`).
 pub fn raw_patch_scale(pixels: &Rgba32FImage) -> f32 {
+    scale_of(&sampled(pixels))
+}
+
+/// The scale the same picture has on the classic look, from its pixels
+/// before any look: what patches made before profiles were made at.
+pub fn classic_patch_scale(undeveloped: &Rgba32FImage) -> f32 {
+    let mut some = sampled(undeveloped);
+    super::raw_look::apply_to(&mut some);
+    scale_of(&some)
+}
+
+/// A RAW's patch scales: of the picture as developed now, and on the
+/// classic look, which patches that don't say theirs were made on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RawScales {
+    pub now: f32,
+    pub classic: f32,
+}
+
+impl RawScales {
+    pub fn of(frame: &super::input::DecodedFrame) -> Self {
+        let now = raw_patch_scale(&frame.pixels);
+        Self {
+            now,
+            classic: frame.classic_patch_scale.unwrap_or(now),
+        }
+    }
+    /// The scale a patch was made at.
+    pub fn of_patch(&self, data: &Value) -> f32 {
+        data[RAW_SCALE]
+            .as_f64()
+            .map(|s| s as f32)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(self.classic)
+    }
+}
+
+const RAW_SCALE: &str = "rawScale";
+
+/// Records on a newly made patch the scale of the picture it was made from.
+pub fn tag_raw_scale(data: &mut Value, scales: Option<RawScales>) {
+    if let (Some(data), Some(scales)) = (data.as_object_mut(), scales) {
+        data.insert(RAW_SCALE.into(), scales.now.into());
+    }
+}
+
+fn sampled(pixels: &Rgba32FImage) -> Vec<f32> {
     let raw = pixels.as_raw();
-    let n = raw.len() / 4;
-    let stride = (n / 400_000).max(1);
-    let mut peaks: Vec<f32> = (0..n)
+    let stride = (raw.len() / 4 / 400_000).max(1);
+    raw.chunks_exact(4)
         .step_by(stride)
-        .map(|i| raw[i * 4].max(raw[i * 4 + 1]).max(raw[i * 4 + 2]))
+        .flatten()
+        .copied()
+        .collect()
+}
+
+fn scale_of(raw: &[f32]) -> f32 {
+    let mut peaks: Vec<f32> = raw
+        .chunks_exact(4)
+        .map(|p| p[0].max(p[1]).max(p[2]))
         .filter(|v| v.is_finite())
         .collect();
     if peaks.is_empty() {
@@ -76,23 +130,24 @@ pub fn raw_patch_scale(pixels: &Rgba32FImage) -> f32 {
 }
 
 /// Composite every visible patch onto `base`, which is in `color`.
-/// `raw_scale` is `raw_patch_scale` of a RAW's decoded picture (1 for
-/// anything else): what its gamma-stored patches are multiplied back by.
+/// `scales` are a RAW's (none for anything else): what its gamma-stored
+/// patches are multiplied back by.
 pub fn composite(
     base: &mut Rgba32FImage,
     edits: &Value,
     color: &SourceColor,
     source_profile: Option<&[u8]>,
     input_transform: Option<(&CapturedInput, InputDomain)>,
-    raw_scale: f32,
+    scales: Option<RawScales>,
 ) -> Result<()> {
     let patches = visible(edits);
     if patches.is_empty() {
         return Ok(());
     }
     let (width, height) = base.dimensions();
-    let conversion = conversion_key(color, source_profile, input_transform, raw_scale);
     for patch in patches {
+        let raw_scale = scales.map_or(1.0, |s| s.of_patch(&patch["patchData"]));
+        let conversion = conversion_key(color, source_profile, input_transform, raw_scale);
         let opacity = (patch["opacity"].as_f64().unwrap_or(100.0) as f32 / 100.0).clamp(0.0, 1.0);
         let key = (layer_identity(patch), conversion, width, height);
         let cached = layers().lock().ok().and_then(|mut c| c.find(&key));
@@ -145,6 +200,7 @@ fn layer_identity(patch: &Value) -> u64 {
         &data["color"],
         &data["mask"],
         &data["encoding"],
+        &data[RAW_SCALE],
         &patch["feather"],
     ] {
         hash_value(&mut hasher, part, &[]);
@@ -661,6 +717,13 @@ fn srgb_decode(v: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(scale: f32) -> Option<RawScales> {
+        Some(RawScales {
+            now: scale,
+            classic: scale,
+        })
+    }
     use serde_json::json;
 
     fn patch_json(colour: image::RgbImage, mask: image::GrayImage, encoding: &str) -> Value {
@@ -702,7 +765,7 @@ mod tests {
             &display_source(),
             None,
             None,
-            1.0,
+            None,
         )
         .unwrap();
         let got = base.get_pixel(0, 0);
@@ -726,7 +789,7 @@ mod tests {
             &display_source(),
             None,
             None,
-            1.0,
+            None,
         )
         .unwrap();
         let want = (128.0f32 / 255.0).powf(STORED_GAMMA);
@@ -746,11 +809,46 @@ mod tests {
             &display_source(),
             None,
             None,
-            4.0,
+            at(4.0),
         )
         .unwrap();
         let want = 4.0 * (128.0f32 / 255.0).powf(STORED_GAMMA);
         assert!((base.get_pixel(0, 0)[0] - want).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_patch_keeps_the_scale_it_was_made_at() {
+        let shown = RawScales {
+            now: 128.0,
+            classic: 32.0,
+        };
+        // Made before profiles: on the classic look, whatever is shown now.
+        assert_eq!(shown.of_patch(&json!({"color": "x"})), 32.0);
+        assert_eq!(shown.of_patch(&json!({"rawScale": null})), 32.0);
+        let mut made = json!({"color": "x"});
+        tag_raw_scale(&mut made, Some(shown));
+        // Seen on another profile later, it is still what it was.
+        let later = RawScales {
+            now: 32.0,
+            classic: 32.0,
+        };
+        assert_eq!(later.of_patch(&made), 128.0);
+        let mut jpeg = json!({"color": "x"});
+        tag_raw_scale(&mut jpeg, None);
+        assert!(jpeg.get("rawScale").is_none());
+    }
+
+    #[test]
+    fn the_classic_scale_is_the_developed_pictures() {
+        let undeveloped = Rgba32FImage::from_fn(900, 700, |x, y| {
+            image::Rgba([x as f32 / 300.0, y as f32 / 500.0, 0.4, 1.0])
+        });
+        let mut developed = undeveloped.clone();
+        super::super::raw_look::apply(&mut developed);
+        assert_eq!(
+            classic_patch_scale(&undeveloped),
+            raw_patch_scale(&developed)
+        );
     }
 
     #[test]
@@ -782,7 +880,7 @@ mod tests {
             &display_source(),
             None,
             None,
-            1.0,
+            None,
         )
         .unwrap();
         assert!(
@@ -806,7 +904,7 @@ mod tests {
         edits["aiPatches"][0]["visible"] = Value::Bool(false);
         let mut base = image::ImageBuffer::from_pixel(2, 2, image::Rgba([0.1f32, 0.1, 0.1, 1.0]));
         let before = base.clone();
-        composite(&mut base, &edits, &display_source(), None, None, 1.0).unwrap();
+        composite(&mut base, &edits, &display_source(), None, None, None).unwrap();
         assert_eq!(base, before);
     }
 
@@ -938,7 +1036,15 @@ mod tests {
                 // Twice: built, then from the cache.
                 for _ in 0..2 {
                     let mut got = textured_base(photo.0, photo.1);
-                    composite(&mut got, &edits, &display_source(), None, None, raw_scale).unwrap();
+                    composite(
+                        &mut got,
+                        &edits,
+                        &display_source(),
+                        None,
+                        None,
+                        at(raw_scale),
+                    )
+                    .unwrap();
                     assert!(
                         got.as_raw()
                             .iter()
@@ -959,7 +1065,7 @@ mod tests {
         edits["aiPatches"][0]["id"] = json!("empty-mask");
         let mut base = textured_base(8, 8);
         let before = base.clone();
-        composite(&mut base, &edits, &display_source(), None, None, 1.0).unwrap();
+        composite(&mut base, &edits, &display_source(), None, None, None).unwrap();
         assert_eq!(base, before);
     }
 
@@ -1031,7 +1137,7 @@ mod tests {
         for value in [40u8, 200] {
             let mut base =
                 image::ImageBuffer::from_pixel(6, 6, image::Rgba([0.0f32, 0.0, 0.0, 1.0]));
-            composite(&mut base, &make(value), &display_source(), None, None, 1.0).unwrap();
+            composite(&mut base, &make(value), &display_source(), None, None, None).unwrap();
             let want = (value as f32 / 255.0).powf(STORED_GAMMA);
             assert!((base.get_pixel(3, 3)[0] - want).abs() < 1e-5);
         }
@@ -1070,7 +1176,7 @@ mod tests {
                 let mut want = textured_base(size.0, size.1);
                 reference(&mut want, &edits, &display_source(), 1.0).unwrap();
                 let mut got = textured_base(size.0, size.1);
-                composite(&mut got, &edits, &display_source(), None, None, 1.0).unwrap();
+                composite(&mut got, &edits, &display_source(), None, None, None).unwrap();
                 let same = got
                     .as_raw()
                     .iter()

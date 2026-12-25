@@ -17,10 +17,10 @@ import {
   v3ForPaste,
   mergePastedV3,
 } from '../utils/adjustments';
-import { calculateCenteredCrop } from '../utils/cropUtils';
 import { Invokes } from '../components/ui/AppProperties';
 import { globalImageCache } from '../utils/ImageLRUCache';
 import { syncFillAdjustmentMasks } from '../utils/fillAdjustmentMasks';
+import { carryShapes, turnPhoto } from '../utils/orientation';
 
 export const debouncedSetHistory = debounce((newAdj: Adjustments) => {
   useEditorStore.getState().pushHistory(newAdj);
@@ -46,9 +46,8 @@ export function useEditorActions() {
     (value: Partial<Adjustments> | ((prev: Adjustments) => Adjustments)) => {
       setEditor((state) => {
         const prev = state.adjustments;
-        const newAdjustments = syncFillAdjustmentMasks(
-          typeof value === 'function' ? value(prev) : { ...prev, ...value },
-        );
+        const changed = typeof value === 'function' ? value(prev) : { ...prev, ...value };
+        const newAdjustments = syncFillAdjustmentMasks(carryShapes(prev, changed, state.selectedImage));
         debouncedSetHistory(newAdjustments);
         return { adjustments: newAdjustments };
       });
@@ -58,23 +57,8 @@ export function useEditorActions() {
 
   const handleRotate = useCallback(
     (degrees: number) => {
-      const { selectedImage, adjustments } = useEditorStore.getState();
-      const increment = degrees > 0 ? 1 : 3;
-      const newAspectRatio =
-        adjustments.aspectRatio && adjustments.aspectRatio !== 0 ? 1 / adjustments.aspectRatio : null;
-      const newOrientationSteps = ((adjustments.orientationSteps || 0) + increment) % 4;
-      const newCrop =
-        selectedImage?.width && selectedImage?.height
-          ? calculateCenteredCrop(selectedImage.width, selectedImage.height, newOrientationSteps, newAspectRatio)
-          : null;
-
-      setAdjustments((prev) => ({
-        ...prev,
-        aspectRatio: newAspectRatio,
-        orientationSteps: newOrientationSteps,
-        rotation: 0,
-        crop: newCrop,
-      }));
+      const { selectedImage } = useEditorStore.getState();
+      setAdjustments((prev) => turnPhoto(prev, degrees > 0, selectedImage));
     },
     [setAdjustments],
   );

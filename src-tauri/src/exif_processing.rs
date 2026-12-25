@@ -128,6 +128,7 @@ fn read_sidecar(sidecar_path: &Path) -> Result<(ImageMetadata, bool), String> {
     }
     let mut meta = serde_json::from_str::<ImageMetadata>(&content)
         .map_err(|e| format!("Could not understand {}: {e}", sidecar_path.display()))?;
+    crate::color_engine::camera_profile::only_for_raws(sidecar_path, &mut meta.adjustments);
 
     let mut healed = false;
     if let Some(ref mut exif_map) = meta.exif {
@@ -207,6 +208,8 @@ pub fn modify_sidecar(
         let as_read = healed.then(|| meta.clone());
         migrate_in_memory(sidecar_path, &mut meta);
         if change(&mut meta) {
+            crate::color_engine::camera_profile::name_default(&mut meta.adjustments);
+            crate::color_engine::camera_profile::only_for_raws(sidecar_path, &mut meta.adjustments);
             write_sidecar(sidecar_path, &meta)?;
         } else if let Some(trimmed) = as_read {
             write_sidecar(sidecar_path, &trimmed)?;

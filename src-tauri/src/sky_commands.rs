@@ -49,6 +49,9 @@ pub struct SkySession {
     path: String,
     orientation: (u8, bool, bool),
     gamma: bool,
+    /// A RAW's scale, and the camera profile it was developed through.
+    raw_scales: Option<crate::color_engine::patches::RawScales>,
+    profile: Option<crate::color_engine::camera_profile::ProfileId>,
     base: Arc<RgbImage>,
     /// The sky as detected, before any brushing.
     detected: Arc<GrayImage>,
@@ -213,9 +216,12 @@ pub async fn prepare_sky_replacement(
     app_handle: tauri::AppHandle,
 ) -> Result<Option<SkyPreparation>, String> {
     let orientation = (orientation_steps, flip_horizontal, flip_vertical);
+    let (source, _) = crate::file_management::parse_virtual_path(&path);
+    let profile = state.v3.shown_profile(&source);
     if let Some(s) = state.sky_session.lock().unwrap().as_ref()
         && s.path == path
         && s.orientation == orientation
+        && s.profile == profile
     {
         return Ok(Some(SkyPreparation {
             coverage: coverage(&s.alpha),
@@ -227,7 +233,8 @@ pub async fn prepare_sky_replacement(
     if cached_only == Some(true) {
         return Ok(None);
     }
-    let (image, is_raw) = crate::get_full_image_for_processing(&state)?;
+    let (image, raw_scales) = crate::get_full_image_for_processing(&state)?;
+    let is_raw = raw_scales.is_some();
     // The mask model wants something that looks like a photograph, which a
     // linear RAW does not until it has had a default development.
     let mut for_mask = image.clone();
@@ -287,7 +294,11 @@ pub async fn prepare_sky_replacement(
             &context,
             &state,
             &path,
-            &serde_json::json!({"processVersion": 3, "v3": {}}),
+            &crate::color_engine::application::in_shown_profile(
+                &state,
+                &path,
+                serde_json::json!({"processVersion": 3, "v3": {}}),
+            ),
             Some(1024),
         )
         .map_err(|e| format!("Could not render the photo to match the sky to it: {e:#}"))?;
@@ -312,6 +323,8 @@ pub async fn prepare_sky_replacement(
         path,
         orientation,
         gamma: is_raw,
+        raw_scales,
+        profile,
         base: Arc::new(base),
         detected: Arc::new(found.mask.clone()),
         alpha: Arc::new(found.mask),
@@ -535,7 +548,7 @@ pub async fn preview_sky_replacement(
     app_handle: tauri::AppHandle,
 ) -> Result<String, String> {
     log::info!("sky: preview with {plate}");
-    let (base, alpha, gamma, plate_image, look) =
+    let (base, alpha, (gamma, _), plate_image, look) =
         session_inputs(&state, &app_handle, &plate, Size::Panel)
             .inspect_err(|e| log::warn!("sky: preview refused: {e}"))?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -626,8 +639,9 @@ async fn sky_patch(
     app_handle: tauri::AppHandle,
 ) -> Result<serde_json::Value, String> {
     let started = std::time::Instant::now();
-    let (base, alpha, gamma, plate_image, look) = session_inputs(&state, &app_handle, &plate, size)
-        .inspect_err(|e| log::warn!("sky: refused: {e}"))?;
+    let (base, alpha, (gamma, raw_scales), plate_image, look) =
+        session_inputs(&state, &app_handle, &plate, size)
+            .inspect_err(|e| log::warn!("sky: refused: {e}"))?;
     tauri::async_runtime::spawn_blocking(move || {
         let plate_image = match &look {
             Some(look) => plate_in_raw_light(&plate_image, look),
@@ -642,7 +656,9 @@ async fn sky_patch(
         )
         .map_err(|e| e.to_string())?
         .to_rgb8();
-        encode_patch(&base, &result, &alpha, &options, gamma)
+        let mut patch = encode_patch(&base, &result, &alpha, &options, gamma)?;
+        crate::color_engine::patches::tag_raw_scale(&mut patch, raw_scales);
+        Ok::<_, String>(patch)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -659,7 +675,7 @@ async fn sky_patch(
 type Inputs = (
     Arc<RgbImage>,
     Arc<GrayImage>,
-    bool,
+    (bool, Option<crate::color_engine::patches::RawScales>),
     Arc<DynamicImage>,
     Option<Arc<RawLook>>,
 );
@@ -707,7 +723,7 @@ fn session_inputs(
     Ok((
         base.clone(),
         alpha.clone(),
-        session.gamma,
+        (session.gamma, session.raw_scales),
         plate_image,
         session.look.clone(),
     ))

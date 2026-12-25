@@ -216,12 +216,27 @@ fn apply_contrast(rgb: vec3<f32>) -> vec3<f32> {
 // a little as they saturate, as they do in Resolve.
 fn resolve_saturation(rgb: vec3<f32>) -> vec3<f32> {
     let s = parameters.color.x;
-    if s == 1.0 { return rgb; }
+    // A RAW on a camera profile has Lightroom's instead (RAW_SATURATION).
+    if s == 1.0 || parameters.basic_flags.w == 1u { return rgb; }
     let logged = vec3<f32>(channel_key(rgb.r), channel_key(rgb.g), channel_key(rgb.b));
     let y = dot(logged, vec3<f32>(0.2126, 0.7152, 0.0722));
     let mixed = y + (logged - vec3<f32>(y)) * s;
     return max(vec3<f32>(decode_intermediate_soft(mixed.r), decode_intermediate_soft(mixed.g), decode_intermediate_soft(mixed.b)), vec3<f32>(0.0));
 }
+// Lightroom's Saturation and Vibrance on a RAW, per colour of the mixer's
+// bands (red, orange, yellow, green, aqua, blue, purple, magenta), measured on
+// its exports of seven (docs/raw-look.md): [how much colour Saturation +100
+// adds, Vibrance's strength in octaves (per unit, per unit squared), how much
+// Vibrance darkens]. Its profile makes foliage take nearly twice the colour
+// skin does, Vibrance spares skin, and both hold a colour's lightness, but
+// for blues, which Vibrance deepens.
+const RAW_SATURATION = array<vec4<f32>,8>(
+    vec4<f32>(0.99, 0.00, 0.47, 0.01), vec4<f32>(0.88, 0.61, 0.08, 0.03),
+    vec4<f32>(1.54, 1.22, 0.14, 0.01), vec4<f32>(1.47, 1.40, 0.15, 0.00),
+    vec4<f32>(1.01, 0.83, 0.38, 0.01), vec4<f32>(0.93, 0.91, 0.50, 0.12),
+    vec4<f32>(0.56, 0.57, 0.63, 0.14), vec4<f32>(0.87, 0.35, 0.36, 0.02));
+// What a colour with no clear hue takes.
+const RAW_SATURATION_MUTED = vec4<f32>(1.04, 0.78, 0.62, 0.02);
 fn decode_intermediate_soft(v: f32) -> f32 {
     if v <= 0.02740668 { return v / 10.44426855; }
     return exp2(v / 0.07329248 - 7.0) - 0.0075;
@@ -445,6 +460,7 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
     // in full and fades out at its neighbours' centres, as Lightroom's do.
     let centers=array<f32,8>(20.0,42.0,99.0,138.0,166.0,249.0,319.0,338.0);
     var delta=vec3<f32>(0.0);
+    var raw_reach=RAW_SATURATION_MUTED;
     let a_deg=degrees(angle);
     for(var i=0u;i<8u;i++) {
         let c0=centers[i];
@@ -454,6 +470,8 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
         if along<span {
             let t=smoothstep(0.0,1.0,along/span);
             delta=parameters.bands[i].xyz*(1.0-t)+parameters.bands[(i+1u)%8u].xyz*t;
+            var reach=RAW_SATURATION;
+            raw_reach=mix(raw_reach, mix(reach[i], reach[(i+1u)%8u], t), protect);
         }
     }
     delta*=protect;
@@ -481,7 +499,17 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
     if v<0.0 {
         vibrance=max(1.0-0.97*pow(-v,0.82)*(1.0-0.52*(1.0-muted)),0.0);
     }
-    // Saturation itself is Resolve's now (resolve_saturation, above).
+    // Saturation itself is Resolve's now (resolve_saturation, above), but on
+    // a RAW shown through a camera profile, where both are Lightroom's.
+    var deepen=1.0;
+    if parameters.basic_flags.w==1u {
+        if v>0.0 {
+            vibrance=exp2((raw_reach.y*v+raw_reach.z*v*v)*muted);
+            deepen=1.0-raw_reach.w*v*mix(0.5,1.0,v);
+        }
+        let s=parameters.color.x-1.0;
+        vibrance*=max(1.0+s*select(1.0,raw_reach.x,s>0.0),0.0);
+    }
     // Saturation and Luminance as strong as Lightroom's: -100 takes a
     // band's colour away entirely, +100 nearly doubles it; darkening goes
     // further than lightening.
@@ -495,7 +523,7 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
     if delta.y<0.0 { band_chroma=max(1.0+delta.y*sat_reach,0.0); }
     let band_lightness=select(MIXER_LIGHTEN,MIXER_DARKEN,delta.z<0.0)*vivid;
     let c=chroma*vibrance*band_chroma;
-    lab=vec3<f32>(lab.x*exp2(delta.z*band_lightness),cos(h)*c,sin(h)*c);
+    lab=vec3<f32>(lab.x*deepen*exp2(delta.z*band_lightness),cos(h)*c,sin(h)*c);
     // Wheels key off the tone-mapped luminance, the same image the custom
     // ranges select from and the one on screen: set exposure and contrast
     // first, then tint the shadows you can actually see.

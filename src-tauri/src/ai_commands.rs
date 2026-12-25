@@ -4634,10 +4634,10 @@ pub async fn apply_clone_patch(
     let t_total = std::time::Instant::now();
     let t_source = std::time::Instant::now();
     ensure_photo_loaded(&state, &path, "repair")?;
-    let (base_image, _) = get_full_image_for_processing(&state)?;
+    let (base_image, raw_scales) = get_full_image_for_processing(&state)?;
     // Checked again: a photo opened during that read may have supplied it.
     ensure_photo_loaded(&state, &path, "repair")?;
-    let source_image = composite_patches_on_image(&base_image, &source_adjustments)
+    let source_image = composite_patches_on_image(&base_image, &source_adjustments, raw_scales)
         .map_err(|e| format!("Failed to prepare source image: {}", e))?;
     let ms_source = t_source.elapsed().as_millis();
     let (img_w, img_h) = source_image.dimensions();
@@ -4871,6 +4871,7 @@ pub async fn apply_clone_patch(
     }
     let t_encode = std::time::Instant::now();
     let mut patch = encode_patch_result_value(&working, is_linear, &union_mask)?;
+    crate::color_engine::patches::tag_raw_scale(&mut patch, raw_scales);
     // Taken off by the caller, which writes them onto the strokes.
     patch["healSources"] = serde_json::Value::Array(chosen_sources);
     let patch_json = patch.to_string();
@@ -4972,11 +4973,12 @@ pub async fn invoke_generative_replace_with_mask_def(
         patches.retain(|p| p.get("id").and_then(|id| id.as_str()) != Some(&patch_definition.id));
     }
 
-    let (base_image, _) = get_full_image_for_processing(&state)?;
+    let (base_image, raw_scales) = get_full_image_for_processing(&state)?;
     // Checked again: a photo opened during that read may have supplied it.
     ensure_photo_loaded(&state, &path, "fill")?;
-    let source_image = composite_patches_on_image(&base_image, &source_image_adjustments)
-        .map_err(|e| format!("Failed to prepare source image: {}", e))?;
+    let source_image =
+        composite_patches_on_image(&base_image, &source_image_adjustments, raw_scales)
+            .map_err(|e| format!("Failed to prepare source image: {}", e))?;
     // A fill waits minutes on the engine; nothing it no longer needs is
     // kept through that.
     drop(base_image);
@@ -5401,6 +5403,7 @@ pub async fn invoke_generative_replace_with_mask_def(
         patch_result.is_linear,
         &composite_mask_bitmap,
     )?;
+    crate::color_engine::patches::tag_raw_scale(&mut payload, raw_scales);
 
     if patch_result.active_kind == Some("context-replace") {
         save_debug_json(
@@ -5498,7 +5501,7 @@ pub async fn reblend_replacement(
         serde_json::from_slice::<Value>(&fs::read(&original_path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?
     } else {
-        serde_json::json!({"color":pd.get("color"),"mask":pd.get("mask"),"encoding":pd.get("encoding")})
+        serde_json::json!({"color":pd.get("color"),"mask":pd.get("mask"),"encoding":pd.get("encoding"),"rawScale":pd.get("rawScale")})
     };
     let patch = current_adjustments
         .get("aiPatches")
@@ -5538,9 +5541,9 @@ pub async fn reblend_replacement(
         {
             ps.retain(|p| p.get("id").and_then(Value::as_str) != Some(&patch_id));
         }
-        let (base, _) = get_full_image_for_processing(&state)?;
-        let source =
-            composite_patches_on_image(&base, &source_adjustments).map_err(|e| e.to_string())?;
+        let (base, raw_scales) = get_full_image_for_processing(&state)?;
+        let source = composite_patches_on_image(&base, &source_adjustments, raw_scales)
+            .map_err(|e| e.to_string())?;
         let is_raw = state
             .original_image
             .lock()
@@ -5628,6 +5631,8 @@ pub async fn reblend_replacement(
             let mask_rgba=DynamicImage::ImageLuma8(expanded_mask).to_rgba8();
             let mask=DynamicImage::ImageRgba8(deorient_rgba_from_engine(&mask_rgba,orientation.0,orientation.1,orientation.2)).to_luma8();
             payload=encode_patch_result_value(&color,original["encoding"].as_str()==Some("gamma"),&mask)?;
+            // Still the light of the picture it was generated from.
+            if let Some(scale)=original.get("rawScale").filter(|s|!s.is_null()) {payload["rawScale"]=scale.clone();}
         }
         payload["replacementRunId"]=serde_json::json!(run_id);
         payload["replacementBlend"]=serde_json::json!({"options":options,"canExpand":can_expand});
@@ -5805,6 +5810,7 @@ fn reconstruct_variant_from_payload(
         "color": payload.get("color").and_then(Value::as_str).unwrap_or_default(),
         "mask": payload.get("mask").and_then(Value::as_str).unwrap_or_default(),
         "encoding": payload.get("encoding").and_then(Value::as_str).unwrap_or("gamma"),
+        "rawScale": payload.get("rawScale"),
         "prompt": prompt,
         "debugRunId": debug_run_id,
         "debugDir": debug_dir,
@@ -6212,11 +6218,12 @@ pub async fn invoke_spot_enhance_with_mask_def(
         patches.retain(|p| p.get("id").and_then(|id| id.as_str()) != Some(&patch_definition.id));
     }
 
-    let (base_image, _) = get_full_image_for_processing(&state)?;
+    let (base_image, raw_scales) = get_full_image_for_processing(&state)?;
     // Checked again: a photo opened during that read may have supplied it.
     ensure_photo_loaded(&state, &path, "enhance")?;
-    let source_image = composite_patches_on_image(&base_image, &source_image_adjustments)
-        .map_err(|e| format!("Failed to prepare source image: {}", e))?;
+    let source_image =
+        composite_patches_on_image(&base_image, &source_image_adjustments, raw_scales)
+            .map_err(|e| format!("Failed to prepare source image: {}", e))?;
 
     let (img_w, img_h) = source_image.dimensions();
     // The same mapping as the fill and clone paths: detector masks are
@@ -8308,7 +8315,7 @@ mod stored_patch_tests {
                 &source,
                 None,
                 None,
-                1.0,
+                None,
             )
             .unwrap();
             crate::color_engine::patches::composite(
@@ -8317,7 +8324,7 @@ mod stored_patch_tests {
                 &source,
                 None,
                 None,
-                1.0,
+                None,
             )
             .unwrap();
             assert_eq!(v3_stored, v3_whole, "v3, feather {feather}");
@@ -8326,6 +8333,7 @@ mod stored_patch_tests {
                 composite_patches_on_image(
                     &DynamicImage::ImageRgba32F(base.clone()),
                     &edits(data, "v2"),
+                    None,
                 )
                 .unwrap()
                 .to_rgba32f()

@@ -611,7 +611,9 @@
         "pasteSettings": "粘贴设置",
         "resetSectionSettings": "重置 {{section}} 设置",
         "select": "选择",
-        "selectPresetTooltip": "选择一个预设以应用"
+        "selectPresetTooltip": "选择一个预设以应用",
+        "showHighlight": "显示高亮",
+        "showHighlightTooltip": "遮罩区域上的红色。调整时隐藏；按 O 重新显示"
       },
       "toggleAnalyticsTooltip": "切换分析显示",
       "tooltips": {

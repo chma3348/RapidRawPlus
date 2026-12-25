@@ -87,6 +87,9 @@ pub struct DecodedFrame {
     pub rendered_origin: bool,
     /// Which captured input transform a rendered picture went through.
     pub input_domain: Option<super::cube::InputDomain>,
+    /// For a RAW shown through a camera profile: the `raw_patch_scale` it
+    /// had on the classic look, for patches that predate profiles.
+    pub classic_patch_scale: Option<f32>,
 }
 
 /// Returns straight-alpha, linear sRGB coordinates of a display-referred
@@ -299,6 +302,7 @@ fn finish_profiled(
         source_profile: icc,
         rendered_origin: false,
         input_domain: None,
+        classic_patch_scale: None,
     })
 }
 

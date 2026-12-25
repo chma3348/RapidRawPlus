@@ -611,7 +611,9 @@
         "pasteSettings": "Вставить настройки",
         "resetSectionSettings": "Сбросить настройки раздела {{section}}",
         "select": "Выбрать",
-        "selectPresetTooltip": "Выберите пресет для применения"
+        "selectPresetTooltip": "Выберите пресет для применения",
+        "showHighlight": "Показать выделение",
+        "showHighlightTooltip": "Красный цвет над областью маски. Исчезает при правке; O возвращает его"
       },
       "toggleAnalyticsTooltip": "Показать/скрыть панель гистограммы",
       "tooltips": {

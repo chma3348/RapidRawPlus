@@ -12,13 +12,14 @@ import { calculateCenteredCrop } from '../../utils/cropUtils';
 import VideoViewer from './editor/VideoViewer';
 import EditorToolbar from './editor/EditorToolbar';
 import ImageCanvas from './editor/ImageCanvas';
-import { Mask, SubMask } from './right/Masks';
+import { Mask, SubMask, SubMaskMode } from './right/Masks';
 import { Panel, TransformState, Invokes } from '../ui/AppProperties';
 import Text from '../ui/Text';
 import { TextColors, TextVariants, TextWeights } from '../../types/typography';
 import { setPendingHistory, useEditorStore } from '../../store/useEditorStore';
 import { debouncedSetHistory } from '../../hooks/useEditorActions';
 import { blankSentSubMasks, maskOverlayAdjustments } from '../../utils/backendPayload';
+import { showsMaskHighlight } from '../../utils/maskHighlight';
 import { useSettingsStore } from '../../store/useSettingsStore';
 import { useUIStore } from '../../store/useUIStore';
 import { useLibraryStore } from '../../store/useLibraryStore';
@@ -126,6 +127,9 @@ export default function Editor({ onBackToLibrary, onContextMenu, transformWrappe
   const skyDragHandler = useEditorStore((s) => s.skyDrag);
   const skyBrushHandler = useEditorStore((s) => s.skyBrush);
   const isMaskControlHovered = useEditorStore((s) => s.isMaskControlHovered);
+  const maskHighlightChosen = useEditorStore((s) => s.maskHighlightChosen);
+  const hoveredMaskId = useEditorStore((s) => s.hoveredMaskId);
+  const isMaskShaping = useEditorStore((s) => s.isMaskShaping);
   const hasRenderedFirstFrame = useEditorStore((s) => s.hasRenderedFirstFrame);
 
   const setEditor = useEditorStore((s) => s.setEditor);
@@ -624,6 +628,28 @@ export default function Editor({ onBackToLibrary, onContextMenu, transformWrappe
     }
     return null;
   }, [adjustments.masks, adjustments.aiPatches, activeMaskId, activeAiSubMaskId, isMasking, isAiEditing]);
+
+  // The mask whose area the highlight shows: the one pointed at in the list,
+  // else the selected one.
+  const hoveredMask = useMemo(
+    () =>
+      hoveredMaskId
+        ? adjustments.masks.find(
+            (c: MaskContainer) => c.id === hoveredMaskId || c.subMasks.some((sm: SubMask) => sm.id === hoveredMaskId),
+          )
+        : undefined,
+    [adjustments.masks, hoveredMaskId],
+  );
+  const highlightedMask = hoveredMask ?? adjustments.masks.find((c: MaskContainer) => c.id === activeMaskContainerId);
+  const isMaskHighlightHidden =
+    isMasking &&
+    !showsMaskHighlight({
+      mask: highlightedMask,
+      chosen: maskHighlightChosen,
+      hovered: !!hoveredMask,
+      shaping: isMaskShaping,
+      matte: maskMatteView,
+    });
 
   const isPanningDisabled =
     // Dragging moves the new sky or paints its mask (the middle button
@@ -1384,11 +1410,15 @@ export default function Editor({ onBackToLibrary, onContextMenu, transformWrappe
   useEffect(() => {
     let maskDefForOverlay = null;
 
-    if (activeRightPanel === Panel.Masks && activeMaskContainerId) {
-      const activeMask = adjustments.masks?.find((c: MaskContainer) => c.id === activeMaskContainerId);
-      if (activeMask) {
+    if (activeRightPanel === Panel.Masks && (hoveredMaskId || activeMaskContainerId)) {
+      if (highlightedMask) {
+        // One part pointed at in the list shows by itself, whatever it does
+        // to the rest of its mask.
+        const part = highlightedMask.subMasks.find((sm: SubMask) => sm.id === hoveredMaskId);
         maskDefForOverlay = {
-          ...activeMask,
+          ...highlightedMask,
+          ...(part && { invert: false, subMasks: [{ ...part, mode: SubMaskMode.Additive, visible: true }] }),
+          visible: !!hoveredMask || highlightedMask.visible,
           adjustments: {},
         };
       }
@@ -1448,6 +1478,7 @@ export default function Editor({ onBackToLibrary, onContextMenu, transformWrappe
     activeAiPatchContainerId,
     activeAiSubMaskId,
     hoveredAiPatchId,
+    hoveredMaskId,
     skyMaskOverlay,
     imageRenderSize,
     maskMatteView,
@@ -1511,7 +1542,9 @@ export default function Editor({ onBackToLibrary, onContextMenu, transformWrappe
         }
       }
 
-      if (!currentAdjCrop || orientationChanged) {
+      // A turned photo brings its crop along (turnPhoto), so one that still
+      // fits is the person's own.
+      if (!currentAdjCrop || (orientationChanged && !checkCropValid(currentAdjCrop, W, H, effectiveRotation))) {
         nextPixelCrop = calculateCenteredCrop(
           selectedImage.width,
           selectedImage.height,
@@ -2121,7 +2154,7 @@ export default function Editor({ onBackToLibrary, onContextMenu, transformWrappe
               skyDrag={skyDrag}
               skyBrush={skyBrush}
               isCropping={isCropping}
-              isMaskControlHovered={isMaskControlHovered}
+              isMaskHighlightHidden={isMaskControlHovered || isMaskHighlightHidden}
               isMasking={isMasking}
               isStraightenActive={isStraightenActive}
               isRotationActive={isRotationActive}

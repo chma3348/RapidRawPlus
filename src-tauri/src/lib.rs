@@ -204,7 +204,18 @@ pub fn get_cached_full_warped_image(
     state: &tauri::State<AppState>,
     js_adjustments: &serde_json::Value,
 ) -> Result<Arc<DynamicImage>, String> {
-    let geo_hash = calculate_geometry_hash(js_adjustments);
+    // A RAW's picture depends on its camera profile too.
+    let geo_hash = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        calculate_geometry_hash(js_adjustments).hash(&mut hasher);
+        let open = state.original_image.lock().unwrap();
+        if let Some(path) = open.as_ref().filter(|l| l.is_raw).map(|l| &l.path) {
+            let (source, _) = file_management::parse_virtual_path(path);
+            state.v3.shown_profile(&source).hash(&mut hasher);
+        }
+        hasher.finish()
+    };
 
     {
         let cache_lock = state.full_warped_cache.lock().unwrap();
@@ -215,8 +226,8 @@ pub fn get_cached_full_warped_image(
         }
     }
 
-    let (mut full_image, is_raw) = get_full_image_for_processing(state)?;
-    if is_raw {
+    let (mut full_image, raw) = get_full_image_for_processing(state)?;
+    if raw.is_some() {
         apply_cpu_default_raw_processing(&mut full_image);
     }
     let warped_image = apply_geometry_warp(Cow::Borrowed(&full_image), js_adjustments).into_owned();
@@ -946,7 +957,7 @@ async fn preview_geometry_transform(
 
 pub fn get_full_image_for_processing(
     state: &tauri::State<AppState>,
-) -> Result<(DynamicImage, bool), String> {
+) -> Result<(DynamicImage, Option<color_engine::patches::RawScales>), String> {
     let loaded_image = state
         .original_image
         .lock()
@@ -957,9 +968,9 @@ pub fn get_full_image_for_processing(
     // must be made from that, not from the previous engine's decode.
     if loaded_image.is_raw {
         let path = loaded_image.path.clone();
-        let image = color_engine::application::raw_patch_base(state, &path)
+        let (image, scales) = color_engine::application::raw_patch_base(state, &path)
             .map_err(|e| format!("Could not develop the RAW for this tool: {e:#}"))?;
-        return Ok((image, true));
+        return Ok((image, Some(scales)));
     }
     // Opened from its smart preview: tools work from the photo itself,
     // downloaded now.
@@ -980,9 +991,9 @@ pub fn get_full_image_for_processing(
             loaded.set_pixels(Arc::new(image.clone()));
             loaded.from_preview = false;
         }
-        return Ok((image, false));
+        return Ok((image, None));
     }
-    Ok((loaded_image.pixels()?.as_ref().clone(), loaded_image.is_raw))
+    Ok((loaded_image.pixels()?.as_ref().clone(), None))
 }
 
 #[tauri::command]
@@ -1055,7 +1066,13 @@ async fn generate_all_community_previews(
         let mut processed_tiles: Vec<RgbImage> = Vec::new();
         let mut js_adjustments = preset.adjustments.clone();
         if let Some(obj) = js_adjustments.as_object_mut() {
-            for key in ["v3Pipeline", "v3Input", "v3RawRecovery", "v3RawProfile"] {
+            for key in [
+                "v3Pipeline",
+                "v3Input",
+                "v3RawRecovery",
+                "v3RawProfile",
+                "v3LightFrom",
+            ] {
                 obj.remove(key);
             }
         }

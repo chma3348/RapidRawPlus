@@ -333,7 +333,7 @@ interface ImageCanvasProps {
   imageRenderSize: RenderSize;
   isAiEditing: boolean;
   isCropping: boolean;
-  isMaskControlHovered: boolean;
+  isMaskHighlightHidden: boolean;
   isMasking: boolean;
   isSliderDragging: boolean;
   isStraightenActive: boolean;
@@ -1395,7 +1395,7 @@ const ImageCanvas = memo(
     zoomTile,
     isAiEditing,
     isCropping,
-    isMaskControlHovered,
+    isMaskHighlightHidden,
     isMasking,
     isSliderDragging,
     isStraightenActive,
@@ -1438,7 +1438,6 @@ const ImageCanvas = memo(
     const skyDragLast = useRef<{ x: number; y: number } | null>(null);
     const [originalLoaded, setOriginalLoaded] = useState<boolean>(false);
     const [localInitialDrawParams, setLocalInitialDrawParams] = useState<any>(null);
-    const [isMaskInteractionActive, setIsMaskInteractionActive] = useState(false);
     const isDrawing = useRef(false);
     const drawingStageRef = useRef<any>(null);
     const dragStartPointer = useRef<Coord | null>(null);
@@ -2167,7 +2166,6 @@ const ImageCanvas = memo(
 
     useEffect(() => {
       if (!isMasking && !isAiEditing) {
-        setIsMaskInteractionActive(false);
       }
     }, [isMasking, isAiEditing]);
 
@@ -3274,7 +3272,6 @@ const ImageCanvas = memo(
 
     const handleMaskInteractionStart = useCallback(
       (e?: any) => {
-        setIsMaskInteractionActive(true);
         const eventType = e?.evt?.type;
         if (eventType === 'touchstart') {
           setIsMaskTouchInteracting(true);
@@ -3284,7 +3281,6 @@ const ImageCanvas = memo(
     );
 
     const handleMaskInteractionEnd = useCallback(() => {
-      setIsMaskInteractionActive(false);
       setIsMaskTouchInteracting(false);
     }, [setIsMaskTouchInteracting]);
 
@@ -3431,9 +3427,8 @@ const ImageCanvas = memo(
                     left: `${imageRenderSize.offsetX}px`,
                     opacity:
                       isShowingOriginal ||
-                      isMaskControlHovered ||
+                      isMaskHighlightHidden ||
                       isSliderDragging ||
-                      isMaskInteractionActive ||
                       hideHealMask
                         ? 0
                         : 1,

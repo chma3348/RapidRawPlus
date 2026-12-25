@@ -71,7 +71,7 @@ fn sky_patch_round_trip() {
         }]});
 
         // Previous engine: composites onto the display-encoded base.
-        let legacy = darkroom_index::image_loader::composite_patches_on_image(&photo, &edits)
+        let legacy = darkroom_index::image_loader::composite_patches_on_image(&photo, &edits, None)
             .unwrap()
             .to_rgb8();
         // v3: composites onto the linear decoded source.
@@ -82,7 +82,7 @@ fn sky_patch_round_trip() {
             &frame.color,
             frame.source_profile.as_deref(),
             None,
-            1.0,
+            None,
         )
         .unwrap();
         assert_eq!(frame.color.reference, ReferenceDomain::Display);

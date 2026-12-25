@@ -21,9 +21,10 @@ fn saved_clouds_blend_without_regeneration() {
         .unwrap();
     let patch = patches.remove(index);
     let base = image::open(fixture.join("DSC08212.JPG")).unwrap();
-    let source = darkroom_index::image_loader::composite_patches_on_image(&base, &adjustments)
-        .unwrap()
-        .to_rgba8();
+    let source =
+        darkroom_index::image_loader::composite_patches_on_image(&base, &adjustments, None)
+            .unwrap()
+            .to_rgba8();
     let source = imageops::rotate180(&source); // fixture has both flips, no coarse rotation
     let debug = fixture.join("successful-generation");
     let plan: serde_json::Value =

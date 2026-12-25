@@ -14,6 +14,7 @@ import {
   normalizeLoadedAdjustments,
 } from '../utils/adjustments';
 import { syncFillAdjustmentMasks } from '../utils/fillAdjustmentMasks';
+import { fillSelections, selectionSignature } from '../utils/fillSelections';
 import { globalImageCache } from '../utils/ImageLRUCache';
 import { v4 as uuidv4 } from 'uuid';
 import { SubMask } from '../components/panel/right/Masks';
@@ -22,6 +23,8 @@ import { Invokes } from '../components/ui/AppProperties';
 import { useAuth } from '@clerk/react';
 import type { ReplacementBlendOptions } from '../components/panel/right/ReplacementBlendControls';
 import { subjectPrompts } from '../utils/subjectSelection';
+
+export { fillSelectionOf, selectionSignature } from '../utils/fillSelections';
 
 const pendingSelections = new Set<string>();
 
@@ -52,37 +55,6 @@ const endSelectionRun = (subMaskId: string) =>
     else running[subMaskId] -= 1;
     return { running };
   });
-
-/**
- * A cheap fingerprint of what a patch's sub-masks select. Mask bitmaps are
- * megabytes of base64, so those are sampled rather than copied whole.
- */
-export const selectionSignature = (subMasks: SubMask[] = []) =>
-  JSON.stringify(
-    subMasks.map((sm: SubMask) => {
-      // The request id changes when a run starts, not when the selection does.
-      const { maskDataBase64, lines, subjectRequestId: _request, ...rest } = sm.parameters || {};
-      const data = typeof maskDataBase64 === 'string' ? maskDataBase64 : '';
-      let hash = 2166136261;
-      const step = Math.max(1, Math.floor(data.length / 512));
-      for (let i = 0; i < data.length; i += step) hash = Math.imul(hash ^ data.charCodeAt(i), 16777619);
-      return [
-        sm.id, sm.type, sm.mode, sm.visible, sm.invert, sm.opacity, rest, data.length, hash,
-        Array.isArray(lines)
-          ? lines.map((l: { tool?: string; brushSize?: number; points?: unknown }) =>
-            [l.tool, l.brushSize, JSON.stringify(l.points)])
-          : null,
-      ];
-    }),
-  );
-
-/**
- * The selection each fill was last run on, by patch id: when it differs from
- * the patch's selection now, the fill is out of date and the panel says so.
- * Kept for this session only; a reopened photo starts with nothing to compare.
- */
-const fillSelections = new Map<string, string>();
-export const fillSelectionOf = (patchId: string) => fillSelections.get(patchId);
 
 /**
  * A fill can take minutes. If the user has moved to another photo by the time
@@ -339,6 +311,7 @@ export function useAiMasking() {
       // must still work after the raw disk cache is removed or on another Mac.
       const baseline = originalData.replacementOriginal ?? {
         color: originalData.color, mask: originalData.mask, encoding: originalData.encoding,
+        rawScale: originalData.rawScale,
       };
       const result = !options.improved && originalData.replacementOriginal
         ? { ...baseline, replacementBlend: { options, canExpand: false } }
@@ -784,6 +757,7 @@ export function useAiMasking() {
               color: variant.color,
               mask: variant.mask,
               encoding: variant.encoding ?? p.patchData.encoding,
+              rawScale: variant.rawScale ?? undefined,
               reconstructActiveVariantId: variant.id,
               reconstructActiveKind: variant.kind,
               reconstructPrompt: variant.prompt ?? p.patchData.reconstructPrompt,

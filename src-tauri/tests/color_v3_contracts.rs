@@ -1094,6 +1094,9 @@ fn stabilization_contracts(context: &GpuContext) {
     let mut saved_edits = edits.clone();
     saved_edits["v3Input"] = before.clone();
     saved_edits["v3RawRecovery"] = json!("off");
+    // Read from its text alone, an edit without one is given the classic
+    // profile (a JPEG's sidecar loses it again when read as a file).
+    saved_edits["v3RawProfile"] = json!("classic");
     let metadata = darkroom_index::image_processing::ImageMetadata {
         adjustments: saved_edits.clone(),
         ..Default::default()
@@ -1986,7 +1989,7 @@ fn a_patch_of_the_photo_itself_is_invisible_on_a_p3_file() {
         &frame.color,
         frame.source_profile.as_deref(),
         None,
-        1.0,
+        None,
     )
     .unwrap();
     for (a, b) in frame.pixels.pixels().zip(patched.pixels()) {

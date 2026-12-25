@@ -649,7 +649,9 @@
         "pasteSettings": "Wklej ustawienia",
         "resetSectionSettings": "Resetuj ustawienia sekcji {{section}}",
         "select": "Wybierz",
-        "selectPresetTooltip": "Wybierz preset do zastosowania"
+        "selectPresetTooltip": "Wybierz preset do zastosowania",
+        "showHighlight": "Pokaż podświetlenie",
+        "showHighlightTooltip": "Czerwień nad maskowanym obszarem. Znika przy regulacji; O ją przywraca"
       },
       "toggleAnalyticsTooltip": "Przełącz widok analityki",
       "tooltips": {

@@ -1,5 +1,11 @@
 // Interpretation belongs to a photograph, not to a transferable look.
-export const PHOTO_OWNED_ADJUSTMENTS = ['v3Input', 'v3Pipeline', 'v3RawRecovery', 'v3RawProfile'] as const;
+export const PHOTO_OWNED_ADJUSTMENTS = [
+  'v3Input',
+  'v3Pipeline',
+  'v3RawRecovery',
+  'v3RawProfile',
+  'v3LightFrom',
+] as const;
 
 export function transferableAdjustments<T extends object>(adjustments: T): Partial<T> {
   const result = { ...adjustments };
