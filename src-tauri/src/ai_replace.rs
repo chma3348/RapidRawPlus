@@ -85,6 +85,15 @@ fn replace_prompt(wish: &str) -> String {
     )
 }
 
+fn ground_prompt(wish: &str) -> String {
+    let wish = wish.trim().trim_end_matches('.');
+    format!(
+        "Replace the solid green area with {wish} that is part of the scene and thins out \
+         irregularly into what surrounds it, photorealistic, in the photo's own light, perspective \
+         and focus. No green area remains."
+    )
+}
+
 fn add_prompt(wish: &str) -> String {
     let wish = wish.trim().trim_end_matches('.');
     format!(
@@ -543,6 +552,77 @@ fn take_out_spill(photo: &Picture, painted: &mut Picture, hidden: &[f32]) {
     }
 }
 
+/// What black and white look like in a photograph: lifted in haze and on old
+/// film, white warm at sunset.
+#[derive(Clone, Copy, Debug)]
+struct Extremes {
+    black: [f32; 3],
+    white: [f32; 3],
+}
+
+impl Extremes {
+    fn of(photo: &Deep) -> Self {
+        let step = (photo.len() / 3 / 200_000).max(1);
+        let mut some: Vec<[f32; 3]> = photo
+            .as_raw()
+            .chunks_exact(3)
+            .step_by(step)
+            .map(|p| std::array::from_fn(|c| p[c] as f32 / 65535.))
+            .collect();
+        Self::among(&mut some)
+    }
+
+    fn among(some: &mut [[f32; 3]]) -> Self {
+        let light = |p: &[f32; 3]| p[0] + p[1] + p[2];
+        some.sort_unstable_by(|a, b| light(a).total_cmp(&light(b)));
+        let part = (some.len() / 200).max(1);
+        let mean = |of: &[[f32; 3]]| {
+            let n = of.len().max(1) as f32;
+            std::array::from_fn(|c| of.iter().map(|p| p[c]).sum::<f32>() / n)
+        };
+        Self {
+            black: mean(&some[..part.min(some.len())]),
+            white: mean(&some[some.len().saturating_sub(part)..]),
+        }
+    }
+}
+
+/// Holds something added to the darkest and lightest tones of the
+/// photograph, if it goes beyond them.
+fn hold_to(photo: Extremes, painted: &mut Picture, cover: &[f32]) {
+    let mut thing: Vec<[f32; 3]> = painted
+        .pixels()
+        .zip(cover)
+        .filter(|(_, c)| **c > 0.9)
+        .map(|(p, _)| p.0)
+        .collect();
+    // A photo of one tone all over (a wall, fog) says nothing about either.
+    let light = |p: [f32; 3]| (p[0] + p[1] + p[2]) / 3.;
+    if thing.len() < 200 || light(photo.white) - light(photo.black) < 0.4 {
+        return;
+    }
+    let own = Extremes::among(&mut thing);
+    // A photo with nothing white in it doesn't say what white is there.
+    let white = light(photo.white);
+    let top = photo.white.iter().fold(0f32, |m, v| m.max(*v));
+    let map: [(f32, f32); 3] = std::array::from_fn(|c| {
+        let low = own.black[c].max(photo.black[c].min(0.3));
+        let high = if white > 0.7 && top > 0. {
+            own.white[c].min(photo.white[c].max(0.75 * top))
+        } else {
+            own.white[c]
+        };
+        let span = (own.white[c] - own.black[c]).max(0.05);
+        let gain = ((high - low) / span).clamp(0.5, 1.);
+        (low - own.black[c] * gain, gain)
+    });
+    for p in painted.pixels_mut() {
+        for (v, (add, gain)) in p.0.iter_mut().zip(map) {
+            *v = (*v * gain + add).clamp(0., 1.);
+        }
+    }
+}
+
 /// The difference most of the picture shows, everywhere.
 fn usual_difference(diff: &[f32], far: &[f32]) -> Vec<f32> {
     let usual: [f32; 3] = std::array::from_fn(|c| {
@@ -560,6 +640,255 @@ fn usual_difference(diff: &[f32], far: &[f32]) -> Vec<f32> {
         *all.select_nth_unstable_by(middle, f32::total_cmp).1
     });
     usual.into_iter().cycle().take(diff.len()).collect()
+}
+
+/// Where a removal is laid: over the selection, over what it left behind that
+/// the model took away too (its shadow, a foot outside the brush, the end of
+/// a wire), and up to where the painting and the photograph agree best, so
+/// that the join follows the scene and not the brush. `still` is how far off
+/// what is yet to be removed is, `seen` the painting to find traces in. Also says which traces lie past the join.
+fn with_its_traces(
+    photo: &Picture,
+    painted: &Picture,
+    seen: &Picture,
+    from: &[f32],
+    still: &[f32],
+    long: f32,
+) -> (Vec<bool>, Vec<bool>) {
+    /// The join is this far from the selection at most, and at least.
+    const BAND: f32 = 22.;
+    const LEAST: f32 = 3.;
+    let (w, h) = (photo.width() as usize, photo.height() as usize);
+    let changed = apart(photo, seen, w, h, 3.);
+    let limit = (long * 1.1).max(BAND * 2.);
+    let trace: Vec<bool> = (0..w * h)
+        .map(|i| changed[i] > 7. / 255. && from[i] < limit && still[i] > 8.)
+        .collect();
+    // Shapes, across small gaps: a shadow on grass comes in pieces.
+    let shapes = |of: &dyn Fn(usize) -> bool| {
+        let wide = distance(&(0..w * h).map(of).collect::<Vec<_>>(), w, h);
+        let mask = GrayImage::from_fn(w as u32, h as u32, |x, y| {
+            Luma([(wide[y as usize * w + x as usize] <= 4.) as u8 * 255])
+        });
+        mask_components(&mask, 127).0
+    };
+    let labels = shapes(&|i| trace[i] || from[i] <= LEAST);
+    let joined: std::collections::HashSet<u32> = labels
+        .iter()
+        .zip(from)
+        .filter(|(_, d)| **d == 0.)
+        .map(|(l, _)| *l)
+        .collect();
+    let joined: Vec<bool> = (0..w * h)
+        .map(|i| trace[i] && from[i] > LEAST && joined.contains(&labels[i]))
+        .collect();
+    // Of those, what is plain to see somewhere. The rest is only painted a
+    // little differently.
+    let labels = shapes(&|i| joined[i]);
+    let most = labels.iter().max().map_or(0, |l| *l as usize);
+    let (mut peak, mut count) = (vec![0f32; most + 1], vec![0u32; most + 1]);
+    for i in (0..w * h).filter(|i| joined[*i]) {
+        let l = labels[i] as usize;
+        peak[l] = peak[l].max(changed[i]);
+        count[l] += 1;
+    }
+    // A shadow, or something thin (the rest of a wire): a neighbour the model
+    // painted anew is neither.
+    let outside: Vec<bool> = joined.iter().map(|j| !*j).collect();
+    let deep = distance(&outside, w, h);
+    let darker: Vec<f32> = photo
+        .pixels()
+        .zip(seen.pixels())
+        .map(|(o, g)| (0..3).map(|c| g[c] - o[c]).sum())
+        .collect();
+    let darker = blur(&darker, w, h, 1, 3.);
+    let (mut dark, mut thick) = (vec![0u32; most + 1], vec![0f32; most + 1]);
+    for i in (0..w * h).filter(|i| joined[*i]) {
+        let l = labels[i] as usize;
+        dark[l] += (darker[i] > 0.) as u32;
+        thick[l] = thick[l].max(deep[i]);
+    }
+    let taken: Vec<bool> = (0..w * h)
+        .map(|i| {
+            let l = labels[i] as usize;
+            let trace = || dark[l] * 5 > count[l] * 4 || thick[l] < 7.;
+            from[i] == 0. || (joined[i] && peak[l] > 18. / 255. && count[l] > 60 && trace())
+        })
+        .collect();
+    let near = distance(&taken, w, h);
+    // Both sides grow towards each other, first where they differ most: they
+    // meet where they differ least.
+    let detail = apart(photo, painted, w, h, 1.5);
+    let mut side: Vec<u8> = near
+        .iter()
+        .map(|d| {
+            if *d <= LEAST {
+                1
+            } else {
+                (*d > BAND) as u8 * 2
+            }
+        })
+        .collect();
+    let mut open = std::collections::BinaryHeap::new();
+    let neighbours = |i: usize| {
+        let (x, y) = (i % w, i / w);
+        [
+            (x > 0).then(|| i - 1),
+            (x + 1 < w).then(|| i + 1),
+            (y > 0).then(|| i - w),
+            (y + 1 < h).then(|| i + w),
+        ]
+        .into_iter()
+        .flatten()
+    };
+    let urgent = |i: usize| (detail[i] * 65535.) as u32;
+    for i in 0..w * h {
+        if side[i] != 0 && neighbours(i).any(|n| side[n] == 0) {
+            open.push((urgent(i), std::cmp::Reverse(i)));
+        }
+    }
+    while let Some((_, std::cmp::Reverse(i))) = open.pop() {
+        for n in neighbours(i) {
+            if side[n] == 0 {
+                side[n] = side[i];
+                open.push((urgent(n), std::cmp::Reverse(n)));
+            }
+        }
+    }
+    let past = taken.iter().zip(from).map(|(t, d)| *t && *d > BAND);
+    (side.iter().map(|s| *s == 1).collect(), past.collect())
+}
+
+/// The trace found in a view, followed past the edge of it: whatever looks
+/// like it there and is joined to it. Gives where it is and in which part of
+/// the photograph.
+fn to_its_end(
+    whole: &Deep,
+    area: Area,
+    turn: Turn,
+    photo: &Picture,
+    painted: &Picture,
+    past: &[bool],
+    most: usize,
+) -> (GrayImage, Area) {
+    let (width, height) = whole.dimensions();
+    let (x, y) = (area.x.saturating_sub(area.w), area.y.saturating_sub(area.h));
+    let wide = Area {
+        x,
+        y,
+        w: (area.x + area.w * 2).min(width) - x,
+        h: (area.y + area.h * 2).min(height) - y,
+    };
+    let (w, h) = photo.dimensions();
+    // The view itself, upright as the photograph is stored.
+    let mask = turn.store(GrayImage::from_fn(w, h, |x, y| {
+        Luma([past[(y * w + x) as usize] as u8 * 255])
+    }));
+    let scale = mask.width() as f32 / area.w as f32;
+    let to = |v: u32| ((v as f32 * scale).round() as u32).max(1);
+    let (sw, sh) = (to(wide.w), to(wide.h));
+    let (left, top) = (to(area.x - x) - 1, to(area.y - y) - 1);
+    let small = sized(&to_picture(&cut(whole, wide)), (sw, sh));
+    let small = blur(small.as_raw(), sw as usize, sh as usize, 3, 2.);
+    // What sets it apart: its colour, and what is there without it.
+    let (mut has, mut had, mut n) = ([0f32; 3], [0f32; 3], 0f32);
+    for ((p, g), t) in photo.pixels().zip(painted.pixels()).zip(past) {
+        if *t {
+            for c in 0..3 {
+                has[c] += p[c];
+                had[c] += g[c];
+            }
+            n += 1.;
+        }
+    }
+    let away: [f32; 3] = std::array::from_fn(|c| (has[c] - had[c]) / n.max(1.));
+    let size: f32 = away.iter().map(|v| v * v).sum::<f32>().max(1e-6);
+    let like = |i: usize| {
+        let along: f32 = (0..3)
+            .map(|c| (small[i * 3 + c] - had[c] / n.max(1.)) * away[c])
+            .sum();
+        along > 0.6 * size
+    };
+    let inside = |x: u32, y: u32| {
+        x >= left && y >= top && x < left + mask.width() && y < top + mask.height()
+    };
+    let mut is = vec![false; (sw * sh) as usize];
+    let mut open = Vec::new();
+    for (x, y, p) in mask.enumerate_pixels() {
+        let (x, y) = (x + left, y + top);
+        if p[0] > 0 && x < sw && y < sh {
+            is[(y * sw + x) as usize] = true;
+            open.push((x, y));
+        }
+    }
+    let known = is.clone();
+    let mut more = 0;
+    while let Some((x, y)) = open.pop() {
+        for dy in -2i32..=2 {
+            for dx in -2i32..=2 {
+                let (x, y) = (x as i32 + dx, y as i32 + dy);
+                if x < 0 || y < 0 || x >= sw as i32 || y >= sh as i32 {
+                    continue;
+                }
+                let (x, y) = (x as u32, y as u32);
+                let i = (y * sw + x) as usize;
+                // A few pixels of the view's own edge are not to be trusted.
+                let far = !inside(x, y)
+                    || x < left + 4
+                    || y < top + 4
+                    || x + 4 >= left + mask.width()
+                    || y + 4 >= top + mask.height();
+                if !is[i] && far && like(i) {
+                    is[i] = true;
+                    more += 1;
+                    open.push((x, y));
+                }
+            }
+        }
+    }
+    // More than was brushed: the rest of the scene is as dark.
+    let is = if more > most { known } else { is };
+    let near = distance(&is, sw as usize, sh as usize);
+    let grown = GrayImage::from_fn(sw, sh, |x, y| {
+        Luma([(near[(y * sw + x) as usize] <= 6.) as u8 * 255])
+    });
+    let grown = imageops::resize(&grown, wide.w, wide.h, imageops::FilterType::Triangle);
+    (grown, wide)
+}
+
+/// Evens out the step in colour along the join of a removal: what is left of
+/// it at the join itself, fading out over a hand's breadth.
+fn even_out(photo: &Picture, painted: &mut Picture, covered: &[bool], from: &[f32]) {
+    const REACH: f32 = 45.;
+    let (w, h) = (photo.width() as usize, photo.height() as usize);
+    let outside: Vec<bool> = covered.iter().map(|c| !*c).collect();
+    let deep = distance(&outside, w, h);
+    let over = distance(covered, w, h);
+    let diff: Vec<f32> = photo
+        .iter()
+        .zip(painted.iter())
+        .map(|(o, g)| o - g)
+        .collect();
+    // Both pictures show the scene there, and much the same of it.
+    let known: Vec<f32> = (0..w * h)
+        .map(|i| {
+            let near = over[i] < 10. && deep[i] < 10. && from[i] > 2.;
+            let most = (0..3).fold(0f32, |m, c| m.max(diff[i * 3 + c].abs()));
+            near as u8 as f32 * (-(most / 0.12).powi(2)).exp()
+        })
+        .collect();
+    if known.iter().all(|k| *k == 0.) {
+        return;
+    }
+    let tone = carry(&diff, &known, w, h);
+    for (i, p) in painted.pixels_mut().enumerate() {
+        if covered[i] || over[i] < 10. {
+            let much = (-deep[i] / REACH).exp();
+            for c in 0..3 {
+                p[c] = (p[c] + tone[i * 3 + c] * much).clamp(0., 1.);
+            }
+        }
+    }
 }
 
 /// Where something new runs past the selection: strong changes that touch
@@ -828,6 +1157,7 @@ pub fn fill(job: Job, painter: &mut dyn Painter, progress: &mut dyn FnMut(f32)) 
         )?;
         return Ok(done);
     }
+    let tones = Extremes::of(&done.photo);
     let mut laid = cover_over(
         &mut done,
         &job.selection,
@@ -860,30 +1190,44 @@ pub fn fill(job: Job, painter: &mut dyn Painter, progress: &mut dyn FnMut(f32)) 
             .collect();
         let mine = GrayImage::from_raw(size.0, size.1, codes).expect("same size");
         let mut told = |at: f32| progress(0.4 + 0.6 * (n as f32 + at) / count);
-        let mut new = None;
+        let (mut new, mut ground) = (None, false);
         for attempt in 0..2 {
             let seed = seed + n as u64 * 1000 + attempt * 500;
-            new = add(
+            match add(
                 &mut done,
                 part.area,
                 &mine,
                 wish,
+                tones,
                 seed,
                 turn,
                 painter,
                 &mut |at| told((attempt as f32 + at) * 0.35),
-            )?;
-            if new.is_some() {
-                break;
+            )? {
+                New::Thing(laid) => {
+                    new = Some(laid);
+                    break;
+                }
+                New::Ground => {
+                    ground = true;
+                    break;
+                }
+                New::Nothing => {
+                    log::info!("[replace] nothing new landed in the selection");
+                }
             }
-            log::info!("[replace] nothing new landed in the selection");
         }
+        let asked = if ground {
+            ground_prompt(wish)
+        } else {
+            replace_prompt(wish)
+        };
         let new = match new {
             Some(new) => vec![new],
             None => cover_over(
                 &mut done,
                 &mine,
-                wish,
+                &asked,
                 false,
                 seed,
                 turn,
@@ -964,14 +1308,23 @@ fn range(data: &[f32], w: usize, h: usize, r: usize) -> (Vec<f32>, Vec<f32>) {
     (over(f32::min), over(f32::max))
 }
 
+/// What came of asking for something new.
+enum New<T> {
+    Thing(T),
+    /// Not a thing but what the ground or wall is made of: grass, snow.
+    Ground,
+    /// It was painted elsewhere, or not at all.
+    Nothing,
+}
+
 /// What of `painted` is new in the scene, and its shadow: how far each pixel
-/// is to be kept. None if nothing new is in the selection.
+/// is to be kept, of the thing alone and of both.
 fn new_things(
     photo: &Picture,
     painted: &Picture,
     selection: &[bool],
     long: f32,
-) -> Option<Vec<f32>> {
+) -> New<(Vec<f32>, Vec<f32>)> {
     let (w, h) = (photo.width() as usize, photo.height() as usize);
     let far = distance(selection, w, h);
     let selected = selection.iter().filter(|s| **s).count() as f32;
@@ -1009,7 +1362,7 @@ fn new_things(
         .map(|i| all[i])
         .fold(0., f32::max);
     if largest == 0. {
-        return None;
+        return New::Nothing;
     }
     let mut core: Vec<bool> = labels
         .iter()
@@ -1028,6 +1381,21 @@ fn new_things(
                 *k |= *l == c.id;
             }
         }
+    }
+    // Ground of another kind (grass, snow) is painted right up to the line
+    // and stops there. A thing touches it here and there.
+    let inside = distance(&selection.iter().map(|s| !*s).collect::<Vec<_>>(), w, h);
+    let (mut line, mut full) = (0, 0);
+    for i in 0..w * h {
+        let (x, y) = (i % w, i / w);
+        let within = x > 12 && y > 12 && x + 13 < w && y + 13 < h;
+        if within && inside[i] >= 5. && inside[i] < 7. {
+            line += 1;
+            full += core[i] as usize;
+        }
+    }
+    if full * 10 >= line.max(1) * 3 {
+        return New::Ground;
     }
     // Its shadow: fainter, near by, and joined to it.
     let reach = distance(&core, w, h);
@@ -1055,22 +1423,24 @@ fn new_things(
     let core: Vec<f32> = core.iter().map(|c| *c as u8 as f32).collect();
     let core = blur(&core, w, h, 1, 1.5);
     let shade = blur(&shade, w, h, 1, 2.5);
-    Some(core.iter().zip(shade).map(|(c, s)| c.max(s)).collect())
+    let both = core.iter().zip(shade).map(|(c, s)| c.max(s)).collect();
+    New::Thing((core, both))
 }
 
-/// Adds `wish` to the scene where `own` is selected. None, and nothing
-/// changed, if the model put it elsewhere or left it out.
+/// Adds `wish` to the scene where `own` is selected, if it is a thing and
+/// the model puts it there. Otherwise nothing is changed.
 #[allow(clippy::too_many_arguments)]
 fn add(
     done: &mut Filled,
     selected: Area,
     own: &GrayImage,
     wish: &str,
+    tones: Extremes,
     seed: u64,
     turn: Turn,
     painter: &mut dyn Painter,
     progress: &mut dyn FnMut(f32),
-) -> Result<Option<Laid>> {
+) -> Result<New<Laid>> {
     const RED: Rgb<u8> = Rgb([255, 0, 0]);
     let started = Instant::now();
     let area = near_view(selected, done.photo.dimensions());
@@ -1093,7 +1463,7 @@ fn add(
         }
     }
     if x0 > x1 {
-        return Ok(None);
+        return Ok(New::Nothing);
     }
     let on_line = |x: u32, y: u32| {
         x >= x0
@@ -1130,13 +1500,23 @@ fn add(
         }
     }
     if left * 6 > line {
-        return Ok(None);
+        return Ok(New::Nothing);
     }
     match_tones(&photo, &mut painted, &vec![f32::MAX; selection.len()], true);
     let long = (x1 - x0).max(y1 - y0) as f32;
-    let Some(cover) = new_things(&photo, &painted, &selection, long) else {
-        return Ok(None);
+    let (thing, cover) = match new_things(&photo, &painted, &selection, long) {
+        New::Thing(found) => found,
+        New::Ground => return Ok(New::Ground),
+        New::Nothing => return Ok(New::Nothing),
     };
+    // Only the thing itself: its shadow falls on the photograph.
+    let mut held = painted.clone();
+    hold_to(tones, &mut held, &thing);
+    for ((p, held), t) in painted.pixels_mut().zip(held.pixels()).zip(&thing) {
+        for c in 0..3 {
+            p[c] += (held[c] - p[c]) * t;
+        }
+    }
     let cover = ImageBuffer::<Luma<f32>, _>::from_raw(w, h, cover).expect("same size");
     let cover = imageops::resize(&cover, full.0, full.1, imageops::FilterType::CatmullRom);
     let cover = turn.store(cover);
@@ -1148,20 +1528,20 @@ fn add(
         selected.h,
         started.elapsed().as_secs_f32()
     );
-    Ok(Some(Laid {
+    Ok(New::Thing(Laid {
         area,
         cover,
         stretch,
     }))
 }
 
-/// Paints over the selection in one go for each part of it, with `wish` if
-/// it says anything, and with the photograph's texture if asked for.
+/// Paints over the selection in one go for each part of it, as `asked` or to
+/// take away what is there, and with the photograph's texture if asked for.
 #[allow(clippy::too_many_arguments)]
 fn cover_over(
     done: &mut Filled,
     selection: &GrayImage,
-    wish: &str,
+    asked: &str,
     texture: bool,
     seed: u64,
     turn: Turn,
@@ -1180,8 +1560,10 @@ fn cover_over(
     // What is still to be taken away: hidden wherever it is in sight.
     let mut waiting = vec![true; last + 1];
     waiting[0] = false;
-    for (n, part) in areas.iter().enumerate() {
-        let selected = part.area;
+    let mut again = 0;
+    let mut n = 0;
+    let mut selected = areas[0].area;
+    while let Some(part) = areas.get(n) {
         let started = Instant::now();
         let area = view(selected, part.close, size);
         let mut own = vec![false; last + 1];
@@ -1194,7 +1576,9 @@ fn cover_over(
             turn.show(mask)
         };
         let (mine, unseen) = (of(&own), of(&waiting));
-        part.ids.iter().for_each(|id| waiting[*id as usize] = false);
+        let mut others = waiting.clone();
+        part.ids.iter().for_each(|id| others[*id as usize] = false);
+        let others = of(&others);
         let shown = turn.show(cut(&done.photo, area));
         let (w, h) = canvas(shown.width(), shown.height());
         let photo = sized(&to_picture(&shown), (w, h));
@@ -1221,16 +1605,19 @@ fn cover_over(
         let place = imageops::resize(&place, w / 2, h / 2, imageops::FilterType::Triangle);
         let ask = Ask {
             size: (w, h),
-            prompt: (!wish.is_empty()).then(|| replace_prompt(wish)),
+            prompt: (!asked.is_empty()).then(|| asked.to_string()),
             references: vec![(hole, 1.), (place, 2.)],
-            steps: if wish.is_empty() {
+            steps: if asked.is_empty() {
                 REMOVE_STEPS.to_vec()
             } else {
                 REPLACE_STEPS.to_vec()
             },
             seed: seed + n as u64 * 1000,
         };
-        let mut told = |at: f32| progress((n as f32 + at) / count);
+        // Room is left for painting it once more.
+        let from_to = [(0., 0.8), (0.8, 1.)][again];
+        let mut told =
+            |at: f32| progress((n as f32 + from_to.0 + (from_to.1 - from_to.0) * at) / count);
         let mut painted = painter.paint(&ask, &mut |s, of| {
             told(0.05 + 0.9 * s as f32 / of.max(1) as f32)
         })?;
@@ -1238,17 +1625,55 @@ fn cover_over(
             bail!("the model's picture is the wrong size");
         }
         let hidden: Vec<f32> = from_unseen.iter().map(|d| (d - grown).max(0.)).collect();
-        match_tones(&photo, &mut painted, &hidden, !wish.is_empty());
-        let covered = if wish.is_empty() {
-            selection
+        // For finding what else is gone: here a shadow taken away is not
+        // mistaken for the model's own lightening, and followed.
+        let mut plain = painted.clone();
+        match_tones(&photo, &mut plain, &hidden, true);
+        match_tones(&photo, &mut painted, &hidden, !asked.is_empty());
+        let long = selected.w.max(selected.h) as f32 * w as f32 / shown.width() as f32;
+        let covered = if asked.is_empty() {
+            let still = distance(&chosen(&others), wu, hu);
+            let find = |seen| with_its_traces(&photo, &painted, seen, &from, &still, long);
+            let (mut covered, mut past) = find(&plain);
+            // A shadow, or the rest of what was brushed only in part: that is
+            // hidden from the model as well and painted once more, with all of
+            // it in view. Seen, it would show through.
+            let count = |of: &[bool]| of.iter().filter(|p| **p).count();
+            if count(&past) > count(&selection) * 3 / 2 {
+                // No shadow is that large: the scene was painted differently.
+                (covered, past) = find(&painted);
+            }
+            if again < 1 && count(&past) > 400 && count(&past) <= count(&selection) * 3 / 2 {
+                let (rest, wide) = to_its_end(
+                    &done.photo,
+                    area,
+                    turn,
+                    &photo,
+                    &plain,
+                    &past,
+                    count(&selection),
+                );
+                for (x, y, p) in rest.enumerate_pixels() {
+                    let (x, y) = (wide.x + x, wide.y + y);
+                    let label = &mut labels[(y * size.0 + x) as usize];
+                    if p[0] > 127 && *label == 0 {
+                        *label = part.ids[0];
+                        let spot = Area { x, y, w: 1, h: 1 };
+                        selected = Area::around(selected, spot);
+                    }
+                }
+                again += 1;
+                log::info!("[replace] what was removed goes on: painting that too");
+                continue;
+            }
+            even_out(&photo, &mut painted, &covered, &from);
+            covered
         } else {
-            let long = selected.w.max(selected.h) as f32 * w as f32 / shown.width() as f32;
-            beyond(&photo, &painted, &from, long)
+            let beyond = beyond(&photo, &painted, &from, long);
+            let near = distance(&beyond, wu, hu);
+            near.iter().map(|d| *d <= 6.).collect()
         };
-        let cover: Vec<f32> = distance(&covered, wu, hu)
-            .iter()
-            .map(|d| (*d <= 6.) as u8 as f32)
-            .collect();
+        let cover: Vec<f32> = covered.iter().map(|c| *c as u8 as f32).collect();
         let cover = ImageBuffer::<Luma<f32>, _>::from_raw(w, h, blur(&cover, wu, hu, 1, 2.5))
             .expect("same size");
         let full = shown.dimensions();
@@ -1272,8 +1697,14 @@ fn cover_over(
         if texture {
             add_texture(done, &laid, seed);
         }
-        told(1.);
+        progress((n + 1) as f32 / count);
         all.push(laid);
+        part.ids.iter().for_each(|id| waiting[*id as usize] = false);
+        again = 0;
+        n += 1;
+        if let Some(next) = areas.get(n) {
+            selected = next.area;
+        }
     }
     Ok(all)
 }
@@ -1282,9 +1713,6 @@ fn cover_over(
 /// the model paint it again piece by piece was tried: it took twice as long
 /// and turned gravel to beads and grass to specks.)
 fn add_texture(done: &mut Filled, laid: &Laid, seed: u64) {
-    if laid.stretch < 1.4 {
-        return;
-    }
     let started = Instant::now();
     let (width, height) = done.photo.dimensions();
     let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
@@ -1703,7 +2131,80 @@ mod tests {
     };
 
     #[test]
-    fn a_removal_changes_nothing_outside_the_selection() {
+    fn the_shadow_of_what_was_removed_goes_too_and_nothing_else() {
+        let at = |x: u32, y: u32| (y * 400 + x) as usize;
+        let shadow = |x: u32, y: u32| (60..200).contains(&x) && (200..212).contains(&y);
+        let other = |x: u32, y: u32| (300..340).contains(&x) && (60..90).contains(&y);
+        let photo = Picture::from_fn(400, 400, |x, y| {
+            Rgb([if shadow(x, y) || other(x, y) {
+                0.2
+            } else {
+                0.5
+            }; 3])
+        });
+        // The model took both away, and painted the rest a shade darker.
+        let painted = Picture::from_pixel(400, 400, Rgb([0.485; 3]));
+        let selection: Vec<bool> = (0..400 * 400)
+            .map(|i| (200..260).contains(&(i % 400)) && (100..220).contains(&(i / 400)))
+            .collect();
+        let from = distance(&selection, 400, 400);
+        let (taken, past) = with_its_traces(
+            &photo,
+            &painted,
+            &painted,
+            &from,
+            &[f32::MAX; 160_000],
+            120.,
+        );
+        assert!(past[at(100, 206)] && !past[at(230, 150)] && !past[at(320, 75)]);
+        assert!(taken[at(230, 150)], "the selection");
+        assert!(taken[at(100, 206)], "its shadow");
+        assert!(!taken[at(320, 75)], "something not joined to it");
+        assert!(!taken[at(100, 150)] && !taken[at(230, 300)], "the scene");
+    }
+
+    /// Takes every shadow away, leaving some of what it was shown.
+    struct Unshades(Vec<bool>);
+    impl Painter for Unshades {
+        fn paint(&mut self, ask: &Ask, _: &mut dyn FnMut(usize, usize)) -> Result<Picture> {
+            let seen = &ask.references[0].0;
+            self.0.push(seen.pixels().any(|p| p[0] < 80 && p[1] < 80));
+            Ok(Picture::from_fn(ask.size.0, ask.size.1, |x, y| {
+                let p = seen.get_pixel(x, y).0;
+                Rgb([if p[0] < 80 && p[1] < 80 { 0.35 } else { 0.5 }; 3])
+            }))
+        }
+    }
+
+    #[test]
+    fn a_shadow_that_leaves_the_view_is_hidden_and_painted_whole() {
+        let shadow = |x: u32, y: u32| (450..1210).contains(&x) && (690..730).contains(&y);
+        let photo = Deep::from_fn(2400, 1600, |x, y| {
+            Rgb([if shadow(x, y) { 13000 } else { 32768 }; 3])
+        });
+        let spot = Area {
+            x: 1200,
+            y: 400,
+            w: 200,
+            h: 360,
+        };
+        let mut painter = Unshades(Vec::new());
+        let done = fill(
+            job(photo, boxed(2400, 1600, spot), ""),
+            &mut painter,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(painter.0.first(), Some(&true));
+        assert_eq!(painter.0.last(), Some(&false), "still in sight at the end");
+        for x in (460..1200).step_by(10) {
+            let v = done.photo.get_pixel(x, 710)[0];
+            assert!(v > 31000, "{v} left at {x}");
+        }
+    }
+
+    #[test]
+    fn a_removal_changes_nothing_far_from_the_selection() {
         let photo = grey(900, 700);
         let mut painter = Flat::new([0.45; 3]);
         painter.spill = 30;
@@ -1714,10 +2215,11 @@ mod tests {
         )
         .unwrap();
         for (x, y, p) in photo.enumerate_pixels() {
-            let near = x + 14 > SPOT.x
-                && y + 14 > SPOT.y
-                && x < SPOT.x + SPOT.w + 14
-                && y < SPOT.y + SPOT.h + 14;
+            // What was painted differently next to it, and the join.
+            let near = x + 60 > SPOT.x
+                && y + 60 > SPOT.y
+                && x < SPOT.x + SPOT.w + 60
+                && y < SPOT.y + SPOT.h + 60;
             if !near {
                 assert_eq!(p, done.photo.get_pixel(x, y), "changed at {x},{y}");
                 assert_eq!(done.changed.get_pixel(x, y)[0], 0);
@@ -1758,7 +2260,6 @@ mod tests {
         // Twelve pixels out: past the edge a removal softens over.
         let at = |f: &Filled| f.photo.get_pixel(SPOT.x + SPOT.w + 12, 250)[0];
         assert!(at(&run("a red box")) > 50000);
-        assert!(at(&run("")) < 32000);
     }
 
     /// Adds a red box with a shadow, inside the red outline or away from it.
@@ -1849,6 +2350,27 @@ mod tests {
             let p = fill.get_pixel(100, 100);
             assert!((p[1] - (p[0] + p[2]) / 2. - green).abs() < 0.004, "{p:?}");
         }
+    }
+
+    #[test]
+    fn in_a_faded_photo_something_new_is_faded_too() {
+        let extremes = |black, white| Extremes {
+            black: [black; 3],
+            white: [white, white, white * 0.85],
+        };
+        let new = Picture::from_fn(40, 40, |x, _| Rgb([(x >= 20) as u8 as f32; 3]));
+        let mut faded = new.clone();
+        hold_to(extremes(0.2, 0.9), &mut faded, &[1.; 1600]);
+        let (dark, light) = (faded.get_pixel(5, 5), faded.get_pixel(30, 5));
+        assert!((dark[0] - 0.2).abs() < 0.01 && (light[0] - 0.9).abs() < 0.01);
+        assert!(
+            (light[2] - 0.765).abs() < 0.01,
+            "white is as warm: {light:?}"
+        );
+        let mut clear = new.clone();
+        hold_to(extremes(0., 1.), &mut clear, &[1.; 1600]);
+        assert!((clear.get_pixel(5, 5)[0]).abs() < 0.01);
+        assert!((clear.get_pixel(30, 5)[0] - 1.).abs() < 0.01);
     }
 
     #[test]

@@ -54,7 +54,8 @@ fn soften(data: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
 /// was painted `stretch` times smaller than it lies in `picture` (RGB in display
 /// codes, 0 to 1).
 pub fn add(picture: &mut [f32], w: usize, h: usize, cover: &[f32], stretch: f32, seed: u64) {
-    let sigma = 0.45 * stretch;
+    // Grain is finer than anything painted, even at full size.
+    let sigma = (0.45 * stretch).max(1.1);
     let soft = soften(picture, w, h, sigma);
     let step = (stretch * 0.8).round().max(1.) as i32;
     let reach = SIDE / 2 * step;
@@ -176,6 +177,15 @@ pub fn add(picture: &mut [f32], w: usize, h: usize, cover: &[f32], stretch: f32,
     }
     // What softening took from each match. A poor match lends less.
     let data = &*picture;
+    // How much fine texture there is about each spot. What was painted has
+    // some of its own: only what is missing is lent.
+    let energy: Vec<f32> = data
+        .iter()
+        .zip(&soft)
+        .map(|(d, s)| (d - s) * (d - s))
+        .collect();
+    let energy = soften(&energy, w, h, sigma * 3.);
+    let energy = |i: usize| energy[i * 3] + energy[i * 3 + 1] + energy[i * 3 + 2];
     let lent: Vec<[f32; 3]> = targets
         .par_iter()
         .map(|i| {
@@ -184,7 +194,8 @@ pub fn add(picture: &mut [f32], w: usize, h: usize, cover: &[f32], stretch: f32,
                 return [0.; 3];
             }
             let s = (y as usize * w + x as usize) * 3;
-            let trust = (-d / 0.02).exp() * cover[*i].min(1.);
+            let missing = 1. - energy(*i) / energy(s / 3).max(1e-9);
+            let trust = (-d / 0.02).exp() * cover[*i].min(1.) * missing.max(0.).sqrt();
             std::array::from_fn(|c| (data[s + c] - soft[s + c]) * trust)
         })
         .collect();
