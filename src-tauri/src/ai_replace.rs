@@ -133,8 +133,9 @@ fn one_of(wish: &str) -> String {
     }
 }
 
-/// For an outline `long` times as long as it is wide.
-fn add_prompt(wish: &str, long: f32) -> String {
+/// For an outline `long` times as long as it is wide, in the open `sky` or
+/// with something to stand on.
+fn add_prompt(wish: &str, long: f32, sky: bool) -> String {
     let wish = one_of(wish);
     // One thing asked to be "large in it" came out at two thirds of the
     // outline or less; this way it fills it. In a strip it would run out at
@@ -144,10 +145,19 @@ fn add_prompt(wish: &str, long: f32) -> String {
     } else {
         "inside the red outline, large in it"
     };
+    // A balloon was given a shadow on the sky, or on ground that is not there.
+    let shadow = if sky {
+        "complete in every part, up in the air, without any shadow"
+    } else {
+        "with a soft contact shadow"
+    };
+    // Asked for the photo's grain it painted speckles, larger than any grain;
+    // that is lent by the photograph. And a shadow not called soft is one of
+    // the sun, under a grey sky too.
     format!(
         "Add {wish} {size}, and remove the red outline. \
-         Photorealistic, whole and uncropped, natural size for the scene, the photo's own light, \
-         focus and grain, with a natural contact shadow. Keep everything else exactly the same."
+         Photorealistic, whole and uncropped, natural size for the scene, in the photo's own light \
+         and focus, {shadow}. Keep everything else exactly the same."
     )
 }
 
@@ -1513,6 +1523,49 @@ pub fn fill(job: Job, painter: &mut dyn Painter, progress: &mut dyn FnMut(f32)) 
     Ok(done)
 }
 
+/// Whether all that is selected is open sky: calm all the way up to the top
+/// of the photograph as it is shown, as light as most of it or lighter, and
+/// not the colour of a painted wall.
+fn in_the_sky(photo: &Deep, selected: &GrayImage, turn: Turn) -> bool {
+    /// Over 45 selections 0.98 or more of every one in the sky was calm up to
+    /// the top, and 0.94 or less of the others.
+    const SHARE: f32 = 0.96;
+    const CALM: f32 = 0.035;
+    let (w, h) = photo.dimensions();
+    let scale = 240. / w.max(h) as f32;
+    let side = |v: u32| ((v as f32 * scale).round() as u32).max(8);
+    let small = (side(w), side(h));
+    let seen = turn.show(sized(&to_picture(photo), small));
+    let triangle = imageops::FilterType::Triangle;
+    let mask = turn.show(imageops::resize(selected, small.0, small.1, triangle));
+    let (w, h) = (seen.width() as usize, seen.height() as usize);
+    let soft = blur(&seen, w, h, 3, 0.7);
+    let step = |i: usize, j: usize| {
+        (0..3)
+            .map(|c| (soft[i * 3 + c] - soft[j * 3 + c]).abs())
+            .fold(0., f32::max)
+    };
+    let calm = as_mask(w, h, |i| {
+        let (right, below) = (i % w + 1 < w, i / w + 1 < h);
+        (!right || step(i, i + 1) < CALM) && (!below || step(i, i + w) < CALM)
+    });
+    let (labels, _) = mask_components(&calm, 127);
+    let up: std::collections::HashSet<u32> =
+        labels[..w].iter().copied().filter(|l| *l > 0).collect();
+    let picked: Vec<usize> = (0..w * h).filter(|i| mask.as_raw()[*i] >= 20).collect();
+    let calm = picked.iter().filter(|i| up.contains(&labels[**i])).count();
+    if picked.is_empty() || (calm as f32) < picked.len() as f32 * SHARE {
+        return false;
+    }
+    let mean = |c: usize| {
+        picked.iter().map(|i| seen.as_raw()[i * 3 + c]).sum::<f32>() / picked.len() as f32
+    };
+    let (red, green, blue) = (mean(0), mean(1), mean(2));
+    let mut light: Vec<f32> = (seen.pixels()).map(|p| (p[0] + p[1] + p[2]) / 3.).collect();
+    light.sort_unstable_by(f32::total_cmp);
+    (red + green + blue) / 3. >= light[light.len() / 2] && blue > red * 0.55
+}
+
 /// Whether there is something in `part` of the selection that its surroundings
 /// do not have, and that must go before something else is put there. Sky, sand,
 /// water or a wall runs on round it.
@@ -1797,16 +1850,25 @@ fn open(region: &mut [bool], w: usize, h: usize, r: f32) {
         .for_each(|(c, d)| *c &= d <= r + 0.5);
 }
 
-/// What of `painted` is new. It may go `past` the selection by that share of
-/// its size. `single`: one thing was asked for, not ground of another kind.
-/// `outline` is asked for the outline of the thing in
-/// a part of it.
+/// What was asked for, and where.
+#[derive(Clone, Copy)]
+struct Asked {
+    /// One thing, not ground of another kind.
+    single: bool,
+    /// Up in the open sky.
+    sky: bool,
+    /// How far it may go past the selection, as a share of its size.
+    past: f32,
+}
+
+/// What of `painted` is new. `outline` is asked for the outline of the thing
+/// in a part of it.
 fn new_things(
     photo: &Picture,
     painted: &Picture,
     selection: &[bool],
     long: f32,
-    (single, past): (bool, f32),
+    Asked { single, sky, past }: Asked,
     outline: &mut dyn FnMut(Area) -> Option<GrayImage>,
 ) -> New<Found> {
     let (w, h) = (photo.width() as usize, photo.height() as usize);
@@ -1833,9 +1895,26 @@ fn new_things(
     if largest == 0. {
         return New::Nothing;
     }
-    let mut core: Vec<bool> = labels
-        .iter()
-        .map(|l| landed(*l as usize) && all[*l as usize] > largest * 0.08)
+    // Up in the sky whatever hangs on it is of it too, on lines so thin that
+    // they hardly differ: a paraglider's, with the pilot under them.
+    let (mut lines, mut hangs) = (vec![0.; w * h], vec![false; w * h]);
+    if sky {
+        lines = fine_lines(&g, &strong, w, h);
+        let part: Vec<bool> = (0..w * h).map(|i| strong[i] || lines[i] > 0.5).collect();
+        let near = distance(&part, w, h);
+        let joined = as_mask(w, h, |i| near[i] <= 3. && far[i] < long * past);
+        let (joined, _) = mask_components(&joined, 127);
+        let main = labels
+            .iter()
+            .position(|l| landed(*l as usize) && all[*l as usize] == largest);
+        let main = main.map_or(0, |i| joined[i]);
+        hangs = joined.iter().map(|j| *j > 0 && *j == main).collect();
+    }
+    let mut core: Vec<bool> = (0..w * h)
+        .map(|i| {
+            let l = labels[i] as usize;
+            landed(l) && all[l] > largest * 0.08 || hangs[i] && wide[i] <= 2.
+        })
         .collect();
     // Gaps closed, and what it encloses is part of it.
     close(&mut core, w, h, 3.);
@@ -1875,8 +1954,12 @@ fn new_things(
         // and most blue. The ground still shows in it.
         let less = |c: usize| ((o[c] + 0.03) / (g[c] + 0.03)).ln();
         let (red, green, blue) = (less(0), less(1), less(2));
-        let sky = red > green - 0.05 && green > blue - 0.05 && blue > -0.02 && red - blue < 1.5;
-        in_shadow(o, g) || sky && same[i] > 0.15 && fresh[i] < much * 1.5
+        let blue_light =
+            red > green - 0.05 && green > blue - 0.05 && blue > -0.02 && red - blue < 1.5;
+        // Sand may have none to show; there a faint one is as smooth.
+        let smooth = red < 0.6 && fresh[i] < much * 0.5;
+        !sky && (in_shadow(o, g)
+            || blue_light && (smooth || same[i] > 0.15 && fresh[i] < much * 1.5))
     };
     // Its shadow: fainter, near by, and joined to it.
     // Below it further off too: in water it is mirrored all the way down.
@@ -2026,11 +2109,41 @@ fn new_things(
     open(&mut anew, w, h, 5.);
     let anew: Vec<f32> = anew.iter().map(|a| *a as u8 as f32).collect();
     let thing: Vec<f32> = thing.iter().map(|c| *c as u8 as f32).collect();
+    let thing = blur(&thing, w, h, 1, 1.5);
     New::Thing(Found {
-        thing: blur(&thing, w, h, 1, 1.5),
+        thing: (0..w * h)
+            .map(|i| thing[i].max(if hangs[i] { lines[i] } else { 0. }))
+            .collect(),
         shade: blur(&shade, w, h, 1, 2.5),
         anew: blur(&anew, w, h, 1, 3.),
     })
+}
+
+/// How far each pixel of a painted sky is on a thin line across it, apart
+/// from the `strong` changes: unlike the calm sky round it, by more than that
+/// varies itself.
+fn fine_lines(painted: &[f32], strong: &[bool], w: usize, h: usize) -> Vec<f32> {
+    let near = distance(strong, w, h);
+    let sky: Vec<f32> = near.iter().map(|d| (*d > 4.) as u8 as f32).collect();
+    let seen: Vec<f32> = (0..w * h * 3).map(|i| painted[i] * sky[i / 3]).collect();
+    let (sum, share) = (blur(&seen, w, h, 3, 6.), blur(&sky, w, h, 1, 6.));
+    let apart: Vec<f32> = (0..w * h)
+        .map(|i| {
+            if share[i] < 0.02 {
+                return 0.;
+            }
+            let off = |c: usize| (painted[i * 3 + c] - sum[i * 3 + c] / share[i]).abs();
+            off(0).max(off(1)).max(off(2))
+        })
+        .collect();
+    let calm = (0..w * h).filter(|i| near[*i] > 4.);
+    let mut calm: Vec<f32> = calm.map(|i| apart[i]).collect();
+    calm.sort_unstable_by(f32::total_cmp);
+    let usual = calm.get(calm.len() / 2).copied().unwrap_or(0.);
+    let least = (usual * 4.).max(0.012);
+    (apart.iter())
+        .map(|a| ((a - least) / least).clamp(0., 1.))
+        .collect()
 }
 
 /// How many pixels each of the labels has.
@@ -2128,11 +2241,18 @@ fn from_the_end(
     }
 }
 
-/// Whether something new goes on past where the view ends.
-fn runs_out(thing: &[f32], w: usize, h: usize, sides: (bool, bool, bool, bool)) -> bool {
+/// Whether more than `least` pixels of something new are where the view ends
+/// though the photograph goes on.
+fn runs_out(
+    thing: &[f32],
+    w: usize,
+    h: usize,
+    sides: (bool, bool, bool, bool),
+    least: usize,
+) -> bool {
     // Its outline may stop a little short of it.
     let along = |on: bool, n: usize, at: &dyn Fn(usize, usize) -> usize| {
-        on && (2..9).any(|d| (0..n).filter(|i| thing[at(*i, d)] > 0.5).count() > 5)
+        on && (2..9).any(|d| (0..n).filter(|i| thing[at(*i, d)] > 0.5).count() > least)
     };
     along(sides.0, h, &|y, d| y * w + d)
         || along(sides.1, w, &|x, d| d * w + x)
@@ -2541,7 +2661,8 @@ fn add(
     } else {
         near_view(selected, size)
     };
-    let prompt = |long| add_prompt(wish, long);
+    let sky = in_the_sky(&done.photo, own, turn);
+    let prompt = |long| add_prompt(wish, long, sky);
     let how = (CANVAS, &REPLACE_STEPS[..]);
     let seen = ask_about(done, area, own, &prompt, how, seed, turn, painter, progress)?;
     let Some(mut seen) = seen else {
@@ -2551,28 +2672,34 @@ fn add(
     let plain = seen.painted.clone();
     match_tones_of(&seen.photo, &mut seen.painted, &all, true, true);
     let eight = to_eight(&seen.painted);
-    let found = match new_things(
+    let mut found = match new_things(
         &seen.photo,
         &seen.painted,
         &seen.selection,
         seen.long,
-        // One bench is made to fill the outline, and is no ground for that.
-        (
-            one_of(wish).starts_with("one single "),
-            if wide { 0.7 } else { 0.3 },
-        ),
+        Asked {
+            single: one_of(wish).starts_with("one single "),
+            sky,
+            past: if wide { 0.7 } else { 0.3 },
+        },
         &mut |within| painter.outline(&eight, within),
     ) {
         New::Thing(found) => found,
         New::Ground => return Ok(New::Ground),
         New::Nothing => return Ok(New::Nothing),
     };
+    if sky {
+        found.shade.fill(0.);
+    }
     let (w, h) = (plain.width() as usize, plain.height() as usize);
     let sides = open_sides(area, size, turn);
     let all_new: Vec<f32> = (found.thing.iter().zip(&found.anew))
         .map(|(t, a)| t.max(*a))
         .collect();
-    let cut_off = !wide && runs_out(&all_new, w, h, sides);
+    // The tip of a long shadow may fade out there, a broad one looks cut.
+    let broad = w.max(h) / 10;
+    let cut_off =
+        !wide && (runs_out(&all_new, w, h, sides, 5) || runs_out(&found.shade, w, h, sides, broad));
     if cut_off {
         // A tail longer than was allowed for would end in a straight cut.
         log::info!("[replace] it runs out of the view: shown more of the photograph");
@@ -3340,7 +3467,7 @@ mod tests {
         ] {
             assert_eq!(one_of(as_typed), as_typed);
         }
-        let fills = |wish, long| add_prompt(wish, long).contains("fills the red outline");
+        let fills = |wish, long| add_prompt(wish, long, false).contains("fills the red outline");
         assert!(fills("a gull", 1.5) && !fills("a gull", 5.) && !fills("two gulls", 1.5));
     }
 
@@ -3512,7 +3639,10 @@ mod tests {
             &painted,
             &selection,
             260.,
-            (false, 0.3),
+            Asked {
+                single: false,
+                ..ASKED
+            },
             &mut |_| Some(outline.clone()),
         ) else {
             panic!("not taken for a thing");
@@ -3561,6 +3691,12 @@ mod tests {
         (v >> 16) as f32 / 65536. - 0.5
     }
 
+    const ASKED: Asked = Asked {
+        single: true,
+        sky: false,
+        past: 0.3,
+    };
+
     fn new_in(
         photo: &Picture,
         painted: &Picture,
@@ -3569,7 +3705,7 @@ mod tests {
         let selection: Vec<bool> = (0..400 * 400)
             .map(|i| (60..340).contains(&(i % 400)) && (60..340).contains(&(i / 400)))
             .collect();
-        match new_things(photo, painted, &selection, 280., (true, 0.3), outline) {
+        match new_things(photo, painted, &selection, 280., ASKED, outline) {
             New::Thing(found) => found,
             _ => panic!("not taken for a thing"),
         }
@@ -3675,7 +3811,7 @@ mod tests {
         let outline = GrayImage::from_fn(400, 400, |x, y| Luma([bucket(x, y) as u8 * 255]));
         let found = |outline: Option<GrayImage>| {
             let mut ask = |_: Area| outline.clone();
-            new_things(&photo, &painted, &selection, 200., (true, 0.3), &mut ask)
+            new_things(&photo, &painted, &selection, 200., ASKED, &mut ask)
         };
         assert!(matches!(found(None), New::Ground));
         let New::Thing(found) = found(Some(outline)) else {
@@ -3690,12 +3826,95 @@ mod tests {
     }
 
     #[test]
+    fn a_faint_shadow_on_smooth_sand_is_not_part_of_the_wood() {
+        let wood = |x: u32, y: u32| (80..320).contains(&x) && (180..205).contains(&y);
+        let shadow = |x: u32, y: u32| (80..320).contains(&x) && (205..260).contains(&y);
+        let photo = Picture::from_pixel(400, 400, Rgb([0.95, 0.8, 0.6]));
+        let painted = Picture::from_fn(400, 400, |x, y| {
+            Rgb(if wood(x, y) {
+                [0.3 + 0.2 * rough(x, y, 0, 3), 0.3, 0.28]
+            } else if shadow(x, y) {
+                // Lit by the sky alone: much less red, hardly less blue.
+                [0.62, 0.62, 0.56]
+            } else {
+                [0.95, 0.8, 0.6]
+            })
+        });
+        let found = new_in(&photo, &painted, &mut |_| {
+            Some(GrayImage::from_fn(400, 400, |x, y| {
+                Luma([wood(x, y) as u8 * 255])
+            }))
+        });
+        for x in (110..290).step_by(6) {
+            let i = 235 * 400 + x;
+            assert!(found.thing[i] < 0.1 && found.shade[i] > 0.9, "at {x}");
+        }
+        assert!(found.thing[192 * 400 + 200] > 0.9);
+    }
+
+    #[test]
+    fn the_sky_is_told_from_a_wall_and_from_the_ground() {
+        let photo = |sky: [f32; 3]| {
+            Deep::from_fn(600, 400, |x, y| {
+                let v = if y < 200 {
+                    sky
+                } else {
+                    [0.2 + 0.3 * rough(x, y, 0, 9); 3]
+                };
+                Rgb(v.map(|v| (v * 65535.) as u16))
+            })
+        };
+        let at = |y0: u32| {
+            GrayImage::from_fn(600, 400, |x, y| {
+                Luma([((200..300).contains(&x) && (y0..y0 + 90).contains(&y)) as u8 * 255])
+            })
+        };
+        let (blue, yellow) = (photo([0.5, 0.7, 0.9]), photo([0.8, 0.6, 0.1]));
+        let up = Turn::default();
+        assert!(in_the_sky(&blue, &at(60), up));
+        assert!(!in_the_sky(&blue, &at(150), up), "it stands on the ground");
+        assert!(!in_the_sky(&blue, &at(280), up));
+        assert!(!in_the_sky(&yellow, &at(60), up), "a wall");
+    }
+
+    #[test]
+    fn a_pilot_hangs_on_lines_too_thin_to_differ_much() {
+        let wing = |x: u32, y: u32| (100..300).contains(&x) && (90..130).contains(&y);
+        let pilot = |x: u32, y: u32| (190..206).contains(&x) && (260..290).contains(&y);
+        let line = |x: u32, y: u32| (130..260).contains(&y) && (x == 192 || x == 203);
+        let stray = |x: u32, y: u32| (320..332).contains(&x) && (300..312).contains(&y);
+        let photo = Picture::from_pixel(400, 400, Rgb([0.7, 0.8, 0.9]));
+        let painted = Picture::from_fn(400, 400, |x, y| {
+            Rgb(if pilot(x, y) {
+                [0.05, 0.06, 0.07]
+            } else if wing(x, y) || stray(x, y) {
+                [0.3 + 0.3 * rough(x, y, 0, 3), 0.2, 0.1]
+            } else if line(x, y) {
+                [0.55, 0.62, 0.7]
+            } else {
+                [0.7, 0.8, 0.9]
+            })
+        });
+        let selection = vec![true; 400 * 400];
+        let up = Asked { sky: true, ..ASKED };
+        let found = new_things(&photo, &painted, &selection, 400., up, &mut |_| None);
+        let New::Thing(found) = found else {
+            panic!("not taken for a thing")
+        };
+        let at = |x: usize, y: usize| found.thing[y * 400 + x];
+        assert!(at(200, 110) > 0.9 && at(198, 275) > 0.9, "wing and pilot");
+        assert!(at(192, 200) > 0.5 && at(203, 200) > 0.5, "the lines");
+        assert!(at(198, 200) < 0.1, "the sky between them stays");
+        assert!(at(326, 306) < 0.1, "a stray one is dropped");
+    }
+
+    #[test]
     fn a_tail_that_leaves_the_view_is_noticed_unless_the_photo_ends_there() {
         let mut thing = vec![0f32; 100 * 80];
-        assert!(!runs_out(&thing, 100, 80, (true, true, true, true)));
+        assert!(!runs_out(&thing, 100, 80, (true, true, true, true), 5));
         (30..42).for_each(|y| (0..50).for_each(|x| thing[y * 100 + x] = 1.));
-        assert!(runs_out(&thing, 100, 80, (true, false, false, false)));
-        assert!(!runs_out(&thing, 100, 80, (false, true, true, true)));
+        assert!(runs_out(&thing, 100, 80, (true, false, false, false), 5));
+        assert!(!runs_out(&thing, 100, 80, (false, true, true, true), 5));
     }
 
     #[test]
