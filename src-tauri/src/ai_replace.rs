@@ -28,7 +28,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use image::{DynamicImage, GrayImage, ImageBuffer, Luma, Rgb, RgbImage, imageops};
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 use crate::ai_commands::{MaskComponent, mask_components};
 use crate::heal_engine::Deep;
@@ -56,6 +56,10 @@ const PATCH: u32 = 16;
 /// comes back.
 const REMOVE_STEPS: [f32; 4] = [1., 1., 0., 0.];
 const REPLACE_STEPS: [f32; 4] = [0.; 4];
+/// A small picture in fewer steps, to see in a few seconds whether there is
+/// anything to be done.
+const GLANCE_STEPS: [f32; 2] = [0.; 2];
+const GLANCE: f64 = CANVAS * 0.4;
 /// Most separate areas painted one by one; beyond it the nearest share.
 const MAX_AREAS: usize = 6;
 
@@ -74,6 +78,17 @@ pub struct Ask {
 /// What paints: the worker, or a stand-in in tests.
 pub trait Painter {
     fn paint(&mut self, ask: &Ask, step: &mut dyn FnMut(usize, usize)) -> Result<Picture>;
+
+    /// Whether it can be told in words what to do.
+    fn reads(&self) -> bool {
+        false
+    }
+
+    /// The outline of the thing that takes up `within` in `picture`, white
+    /// on black, if it can be told.
+    fn outline(&mut self, _picture: &RgbImage, _within: Area) -> Option<GrayImage> {
+        None
+    }
 }
 
 fn replace_prompt(wish: &str) -> String {
@@ -136,6 +151,13 @@ fn add_prompt(wish: &str, long: f32) -> String {
     )
 }
 
+/// A shadow on the ground, or a reflection in it, stays when what cast it is
+/// removed without words. Told of it, the model takes that away as well, and
+/// leaves the shadows of what is still there.
+const TRACE_PROMPT: &str = "Remove the leftover shadow and reflection on the ground at the red \
+     outline, where someone used to stand, and remove the red outline. Continue the ground there in \
+     even light. Keep everything else exactly the same.";
+
 // ---------- The photograph ----------
 
 /// How the photograph is turned to be seen; the model sees it that way up.
@@ -186,7 +208,7 @@ impl Turn {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Area {
+pub struct Area {
     x: u32,
     y: u32,
     w: u32,
@@ -261,7 +283,11 @@ fn near_view(sel: Area, (width, height): (u32, u32)) -> Area {
 
 /// The size the model paints a view at.
 fn canvas(w: u32, h: u32) -> (u32, u32) {
-    let scale = (CANVAS / (w as f64 * h as f64)).sqrt().min(2.0);
+    canvas_of(w, h, CANVAS)
+}
+
+fn canvas_of(w: u32, h: u32, pixels: f64) -> (u32, u32) {
+    let scale = (pixels / (w as f64 * h as f64)).sqrt().min(2.0);
     let side = |v: u32| {
         let patches = (v as f64 * scale / PATCH as f64).round() as u32;
         // Even in patches: the mask is shown at half size.
@@ -1251,8 +1277,8 @@ fn lay(done: &mut Filled, area: Area, painted: &Picture, cover: &ImageBuffer<Lum
 /// Fills the selection, asking `painter` for each part of it. `progress` is
 /// told how far along the whole is, 0 to 1.
 ///
-/// Something new is put in in two goes: what is there is taken away, and the
-/// thing added to the clean scene, of which only it and its shadow are kept.
+/// Something new is put in in two goes: what is there, if anything, is taken
+/// away, and the thing added to the clean scene, of which only it and its shadow are kept.
 /// Painted into the hole in one go, it came with a patch of scene that did
 /// not fit the rest.
 pub fn fill(job: Job, painter: &mut dyn Painter, progress: &mut dyn FnMut(f32)) -> Result<Filled> {
@@ -1266,7 +1292,13 @@ pub fn fill(job: Job, painter: &mut dyn Painter, progress: &mut dyn FnMut(f32)) 
         changed: GrayImage::new(size.0, size.1),
     };
     let (seed, turn) = (job.seed, job.turn);
+    let parts = Selected::of(&job.selection);
+    // What is large enough to stand on the ground and be seen to.
+    let mut standing: Vec<&Selected> = parts.iter().filter(|p| p.stands(size)).collect();
+    standing.sort_by_key(|p| std::cmp::Reverse(p.count));
+    standing.truncate(if painter.reads() { MOST_TRACED } else { 0 });
     if wish.is_empty() {
+        let share = 1. / (1. + standing.len() as f32);
         cover_over(
             &mut done,
             &job.selection,
@@ -1275,21 +1307,49 @@ pub fn fill(job: Job, painter: &mut dyn Painter, progress: &mut dyn FnMut(f32)) 
             seed,
             turn,
             painter,
-            progress,
+            &mut |at| progress(at * share),
         )?;
+        for (n, part) in standing.iter().enumerate() {
+            let mut told = |at: f32| progress((n as f32 + 1. + at) * share);
+            let mine = part.mask(size);
+            if let Some(laid) =
+                remove_traces(&mut done, part.area, &mine, seed, turn, painter, &mut told)?
+            {
+                add_texture(&mut done, &laid, seed);
+            }
+        }
         return Ok(done);
     }
     let tones = Extremes::of(&done.photo);
-    let mut laid = cover_over(
-        &mut done,
-        &job.selection,
-        "",
-        false,
-        seed,
-        turn,
-        painter,
-        &mut |at| progress(at * 0.4),
-    )?;
+    // Empty sky stays the photograph's own: painted anew it comes out with
+    // other clouds, and a balloon put before those was made of glass.
+    let mut taken = GrayImage::new(size.0, size.1);
+    for part in parts.iter().filter(|p| holds_something(&done.photo, p)) {
+        let mask = part.mask(size);
+        for ((t, m), s) in taken.iter_mut().zip(mask.iter()).zip(job.selection.iter()) {
+            *t = if *m > 0 { *s } else { *t };
+        }
+    }
+    let cleaned = if taken.iter().any(|t| *t > 0) {
+        0.4
+    } else {
+        0.
+    };
+    let mut laid = if cleaned > 0. {
+        cover_over(
+            &mut done,
+            &taken,
+            "",
+            false,
+            seed,
+            turn,
+            painter,
+            &mut |at| progress(at * cleaned),
+        )?
+    } else {
+        log::info!("[replace] nothing there to take away first");
+        vec![]
+    };
     let (labels, found) = mask_components(&job.selection, 40);
     let whole = found.iter().map(|c| Part {
         area: Area {
@@ -1311,7 +1371,7 @@ pub fn fill(job: Job, painter: &mut dyn Painter, progress: &mut dyn FnMut(f32)) 
             .map(|l| own[*l as usize] as u8 * 255)
             .collect();
         let mine = GrayImage::from_raw(size.0, size.1, codes).expect("same size");
-        let mut told = |at: f32| progress(0.4 + 0.6 * (n as f32 + at) / count);
+        let mut told = |at: f32| progress(cleaned + (1. - cleaned) * (n as f32 + at) / count);
         let (mut new, mut ground) = (None, false);
         for attempt in 0..2 {
             let seed = seed + n as u64 * 1000 + attempt * 500;
@@ -1374,6 +1434,127 @@ pub fn fill(job: Job, painter: &mut dyn Painter, progress: &mut dyn FnMut(f32)) 
         told(1.);
     }
     Ok(done)
+}
+
+/// Whether there is something in `part` of the selection that its surroundings
+/// do not have, and that must go before something else is put there. Sky, sand,
+/// water or a wall runs on round it.
+fn holds_something(photo: &Deep, part: &Selected) -> bool {
+    /// Over 44 selections, 0.03 or less of every empty one was this strange to
+    /// its surroundings, and 0.13 or more of every one with something in it.
+    const STRANGE: f32 = 0.05;
+    const SHARE: f32 = 0.06;
+    let size = photo.dimensions();
+    let round = (part.area.w.max(part.area.h) as f32 * 0.6) as u32;
+    let (x, y) = (
+        part.area.x.saturating_sub(round),
+        part.area.y.saturating_sub(round),
+    );
+    let area = Area {
+        x,
+        y,
+        w: (part.area.x + part.area.w + round).min(size.0) - x,
+        h: (part.area.y + part.area.h + round).min(size.1) - y,
+    };
+    let scale = 160. / area.w.max(area.h) as f32;
+    let side = |v: u32| ((v as f32 * scale).round() as u32).max(8);
+    let (w, h) = (side(area.w), side(area.h));
+    let seen = sized(&to_picture(&cut(photo, area)), (w, h));
+    let triangle = imageops::FilterType::Triangle;
+    let mask = imageops::resize(&cut(&part.mask(size), area), w, h, triangle);
+    let (w, h) = (w as usize, h as usize);
+    let touched: Vec<bool> = mask.pixels().map(|p| p[0] >= 20).collect();
+    let far = distance(&touched, w, h);
+
+    // Each spot by its colour, the colour round it, and how rough it is.
+    let (near, wide) = (blur(&seen, w, h, 3, 1.5), blur(&seen, w, h, 3, 5.));
+    let grey: Vec<f32> = seen.pixels().map(|p| (p[0] + p[1] + p[2]) / 3.).collect();
+    let rough: Vec<f32> = (grey.iter().zip(blur(&grey, w, h, 1, 1.5)))
+        .map(|(g, b)| (g - b).powi(2))
+        .collect();
+    let rough = blur(&rough, w, h, 1, 2.);
+    let spot = |i: usize| -> [f32; 7] {
+        std::array::from_fn(|c| match c {
+            0..3 => near[i * 3 + c],
+            3..6 => wide[i * 3 + c - 3] * 0.7,
+            _ => rough[i].max(0.).sqrt() * 2.,
+        })
+    };
+    let outside: Vec<[f32; 7]> = (0..w * h).filter(|i| far[*i] > 2.).map(spot).collect();
+    let inside: Vec<[f32; 7]> = (0..w * h)
+        .filter(|i| mask.as_raw()[*i] > 127)
+        .map(spot)
+        .collect();
+    if outside.is_empty() || inside.is_empty() {
+        return true;
+    }
+    let strange = inside
+        .par_iter()
+        .filter(|a| {
+            !outside.iter().any(|b| {
+                let off: f32 = a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum();
+                off < STRANGE * STRANGE
+            })
+        })
+        .count() as f32
+        / inside.len() as f32;
+    log::info!("[replace] {strange:.2} of the selection is unlike what is round it");
+    strange > SHARE
+}
+
+/// How many removed things' shadows are looked for: each takes as long as
+/// removing them did.
+const MOST_TRACED: usize = 2;
+
+/// One connected part of a selection.
+struct Selected {
+    area: Area,
+    count: usize,
+    within: GrayImage,
+    /// How wide it is where it is widest.
+    thick: f32,
+}
+
+impl Selected {
+    fn of(selection: &GrayImage) -> Vec<Selected> {
+        let (labels, found) = mask_components(selection, 40);
+        let width = selection.width();
+        let one = |c: &MaskComponent| {
+            let area = Area {
+                x: c.min_x,
+                y: c.min_y,
+                w: c.max_x - c.min_x + 1,
+                h: c.max_y - c.min_y + 1,
+            };
+            Selected {
+                area,
+                count: c.area as usize,
+                within: GrayImage::from_fn(area.w, area.h, |x, y| {
+                    let at = (area.y + y) as usize * width as usize + (area.x + x) as usize;
+                    Luma([(labels[at] == c.id) as u8 * 255])
+                }),
+                thick: thickness(&labels, c.id, area, width),
+            }
+        };
+        found.iter().filter(|c| c.area > 400).map(one).collect()
+    }
+
+    /// A wire, a stick or a speck of dust throws no shadow worth looking for.
+    fn stands(&self, (w, h): (u32, u32)) -> bool {
+        let photo = w.max(h) as f32;
+        self.thick > photo * 0.012 && self.area.w.max(self.area.h) as f32 > photo * 0.04
+    }
+
+    fn mask(&self, (w, h): (u32, u32)) -> GrayImage {
+        let mut whole = GrayImage::new(w, h);
+        imageops::replace(
+            &mut whole,
+            &self.within,
+            self.area.x as i64,
+            self.area.y as i64,
+        );
+        whole
+    }
 }
 
 /// Where a picture was laid over the photograph.
@@ -1439,22 +1620,12 @@ enum New<T> {
     Nothing,
 }
 
-/// What of `painted` is new in the scene, and its shadow: how far each pixel
-/// is to be kept, of the thing alone and of both.
-fn new_things(
-    photo: &Picture,
-    painted: &Picture,
-    selection: &[bool],
-    long: f32,
-) -> New<(Vec<f32>, Vec<f32>)> {
-    let (w, h) = (photo.width() as usize, photo.height() as usize);
-    let far = distance(selection, w, h);
-    let selected = selection.iter().filter(|s| **s).count() as f32;
-    let (o, g) = (blur(photo, w, h, 3, 1.2), blur(painted, w, h, 3, 1.2));
-    // The scene is painted again a pixel or two off, so only what lies
-    // outside the tones round about counts.
-    let ((lo, ho), (lg, hg)) = (range(&o, w, h, 3), range(&g, w, h, 3));
-    let strong: Vec<bool> = (0..w * h)
+/// Where two pictures of a scene (softened a little) differ. It is painted
+/// again a pixel or two off, so only what lies outside the tones round about
+/// counts.
+fn changed(o: &[f32], g: &[f32], w: usize, h: usize) -> Vec<bool> {
+    let ((lo, ho), (lg, hg)) = (range(o, w, h, 3), range(g, w, h, 3));
+    (0..w * h)
         .map(|i| {
             (i * 3..i * 3 + 3).any(|c| {
                 let out = (g[c] - ho[c])
@@ -1464,14 +1635,52 @@ fn new_things(
                 out > 18. / 255.
             })
         })
-        .collect();
-    let mask = |of: &dyn Fn(usize) -> bool| {
-        GrayImage::from_fn(w as u32, h as u32, |x, y| {
-            Luma([of(y as usize * w + x as usize) as u8 * 255])
-        })
-    };
+        .collect()
+}
+
+fn as_mask(w: usize, h: usize, of: impl Fn(usize) -> bool) -> GrayImage {
+    GrayImage::from_fn(w as u32, h as u32, |x, y| {
+        Luma([of(y as usize * w + x as usize) as u8 * 255])
+    })
+}
+
+/// Whether `dark` is `light` in shadow: less of every colour, by about as
+/// much.
+fn in_shadow(light: &[f32], dark: &[f32]) -> bool {
+    let less: [f32; 3] = std::array::from_fn(|c| ((light[c] + 0.03) / (dark[c] + 0.03)).ln());
+    let (least, most) = (
+        less[0].min(less[1]).min(less[2]),
+        less[0].max(less[1]).max(less[2]),
+    );
+    least > -0.02 && most - least < 0.35
+}
+
+/// Something new in the scene: how far each pixel is of the thing itself,
+/// and how far of its shadow on what was there before.
+struct Found {
+    thing: Vec<f32>,
+    shade: Vec<f32>,
+}
+
+/// What of `painted` is new. `outline` is asked for the outline of the thing
+/// in a part of it.
+fn new_things(
+    photo: &Picture,
+    painted: &Picture,
+    selection: &[bool],
+    long: f32,
+    outline: &mut dyn FnMut(Area) -> Option<GrayImage>,
+) -> New<Found> {
+    let (w, h) = (photo.width() as usize, photo.height() as usize);
+    let far = distance(selection, w, h);
+    let selected = selection.iter().filter(|s| **s).count() as f32;
+    let (o, g) = (blur(photo, w, h, 3, 1.2), blur(painted, w, h, 3, 1.2));
+    let strong = changed(&o, &g, w, h);
     let wide = distance(&strong, w, h);
-    let (labels, found) = mask_components(&mask(&|i| wide[i] <= 4. && far[i] < long * 0.3), 127);
+    let (labels, found) = mask_components(
+        &as_mask(w, h, |i| wide[i] <= 4. && far[i] < long * 0.3),
+        127,
+    );
     let most = found.iter().map(|c| c.id as usize).max().unwrap_or(0) + 1;
     let (mut all, mut within) = (vec![0f32; most], vec![0f32; most]);
     for (l, s) in labels.iter().zip(selection) {
@@ -1491,19 +1700,8 @@ fn new_things(
         .map(|l| landed(*l as usize) && all[*l as usize] > largest * 0.08)
         .collect();
     // Gaps closed, and what it encloses is part of it.
-    let out: Vec<bool> = distance(&core, w, h).iter().map(|d| *d > 3.).collect();
-    let back = distance(&out, w, h);
-    core.iter_mut().zip(back).for_each(|(c, d)| *c |= d > 3.);
-    let (labels, found) = mask_components(&mask(&|i| !core[i]), 127);
-    for c in found {
-        let open =
-            c.min_x == 0 || c.min_y == 0 || c.max_x as usize == w - 1 || c.max_y as usize == h - 1;
-        if !open {
-            for (k, l) in core.iter_mut().zip(&labels) {
-                *k |= *l == c.id;
-            }
-        }
-    }
+    close(&mut core, w, h, 3.);
+    fill_holes(&mut core, w, h);
     // Ground of another kind (grass, snow) is painted right up to the line
     // and stops there. A thing touches it here and there.
     let inside = distance(&selection.iter().map(|s| !*s).collect::<Vec<_>>(), w, h);
@@ -1530,45 +1728,224 @@ fn new_things(
                 * (1. - (far - long * 0.25) / (long * 0.1)).clamp(0., 1.)
         })
         .collect();
-    let (labels, _) = mask_components(&mask(&|i| core[i] || shade[i] > 0.15), 127);
-    let joined: std::collections::HashSet<u32> = labels
-        .iter()
-        .zip(&core)
-        .filter(|(_, c)| **c)
-        .map(|(l, _)| *l)
-        .collect();
-    for (s, l) in shade.iter_mut().zip(&labels) {
-        if *l == 0 || !joined.contains(l) {
-            *s = 0.;
+    let (labels, _) = mask_components(&as_mask(w, h, |i| core[i] || shade[i] > 0.15), 127);
+    let keep_joined_to = |thing: &[bool], shade: &mut [f32]| {
+        let joined: std::collections::HashSet<u32> = labels
+            .iter()
+            .zip(thing)
+            .filter(|(_, c)| **c)
+            .map(|(l, _)| *l)
+            .collect();
+        for (s, l) in shade.iter_mut().zip(&labels) {
+            if *l == 0 || !joined.contains(l) {
+                *s = 0.;
+            }
         }
+    };
+    // What differs is not the whole of it: where a thing looks like what was
+    // behind it (a pale sail before a cloud) the scene showed through. And
+    // it is more than it: the ground close by, painted over smoother. So it
+    // is cut out along its own outline, where that can be found.
+    let own: Vec<bool> = (0..w * h)
+        .map(|i| core[i] && strong[i] && !in_shadow(&o[i * 3..i * 3 + 3], &g[i * 3..i * 3 + 3]))
+        .collect();
+    let mut thing = core.clone();
+    if let Some(outlined) = bounds(&own, w).and_then(|area| {
+        let found: Vec<bool> = outline(area)?.pixels().map(|p| p[0] > 127).collect();
+        fits(&found, &own, area, w).then_some(found)
+    }) {
+        let near = distance(&outlined, w, h);
+        thing = (0..w * h).map(|i| near[i] <= 1.5 || own[i]).collect();
+        close(&mut thing, w, h, 1.5);
+        fill_holes(&mut thing, w, h);
+        log::info!("[replace] cut out along its outline");
     }
-    let core: Vec<f32> = core.iter().map(|c| *c as u8 as f32).collect();
-    let core = blur(&core, w, h, 1, 1.5);
-    let shade = blur(&shade, w, h, 1, 2.5);
-    let both = core.iter().zip(shade).map(|(c, s)| c.max(s)).collect();
-    New::Thing((core, both))
+    for (s, c) in shade.iter_mut().zip(&core) {
+        *s = s.max(*c as u8 as f32);
+    }
+    // A balloon is given one too, hanging in the sky below it.
+    keep_joined_to(&thing, &mut shade);
+    let thing: Vec<f32> = thing.iter().map(|c| *c as u8 as f32).collect();
+    New::Thing(Found {
+        thing: blur(&thing, w, h, 1, 1.5),
+        shade: blur(&shade, w, h, 1, 2.5),
+    })
 }
 
-/// Adds `wish` to the scene where `own` is selected, if it is a thing and
-/// the model puts it there. Otherwise nothing is changed.
-#[allow(clippy::too_many_arguments)]
-fn add(
+/// Closes gaps up to twice `r` wide.
+fn close(region: &mut [bool], w: usize, h: usize, r: f32) {
+    let out: Vec<bool> = distance(region, w, h).iter().map(|d| *d > r).collect();
+    let back = distance(&out, w, h);
+    region.iter_mut().zip(back).for_each(|(c, d)| *c |= d > r);
+}
+
+/// Adds what the region encloses.
+fn fill_holes(region: &mut [bool], w: usize, h: usize) {
+    let (labels, found) = mask_components(&as_mask(w, h, |i| !region[i]), 127);
+    let open: std::collections::HashSet<u32> = found
+        .iter()
+        .filter(|c| {
+            c.min_x == 0 || c.min_y == 0 || c.max_x as usize == w - 1 || c.max_y as usize == h - 1
+        })
+        .map(|c| c.id)
+        .collect();
+    for (r, l) in region.iter_mut().zip(&labels) {
+        *r |= !open.contains(l);
+    }
+}
+
+/// The box round a region.
+fn bounds(region: &[bool], w: usize) -> Option<Area> {
+    let spots = region.iter().enumerate().filter(|(_, r)| **r);
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+    for (i, _) in spots {
+        let (x, y) = (i % w, i / w);
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+    }
+    (x0 <= x1).then(|| Area {
+        x: x0 as u32,
+        y: y0 as u32,
+        w: (x1 - x0 + 1) as u32,
+        h: (y1 - y0 + 1) as u32,
+    })
+}
+
+/// Whether an outline `found` in `area` is of what is new there, `own`, and
+/// not of something else.
+fn fits(found: &[bool], own: &[bool], area: Area, w: usize) -> bool {
+    let slack = (area.w.max(area.h) / 16) as usize;
+    let (x0, y0) = (area.x as usize, area.y as usize);
+    let (x1, y1) = (x0 + area.w as usize, y0 + area.h as usize);
+    let (mut all, mut inside, mut both, mut new) = (0f32, 0f32, 0f32, 0f32);
+    for (i, (f, o)) in found.iter().zip(own).enumerate() {
+        let (x, y) = (i % w, i / w);
+        let near = x + slack >= x0 && x < x1 + slack && y + slack >= y0 && y < y1 + slack;
+        all += *f as u8 as f32;
+        inside += (*f && near) as u8 as f32;
+        both += (*f && *o) as u8 as f32;
+        new += *o as u8 as f32;
+    }
+    inside > all * 0.9 && both > new * 0.4
+}
+
+/// Throws the shadow of something new on the photograph itself, which keeps
+/// its own texture. Off the thing, that is all that differs.
+fn relight(
     done: &mut Filled,
-    selected: Area,
+    area: Area,
+    turn: Turn,
+    photo: &Picture,
+    painted: &Picture,
+    found: &Found,
+) {
+    let (w, h) = (photo.width() as usize, photo.height() as usize);
+    let known: Vec<f32> = found
+        .thing
+        .iter()
+        .map(|t| (*t < 0.02) as u8 as f32)
+        .collect();
+    let round = blur(&known, w, h, 1, 2.);
+    let soft = |p: &Picture| {
+        let only: Vec<f32> = p
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v * known[i / 3])
+            .collect();
+        blur(&only, w, h, 3, 2.)
+    };
+    let (before, after) = (soft(photo), soft(painted));
+    // Darker is a share of the light; lighter (a glint) is added.
+    let mut share = Picture::from_pixel(w as u32, h as u32, Rgb([1.; 3]));
+    let mut more = Picture::new(w as u32, h as u32);
+    // It fades out where the view ends, unless the photograph does too.
+    let size = done.photo.dimensions();
+    let open = turn.show(GrayImage::from_fn(3, 3, |x, y| {
+        let ends = (x == 0 && area.x == 0)
+            || (y == 0 && area.y == 0)
+            || (x == 2 && area.x + area.w == size.0)
+            || (y == 2 && area.y + area.h == size.1);
+        Luma([!ends as u8])
+    }));
+    let open = |x, y| open.get_pixel(x, y)[0] > 0;
+    let (left, top, right, bottom) = (open(0, 1), open(1, 0), open(2, 1), open(1, 2));
+    let to_edge = |i: usize| {
+        let (x, y) = (i % w, i / w);
+        [(left, x), (top, y), (right, w - 1 - x), (bottom, h - 1 - y)]
+            .into_iter()
+            .filter(|(open, _)| *open)
+            .map(|(_, d)| d)
+            .min()
+            .unwrap_or(usize::MAX) as f32
+    };
+    let fade = w.max(h) as f32 * 0.08;
+    for (i, (s, m)) in share.pixels_mut().zip(more.pixels_mut()).enumerate() {
+        let part = found.shade[i] * (round[i] * 20.).min(1.) * (to_edge(i) / fade).min(1.);
+        if part <= 0. {
+            continue;
+        }
+        for c in 0..3 {
+            let (b, a) = (before[i * 3 + c] / round[i], after[i * 3 + c] / round[i]);
+            if a < b {
+                s[c] = 1. + ((a + 0.01) / (b + 0.01) - 1.) * part;
+            } else {
+                m[c] = (a - b) * part;
+            }
+        }
+    }
+    let full = turn.show(GrayImage::new(area.w, area.h)).dimensions();
+    let whole = |p: &Picture| {
+        turn.store(imageops::resize(
+            p,
+            full.0,
+            full.1,
+            imageops::FilterType::Triangle,
+        ))
+    };
+    let (share, more) = (whole(&share), whole(&more));
+    for ((x, y, s), m) in share.enumerate_pixels().zip(more.pixels()) {
+        let off = |c: usize| (1. - s[c]).max(m[c]);
+        if off(0).max(off(1)).max(off(2)) < 1. / 512. {
+            continue;
+        }
+        let (x, y) = (area.x + x, area.y + y);
+        let at = done.photo.get_pixel_mut(x, y);
+        for c in 0..3 {
+            let v = at[c] as f32 * s[c] + m[c] * 65535.;
+            at[c] = v.round().clamp(0., 65535.) as u16;
+        }
+        done.changed.put_pixel(x, y, Luma([255]));
+    }
+}
+
+/// A part of the photograph as the model saw it, with a selection outlined
+/// in red, and what it painted when asked about that.
+struct Seen {
+    full: (u32, u32),
+    photo: Picture,
+    painted: Picture,
+    selection: Vec<bool>,
+    /// The longer side of the selection.
+    long: f32,
+}
+
+/// Asks about the selection `own` in `area`; `prompt` is given how many times
+/// as long as wide its outline is. `None` if the outline was left in.
+#[allow(clippy::too_many_arguments)]
+fn ask_about(
+    done: &Filled,
+    area: Area,
     own: &GrayImage,
-    wish: &str,
-    tones: Extremes,
+    prompt: &dyn Fn(f32) -> String,
+    (pixels, steps): (f64, &[f32]),
     seed: u64,
     turn: Turn,
     painter: &mut dyn Painter,
     progress: &mut dyn FnMut(f32),
-) -> Result<New<Laid>> {
+) -> Result<Option<Seen>> {
     const RED: Rgb<u8> = Rgb([255, 0, 0]);
-    let started = Instant::now();
-    let area = near_view(selected, done.photo.dimensions());
     let shown = turn.show(cut(&done.photo, area));
     let full = shown.dimensions();
-    let (w, h) = canvas(full.0, full.1);
+    let (w, h) = canvas_of(full.0, full.1, pixels);
     let photo = sized(&to_picture(&shown), (w, h));
     let small = imageops::resize(
         &turn.show(cut(own, area)),
@@ -1585,16 +1962,14 @@ fn add(
         }
     }
     if x0 > x1 {
-        return Ok(New::Nothing);
+        return Ok(None);
     }
     let sides = ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32);
     let long = sides.0.max(sides.1) / sides.0.min(sides.1);
+    let thick = (5. * (pixels / CANVAS).sqrt()).round() as u32;
     let on_line = |x: u32, y: u32| {
-        x >= x0
-            && x <= x1
-            && y >= y0
-            && y <= y1
-            && (x < x0 + 5 || x + 5 > x1 || y < y0 + 5 || y + 5 > y1)
+        let near = x < x0 + thick || x + thick > x1 || y < y0 + thick || y + thick > y1;
+        x >= x0 && x <= x1 && y >= y0 && y <= y1 && near
     };
     let mut outlined = to_eight(&photo);
     for (x, y, p) in outlined.enumerate_pixels_mut() {
@@ -1604,12 +1979,12 @@ fn add(
     }
     let ask = Ask {
         size: (w, h),
-        prompt: Some(add_prompt(wish, long)),
+        prompt: Some(prompt(long)),
         references: vec![(outlined, 1.)],
-        steps: REPLACE_STEPS.to_vec(),
+        steps: steps.to_vec(),
         seed,
     };
-    let mut painted = painter.paint(&ask, &mut |s, of| progress(s as f32 / of.max(1) as f32))?;
+    let painted = painter.paint(&ask, &mut |s, of| progress(s as f32 / of.max(1) as f32))?;
     if painted.dimensions() != (w, h) {
         bail!("the model's picture is the wrong size");
     }
@@ -1624,39 +1999,269 @@ fn add(
         }
     }
     if left * 6 > line {
-        return Ok(New::Nothing);
+        return Ok(None);
     }
-    match_tones(&photo, &mut painted, &vec![f32::MAX; selection.len()], true);
-    let long = (x1 - x0).max(y1 - y0) as f32;
-    let (thing, cover) = match new_things(&photo, &painted, &selection, long) {
+    Ok(Some(Seen {
+        full,
+        photo,
+        painted,
+        selection,
+        long: (x1 - x0).max(y1 - y0) as f32,
+    }))
+}
+
+/// Lays `painted` over `area` as far as `cover` says, and tells where.
+fn lay_seen(
+    done: &mut Filled,
+    area: Area,
+    turn: Turn,
+    seen: &Seen,
+    painted: &Picture,
+    cover: Vec<f32>,
+) -> Laid {
+    let (w, h) = painted.dimensions();
+    let cover = ImageBuffer::<Luma<f32>, _>::from_raw(w, h, cover).expect("same size");
+    let (fw, fh) = seen.full;
+    let cover = turn.store(imageops::resize(
+        &cover,
+        fw,
+        fh,
+        imageops::FilterType::CatmullRom,
+    ));
+    lay(done, area, &turn.store(sized(painted, seen.full)), &cover);
+    Laid {
+        area,
+        cover,
+        stretch: fw as f32 / w as f32,
+    }
+}
+
+/// Takes away the shadow or reflection that what was removed from `own` left
+/// on the ground.
+fn remove_traces(
+    done: &mut Filled,
+    selected: Area,
+    own: &GrayImage,
+    seed: u64,
+    turn: Turn,
+    painter: &mut dyn Painter,
+    progress: &mut dyn FnMut(f32),
+) -> Result<Option<Laid>> {
+    let size = done.photo.dimensions();
+    let more = selected.w.max(selected.h) / 4;
+    let (x, y) = (
+        selected.x.saturating_sub(more),
+        selected.y.saturating_sub(more),
+    );
+    let area = near_view(
+        Area {
+            x,
+            y,
+            w: (selected.x + selected.w + more).min(size.0) - x,
+            h: (selected.y + selected.h + more).min(size.1) - y,
+        },
+        size,
+    );
+    let prompt = |_| TRACE_PROMPT.to_string();
+    let mut look = |how: (f64, &[f32]), least: f32, from: f32, to: f32| {
+        let mut told = |at: f32| progress(from + (to - from) * at);
+        let seen = ask_about(
+            done, area, own, &prompt, how, seed, turn, painter, &mut told,
+        )?;
+        Ok::<_, anyhow::Error>(seen.map(|mut seen| {
+            let found = traces(&mut seen, least);
+            (seen, found)
+        }))
+    };
+    // Most leave nothing, which a glance tells.
+    let Some((_, glanced)) = look((GLANCE, &GLANCE_STEPS), 0.4, 0., 0.2)? else {
+        return Ok(None);
+    };
+    if !glanced.pixels().any(|p| p[0] > 0) {
+        return Ok(None);
+    }
+    let Some((seen, found)) = look((CANVAS, &REPLACE_STEPS), 0.8, 0.2, 1.)? else {
+        return Ok(None);
+    };
+    // Nothing is changed on the word of one look alone: painting the scene
+    // again, the model also makes this or that a little lighter.
+    let (w, h) = found.dimensions();
+    let glanced = imageops::resize(&glanced, w, h, imageops::FilterType::Triangle);
+    let (labels, all) = mask_components(&found, 127);
+    let mut both = vec![0u64; all.iter().map(|c| c.id as usize).max().unwrap_or(0) + 1];
+    for (l, g) in labels.iter().zip(glanced.pixels()) {
+        both[*l as usize] += (g[0] > 127) as u64;
+    }
+    let sure: Vec<bool> = {
+        let sure = |c: &&MaskComponent| both[c.id as usize] * 10 > c.area as u64 * 3;
+        let ids: Vec<u32> = all.iter().filter(sure).map(|c| c.id).collect();
+        labels.iter().map(|l| ids.contains(l)).collect()
+    };
+    if !sure.contains(&true) {
+        return Ok(None);
+    }
+    let (w, h) = (w as usize, h as usize);
+    let reach = distance(&sure, w, h);
+    let cover: Vec<f32> = reach.iter().map(|d| (*d <= 6.) as u8 as f32).collect();
+    let cover = blur(&cover, w, h, 1, 3.);
+    log::info!("[replace] took a shadow or reflection along");
+    Ok(Some(lay_seen(
+        done,
+        area,
+        turn,
+        &seen,
+        &seen.painted,
+        cover,
+    )))
+}
+
+/// Brings what was painted to the photograph's tones, and finds where it is
+/// without a shadow or reflection that the photograph still has: lighter,
+/// close to the selection and not much larger or smaller than it.
+/// It must be darker than the ground round it by `least` of that ground's own
+/// unevenness.
+fn traces(seen: &mut Seen, least: f32) -> GrayImage {
+    let (w, h) = (seen.photo.width() as usize, seen.photo.height() as usize);
+    // Broad, for a reflection may be faint and broken by ripples.
+    let broad = 4. * ((w * h) as f64 / CANVAS).sqrt() as f32;
+    // What came out lighter is not to be taken for the model's own tones.
+    let diff: Vec<f32> = (seen.photo.iter().zip(seen.painted.iter()))
+        .map(|(o, g)| o - g)
+        .collect();
+    let usual = usual_difference(&diff, &vec![f32::MAX; w * h]);
+    let off: Vec<f32> = diff.iter().zip(&usual).map(|(d, u)| u - d).collect();
+    let lighter: Vec<bool> = blur(&off, w, h, 3, broad)
+        .chunks(3)
+        .map(|d| d[0] + d[1] + d[2] > 6. / 255.)
+        .collect();
+    let hidden = distance(&lighter, w, h);
+    match_tones(&seen.photo, &mut seen.painted, &hidden, true);
+
+    let far = distance(&seen.selection, w, h);
+    let selected = seen.selection.iter().filter(|s| **s).count() as f32;
+    let off: Vec<f32> = (seen.painted.iter().zip(seen.photo.iter()))
+        .map(|(g, o)| g - o)
+        .collect();
+    let more: Vec<f32> = blur(&off, w, h, 3, broad)
+        .chunks(3)
+        .map(|d| d[0] + d[1] + d[2])
+        .collect();
+    let (labels, found) = mask_components(&as_mask(w, h, |i| more[i] > 12. / 255.), 127);
+    let most = found.iter().map(|c| c.id as usize).max().unwrap_or(0) + 1;
+    let (mut near, mut peak) = (vec![f32::MAX; most], vec![0f32; most]);
+    for (i, l) in labels.iter().enumerate() {
+        near[*l as usize] = near[*l as usize].min(far[i]);
+        peak[*l as usize] = peak[*l as usize].max(more[i]);
+    }
+    let ids: Vec<u32> = found
+        .iter()
+        .filter(|c| {
+            let (size, id) = (c.area as f32, c.id as usize);
+            near[id] < seen.long * 0.35
+                && size > selected * 0.02
+                && size < selected * 1.5
+                && peak[id] > 45. / 255.
+                && stood_out(seen, &labels, c.id, size, broad, least)
+        })
+        .map(|c| c.id)
+        .collect();
+    as_mask(w, h, |i| ids.contains(&labels[i]))
+}
+
+/// Whether the part numbered `id` was darker than the ground round it, and is
+/// like that ground as painted. A shadow is; a rock, a window or a stretch of
+/// sky that the model merely painted a little lighter is not.
+fn stood_out(seen: &Seen, labels: &[u32], id: u32, size: f32, broad: f32, least: f32) -> bool {
+    let (w, h) = (seen.photo.width() as usize, seen.photo.height() as usize);
+    let part: Vec<bool> = labels.iter().map(|l| *l == id).collect();
+    let selected = part.iter().zip(&seen.selection);
+    if selected.filter(|(p, s)| **p && **s).count() as f32 > size * 0.5 {
+        // What was just painted there is no shadow left behind.
+        return false;
+    }
+    let light = |picture: &Picture| -> Vec<f32> {
+        blur(picture, w, h, 3, broad)
+            .chunks(3)
+            .map(|p| p[0] + p[1] + p[2])
+            .collect()
+    };
+    let (photo, painted) = (light(&seen.photo), light(&seen.painted));
+    let far = distance(&part, w, h);
+    let round = broad..broad + (size.sqrt() * 0.25).max(broad * 2.);
+    let ground: Vec<f32> = (0..w * h)
+        .filter(|i| !part[*i] && round.contains(&far[*i]))
+        .map(|i| photo[i])
+        .collect();
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+    let within = |v: &[f32]| {
+        let own = v.iter().zip(&part).filter(|(_, p)| **p);
+        own.map(|(v, _)| *v).sum::<f32>() / size
+    };
+    let level = mean(&ground);
+    let spread = mean(
+        &ground
+            .iter()
+            .map(|v| (v - level).powi(2))
+            .collect::<Vec<_>>(),
+    )
+    .sqrt();
+    let darker = level - within(&photo);
+    let lifted = within(&painted) - within(&photo);
+    darker > 0. && darker > spread * least && lifted > darker * 0.5
+}
+
+/// Adds `wish` to the scene where `own` is selected, if it is a thing and
+/// the model puts it there. Otherwise nothing is changed.
+#[allow(clippy::too_many_arguments)]
+fn add(
+    done: &mut Filled,
+    selected: Area,
+    own: &GrayImage,
+    wish: &str,
+    tones: Extremes,
+    seed: u64,
+    turn: Turn,
+    painter: &mut dyn Painter,
+    progress: &mut dyn FnMut(f32),
+) -> Result<New<Laid>> {
+    let started = Instant::now();
+    let area = near_view(selected, done.photo.dimensions());
+    let prompt = |long| add_prompt(wish, long);
+    let how = (CANVAS, &REPLACE_STEPS[..]);
+    let seen = ask_about(done, area, own, &prompt, how, seed, turn, painter, progress)?;
+    let Some(mut seen) = seen else {
+        return Ok(New::Nothing);
+    };
+    let all = vec![f32::MAX; seen.selection.len()];
+    match_tones(&seen.photo, &mut seen.painted, &all, true);
+    let eight = to_eight(&seen.painted);
+    let found = match new_things(
+        &seen.photo,
+        &seen.painted,
+        &seen.selection,
+        seen.long,
+        &mut |within| painter.outline(&eight, within),
+    ) {
         New::Thing(found) => found,
         New::Ground => return Ok(New::Ground),
         New::Nothing => return Ok(New::Nothing),
     };
-    // Only the thing itself: its shadow falls on the photograph.
-    let mut held = painted.clone();
-    hold_to(tones, &mut held, &thing);
-    for ((p, held), t) in painted.pixels_mut().zip(held.pixels()).zip(&thing) {
-        for c in 0..3 {
-            p[c] += (held[c] - p[c]) * t;
-        }
-    }
-    let cover = ImageBuffer::<Luma<f32>, _>::from_raw(w, h, cover).expect("same size");
-    let cover = imageops::resize(&cover, full.0, full.1, imageops::FilterType::CatmullRom);
-    let cover = turn.store(cover);
-    lay(done, area, &turn.store(sized(&painted, full)), &cover);
-    let stretch = full.0 as f32 / w as f32;
+    let mut painted = seen.painted.clone();
+    // With its shadow: in haze that is no blacker than the rest.
+    let both: Vec<f32> = (found.thing.iter().zip(&found.shade))
+        .map(|(t, s)| t.max(*s))
+        .collect();
+    hold_to(tones, &mut painted, &both);
+    relight(done, area, turn, &seen.photo, &painted, &found);
+    let laid = lay_seen(done, area, turn, &seen, &painted, found.thing);
     log::info!(
-        "[replace] added to {}x{} painted at {w}x{h} (stretched {stretch:.1}x) in {:.1}s",
+        "[replace] added to {}x{} (stretched {:.1}x) in {:.1}s",
         selected.w,
         selected.h,
+        laid.stretch,
         started.elapsed().as_secs_f32()
     );
-    Ok(New::Thing(Laid {
-        area,
-        cover,
-        stretch,
-    }))
+    Ok(New::Thing(laid))
 }
 
 /// Paints over the selection in one go for each part of it, as `asked` or to
@@ -2058,6 +2663,46 @@ impl Painter for Worker {
     }
 }
 
+/// The worker, and the app's Subject model to cut out what it paints.
+struct Hand<'a> {
+    worker: &'a mut Worker,
+    app: &'a tauri::AppHandle,
+}
+
+impl Painter for Hand<'_> {
+    fn paint(&mut self, ask: &Ask, step: &mut dyn FnMut(usize, usize)) -> Result<Picture> {
+        self.worker.paint(ask, step)
+    }
+
+    fn reads(&self) -> bool {
+        reads_prompts(self.app)
+    }
+
+    fn outline(&mut self, picture: &RgbImage, within: Area) -> Option<GrayImage> {
+        let find = || -> Result<GrayImage> {
+            let state = self.app.state::<crate::AppState>();
+            let models =
+                crate::model_registry::get_or_init_registry(self.app, &state.model_registry)?;
+            let encoder = models.get_session("sam-vit-b", None)?;
+            let decoder = models.get_session("sam-vit-b", Some("decoder"))?;
+            let seen = crate::ai_processing::generate_image_embeddings(
+                &DynamicImage::ImageRgb8(picture.clone()),
+                &encoder,
+            )?;
+            let at = |x: u32, y: u32| (x as f64, y as f64);
+            crate::ai_processing::run_sam_decoder(
+                &decoder,
+                &seen,
+                at(within.x, within.y),
+                at(within.x + within.w, within.y + within.h),
+            )
+        };
+        find()
+            .map_err(|e| log::info!("[replace] no outline: {e:#}"))
+            .ok()
+    }
+}
+
 /// Whether this Mac can run it and its files are all here.
 pub fn ready(app: &tauri::AppHandle) -> bool {
     cfg!(all(target_os = "macos", target_arch = "aarch64"))
@@ -2127,8 +2772,11 @@ pub async fn run(app: &tauri::AppHandle, job: Job) -> Result<Filled> {
         if running.is_none() {
             *running = Some(Worker::start(&app)?);
         }
-        let worker = running.as_mut().expect("just started");
-        let result = fill(job, worker, &mut |at| tell(&app, "painting", at));
+        let mut hand = Hand {
+            worker: running.as_mut().expect("just started"),
+            app: &app,
+        };
+        let result = fill(job, &mut hand, &mut |at| tell(&app, "painting", at));
         if result.is_err() {
             // Whatever state it is in, the next fill starts afresh.
             *running = None;
@@ -2478,6 +3126,142 @@ mod tests {
                 }
             }
             Ok(picture)
+        }
+    }
+
+    #[test]
+    fn a_new_thing_is_cut_out_whole_and_its_shadow_falls_on_the_photograph() {
+        // Stripes a pixel wide on the ground, and a cloud as pale as the sail.
+        let ground = |x: u32, y: u32| 0.45 + 0.1 * ((x + y) % 2) as f32;
+        let cloud = |x: u32, y: u32| x < 150 && y < 150;
+        let photo = Picture::from_fn(400, 400, |x, y| {
+            Rgb([if cloud(x, y) { 0.9 } else { ground(x, y) }; 3])
+        });
+        let sail = |x: u32, y: u32| (100..220).contains(&x) && (100..220).contains(&y);
+        let shadow = |x: u32, y: u32| (100..300).contains(&x) && (220..240).contains(&y);
+        let in_the_air = |x: u32, y: u32| (100..200).contains(&x) && (270..285).contains(&y);
+        // Painted, the ground comes out smooth.
+        let painted = Picture::from_fn(400, 400, |x, y| {
+            Rgb(if sail(x, y) {
+                [0.92, 0.9, 0.9]
+            } else if cloud(x, y) {
+                [0.9; 3]
+            } else if shadow(x, y) || in_the_air(x, y) {
+                [0.25; 3]
+            } else {
+                [0.5; 3]
+            })
+        });
+        let selection: Vec<bool> = (0..400 * 400)
+            .map(|i| (60..320).contains(&(i % 400)) && (60..320).contains(&(i / 400)))
+            .collect();
+        let outline = as_mask(400, 400, |i| sail(i as u32 % 400, i as u32 / 400));
+        let New::Thing(found) = new_things(&photo, &painted, &selection, 260., &mut |_| {
+            Some(outline.clone())
+        }) else {
+            panic!("not taken for a thing");
+        };
+        let at = |x: usize, y: usize| y * 400 + x;
+        assert!(found.thing[at(120, 120)] > 0.99, "before the cloud");
+        assert!(found.thing[at(260, 230)] < 0.01, "its shadow");
+        assert!(found.shade[at(260, 230)] > 0.9);
+        assert!(found.shade[at(150, 277)] < 0.01, "a shadow in the air");
+
+        let area = Area {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: 400,
+        };
+        let mut done = Filled {
+            photo: Deep::from_fn(400, 400, |x, y| {
+                Rgb(photo.get_pixel(x, y).0.map(|v| (v * 65535.) as u16))
+            }),
+            changed: GrayImage::new(400, 400),
+        };
+        relight(&mut done, area, Turn::default(), &photo, &painted, &found);
+        let v = |x, y| done.photo.get_pixel(x, y)[0] as f32 / 65535.;
+        let (dark, light) = (v(260, 230), v(261, 230));
+        assert!(((dark + light) / 2. - 0.25).abs() < 0.03, "{dark} {light}");
+        assert!((light / dark - 0.55 / 0.45).abs() < 0.02, "stripes kept");
+        assert_eq!(done.changed.get_pixel(350, 350)[0], 0);
+    }
+
+    #[test]
+    fn what_is_there_is_taken_away_first_but_empty_sky_is_not() {
+        let spot = Area {
+            x: 400,
+            y: 300,
+            w: 200,
+            h: 200,
+        };
+        let sky = Deep::from_fn(1000, 800, |x, y| {
+            let v = 30000 + (y * 12 + (x * 7 + y * 3) % 900) as u16;
+            Rgb([v, v, v + 5000])
+        });
+        let mut car = sky.clone();
+        for y in 340..460 {
+            for x in 430..570 {
+                car.put_pixel(x, y, Rgb([50000, 6000, 4000]));
+            }
+        }
+        let selection = boxed(1000, 800, spot);
+        let parts = Selected::of(&selection);
+        assert!(!holds_something(&sky, &parts[0]));
+        assert!(holds_something(&car, &parts[0]));
+    }
+
+    /// Removes what is green, and in words the dark strip that was left.
+    struct Sweeps(usize);
+
+    impl Painter for Sweeps {
+        fn paint(&mut self, ask: &Ask, _: &mut dyn FnMut(usize, usize)) -> Result<Picture> {
+            let seen = &ask.references[0].0;
+            let told = ask.prompt.is_some();
+            self.0 += told as usize;
+            Ok(Picture::from_fn(ask.size.0, ask.size.1, |x, y| {
+                let p = seen.get_pixel(x, y).0;
+                let grey = p[0] == p[1] && p[1] == p[2];
+                Rgb([if !grey || (told && p[0] < 100) {
+                    0.5
+                } else {
+                    p[0] as f32 / 255.
+                }; 3])
+            }))
+        }
+        fn reads(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_reflection_apart_from_what_was_removed_goes_too() {
+        let reflection = |x: u32, y: u32| (520..580).contains(&x) && (640..720).contains(&y);
+        let photo = Deep::from_fn(1200, 900, |x, y| {
+            Rgb([if reflection(x, y) { 21000 } else { 32768 }; 3])
+        });
+        let person = Area {
+            x: 500,
+            y: 300,
+            w: 100,
+            h: 300,
+        };
+        let speck = Area {
+            x: 300,
+            y: 300,
+            w: 25,
+            h: 25,
+        };
+        let clean = Deep::from_pixel(1200, 900, Rgb([32768; 3]));
+        // Seen at a glance, then painted; a glance when there is nothing.
+        for (photo, spot, times) in [(&photo, person, 2), (&photo, speck, 0), (&clean, person, 1)] {
+            let mut painter = Sweeps(0);
+            let job = job(photo.clone(), boxed(1200, 900, spot), "");
+            let done = fill(job, &mut painter, &mut |_| {}).unwrap();
+            assert_eq!(painter.0, times);
+            let left = done.photo.get_pixel(550, 680)[0];
+            assert_eq!(left > 31000, times > 0, "{left}");
+            assert_eq!(done.photo.get_pixel(900, 680)[0], 32768);
         }
     }
 
