@@ -850,13 +850,30 @@ export default function AIPanel() {
   // The lit tool paints from the first press on the photo. It is only then
   // that a retouch is made for it, so that opening the panel changes nothing;
   // made before the press reaches the canvas, which starts the stroke.
-  const pickOnPress = useRef<(() => void) | null>(null);
-  pickOnPress.current = activePatchContainerId ? null : () => handlePickTool(pickedTool);
+  // A finished Remove is done with too, as in Lightroom: painting on starts
+  // the next one, and leaves the result as it is. Erasing still changes its
+  // own selection, and so does painting in a part just added to it.
+  const pickOnPress = useRef<((altKey: boolean) => void) | null>(null);
+  const isFinishedRemove =
+    !!activeContainer?.patchData && !activeContainer.isLoading && toolOf(activeContainer) === 'remove';
+  const isPainted = (sm: SubMask) => ((sm.parameters as { lines?: unknown[] } | undefined)?.lines?.length ?? 0) > 0;
+  const isBrushed = (sm: SubMask) => sm.type === Mask.Brush || sm.type === Mask.AiPaint;
+  pickOnPress.current = !activePatchContainerId
+    ? () => handlePickTool(pickedTool)
+    : isFinishedRemove && (!activeSubMaskData || (isBrushed(activeSubMaskData) && isPainted(activeSubMaskData)))
+      ? (altKey) => {
+          const erases = (brushSettings?.tool === ToolType.Eraser) !== altKey;
+          if (!erases) handlePickTool('remove');
+          else if (!activeSubMaskData) onSelectSubMask(activeContainer.subMasks.find(isBrushed)?.id ?? null);
+        }
+      : null;
   useEffect(() => {
     const press = (e: PointerEvent) => {
       const pick = pickOnPress.current;
       const onPhoto = (e.target as Element | null)?.closest?.('.konvajs-content');
-      if (pick && onPhoto && e.button === 0 && !e.metaKey && !e.ctrlKey) flushSync(pick);
+      if (pick && onPhoto && e.button === 0 && !e.metaKey && !e.ctrlKey) {
+        flushSync(() => pick(e.altKey));
+      }
     };
     document.addEventListener('pointerdown', press, true);
     return () => document.removeEventListener('pointerdown', press, true);
@@ -2596,7 +2613,7 @@ function SettingsPanel({
               : simpleFill
                 ? t('editor.ai.settings.removeDesc', {
                     defaultValue:
-                      'Takes away what you painted and rebuilds what is behind it. Only the painted area changes, so paint its shadow or reflection too.',
+                      'Takes away what you painted, with the shadow it casts there, and rebuilds what is behind it. Paint a reflection, or a shadow lying apart from it, too.',
                   })
                 : isQuickErasePatch && (generative || offMethod === 'fast')
                   ? t('editor.ai.settings.quickEraseDesc')
