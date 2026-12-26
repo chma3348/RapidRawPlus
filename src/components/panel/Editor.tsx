@@ -2034,6 +2034,9 @@ export default function Editor({ onBackToLibrary, onContextMenu, transformWrappe
   } else if (isZoomActionActive) {
     if (isPanningState) {
       cursorStyle = 'grabbing';
+    } else if (isAiEditing && !activeAiPatchContainerId) {
+      // The lit retouching tool paints from the first press.
+      cursorStyle = 'crosshair';
     } else if (transformState.scale > 1.01) {
       cursorStyle = 'zoom-out';
     } else {

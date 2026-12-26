@@ -4900,7 +4900,8 @@ pub async fn invoke_generative_replace_with_mask_def(
     use_fast_inpaint: bool,
     token: Option<String>,
     // "content-aware": rebuild from texture copied out of the photo (no
-    // model). Absent for every other fill, so older callers are unchanged.
+    // model). "classic": one of the older generative models, though the new
+    // one (ai_replace.rs) is installed. Absent for every other fill.
     fill_engine: Option<String>,
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
@@ -4931,6 +4932,10 @@ pub async fn invoke_generative_replace_with_mask_def(
         && (reconstruct_single_path || !patch_definition.prompt.trim().is_empty());
     let effective_use_fast_inpaint =
         use_fast_inpaint && !force_engine_for_reconstruct && !semantic_replace && !content_aware;
+    let new_engine = !content_aware
+        && !effective_use_fast_inpaint
+        && fill_engine.as_deref() != Some("classic")
+        && crate::ai_replace::ready(&app_handle);
     if force_engine_for_reconstruct && use_fast_inpaint {
         log::info!(
             "[fill] Reconstruct requested fast mode; using prompt-conditioned engine instead"
@@ -5175,7 +5180,7 @@ pub async fn invoke_generative_replace_with_mask_def(
     // minutes producing a wash — and say so in a form the UI can act on.
     // Content-aware copies from anywhere in its context, not only the ring,
     // and costs seconds: it is not gated.
-    if user_prompt.is_empty() && !semantic_replace && !content_aware {
+    if user_prompt.is_empty() && !semantic_replace && !content_aware && !new_engine {
         let usable = {
             let (mw, mh) = mask_bitmap.dimensions();
             let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
@@ -5225,7 +5230,7 @@ pub async fn invoke_generative_replace_with_mask_def(
     // The Fast toggle is the user's word: honor it even when an engine
     // model is selected (previously the engine silently overrode it and
     // 'fast' runs took six diffusion round-trips).
-    let engine_model = if effective_use_fast_inpaint || content_aware {
+    let engine_model = if effective_use_fast_inpaint || content_aware || new_engine {
         None
     } else {
         let resolved = resolve_and_prepare(
@@ -5265,6 +5270,64 @@ pub async fn invoke_generative_replace_with_mask_def(
             .unwrap_or(Value::Null),
     }]});
     drop(current_adjustments);
+
+    if new_engine {
+        let is_linear = state
+            .original_image
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|l| l.is_raw)
+            && matches!(
+                &source_image,
+                DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_)
+            );
+        let exposure = is_linear.then(|| {
+            let scale = raw_scales.map_or(1., |s| s.now);
+            crate::ai_replace::Exposure::of(&source_image, scale, &mask_bitmap)
+        });
+        let photo = match &exposure {
+            Some(exposure) => exposure.photo(&source_image),
+            None => source_image.to_rgb16(),
+        };
+        drop(source_image);
+        let mut filled = crate::ai_replace::run(
+            &app_handle,
+            crate::ai_replace::Job {
+                photo,
+                selection: mask_bitmap,
+                wish: user_prompt.clone(),
+                seed: 6 + content_aware_seed(&previous_attempts, &patch_definition.id),
+                turn: crate::ai_replace::Turn {
+                    steps: orientation_steps,
+                    flip_h: flip_horizontal,
+                    flip_v: flip_vertical,
+                },
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some(exposure) = exposure {
+            exposure.stored(&mut filled.photo, ai_processing::LAMA_GAMMA);
+        }
+        // As deep as the photo: a RAW's shadows would band in eight bits.
+        let mut payload = encode_repair_value(&filled.photo, is_linear, &filled.changed)?;
+        crate::color_engine::patches::tag_raw_scale(&mut payload, raw_scales);
+        payload = attach_reconstruct_response_metadata(
+            payload,
+            ReconstructResponseInputs {
+                current_adjustments: &previous_attempts,
+                patch_id: &patch_definition.id,
+                prompt: &patch_definition.prompt,
+                debug_run_id: "",
+                debug_dir: None,
+                auto_hint,
+                effective_prompt: &user_prompt,
+                active_kind: "ai-replace",
+            },
+        );
+        return Ok(payload.to_string());
+    }
 
     let patch_result = if content_aware {
         let is_linear = state

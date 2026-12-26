@@ -353,7 +353,7 @@ pub async fn retouch(
                 edits,
                 false,
                 None,
-                Some("content-aware".to_string()),
+                (kind != "ai").then(|| "content-aware".to_string()),
                 app.clone(),
                 app.state::<AppState>(),
             )

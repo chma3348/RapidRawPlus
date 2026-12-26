@@ -76,6 +76,8 @@ export enum Invokes {
   HandleImportLegacyPresetsFromFile = 'handle_import_legacy_presets_from_file',
   ImportFiles = 'import_files',
   ApplyClonePatch = 'apply_clone_patch',
+  AiReplaceStatus = 'ai_replace_status',
+  CancelAiReplace = 'cancel_ai_replace',
   InvokeGenerativeReplace = 'invoke_generative_replace',
   InvokeGenerativeReplaseWithMaskDef = 'invoke_generative_replace_with_mask_def',
   InvokeSpotEnhanceWithMaskDef = 'invoke_spot_enhance_with_mask_def',

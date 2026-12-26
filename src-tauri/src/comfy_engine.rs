@@ -216,6 +216,9 @@ pub async fn install_engine(
             .args(["gguf", "sentencepiece", "protobuf"]),
         "install engine dependencies",
     )?;
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        add_package(app_handle, crate::ai_replace::MLX).await?;
+    }
 
     // Model folders so downloads have somewhere to land.
     for sub in ["SEEDVR2", "checkpoints", "unet", "clip", "vae", "inpaint"] {
@@ -224,6 +227,23 @@ pub async fn install_engine(
 
     on_progress("Engine installed.".to_string());
     Ok(())
+}
+
+/// Adds one package to the engine's Python environment.
+pub(crate) async fn add_package(app_handle: &tauri::AppHandle, package: &str) -> Result<()> {
+    let uv = ensure_uv(app_handle).await?;
+    let python = engine_dir(app_handle)?.join("venv/bin/python");
+    let package = package.to_string();
+    tokio::task::spawn_blocking(move || {
+        run_step(
+            std::process::Command::new(&uv)
+                .args(["pip", "install", "--python"])
+                .arg(&python)
+                .arg(&package),
+            &format!("install {package}"),
+        )
+    })
+    .await?
 }
 
 pub fn is_installed(app_handle: &tauri::AppHandle) -> bool {
@@ -274,7 +294,7 @@ const ENGINE_LOG_LIMIT: u64 = 8 << 20;
 
 /// Where the engine's stdout and stderr go: `engine.log` in the app's log
 /// folder, appended to; set aside first once it has grown past the limit.
-fn engine_log(app_handle: &tauri::AppHandle) -> Option<(Stdio, Stdio)> {
+pub(crate) fn engine_log(app_handle: &tauri::AppHandle) -> Option<(Stdio, Stdio)> {
     let dir = app_handle.path().app_log_dir().ok()?;
     fs::create_dir_all(&dir).ok()?;
     let path = dir.join("engine.log");

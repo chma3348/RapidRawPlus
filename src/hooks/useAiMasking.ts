@@ -138,8 +138,9 @@ export function useAiMasking() {
         contentScale?: number;
         matchPhoto?: number;
         loras?: Array<{ name: string; strength: number }>;
-        /** 'content-aware': fill from texture copied out of the photo. */
-        fillEngine?: 'content-aware';
+        /** 'content-aware': fill from texture copied out of the photo.
+         *  'classic': one of the older generative models. */
+        fillEngine?: 'content-aware' | 'classic';
       },
     ) => {
       // Text and Replace mode always require a generative model, even if a
@@ -221,7 +222,7 @@ export function useAiMasking() {
           path: selectedImage.path,
           useFastInpaint: useFastInpaint,
           token: token || null,
-          fillEngine: contentAware ? 'content-aware' : null,
+          fillEngine: contentAware ? 'content-aware' : generateOptions?.fillEngine === 'classic' ? 'classic' : null,
         });
 
         const newPatchData = JSON.parse(newPatchDataJson);
@@ -288,7 +289,8 @@ export function useAiMasking() {
         // sub-mask overlay is dismissed to reveal the result.
         setEditor({ activeAiSubMaskId: null });
       } catch (err) {
-        toast.error(`AI Replace Failed: ${err}`);
+        // Stopped by its own Cancel button: nothing went wrong.
+        if (String(err) !== 'Cancelled') toast.error(`AI Replace Failed: ${err}`);
         setAdjustments((prev: Adjustments) => ({
           ...prev,
           aiPatches: prev.aiPatches.map((p: AiPatch) => (p.id === patchId ? { ...p, isLoading: false } : p)),

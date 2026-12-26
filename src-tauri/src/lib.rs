@@ -10,6 +10,7 @@ pub mod adobe_develop;
 mod ai_commands;
 mod ai_connector;
 pub mod ai_processing;
+pub mod ai_replace;
 mod android_integration;
 mod app_settings;
 mod app_state;
@@ -68,6 +69,7 @@ pub mod smart_preview;
 pub mod subject_selection;
 mod tagging;
 mod tagging_utils;
+pub mod texture_copy;
 pub mod versions;
 pub mod video;
 pub mod video_server;
@@ -2188,6 +2190,8 @@ pub fn run() {
             ai_commands::match_white_balance,
             ai_commands::respot_enhance,
             ai_commands::reblend_replacement,
+            ai_replace::ai_replace_status,
+            ai_replace::cancel_ai_replace,
             ai_commands::apply_clone_patch,
             warp_map::carry_through_warp,
             ai_commands::list_managed_luts,
@@ -2342,6 +2346,7 @@ pub fn run() {
                     // The app force-exits below; make sure the managed
                     // generative engine doesn't outlive it.
                     comfy_engine::stop(&app_handle.state::<AppState>().comfy_process);
+                    ai_replace::stop();
 
                     #[cfg(target_os = "macos")]
                     unsafe { libc::_exit(0); }
@@ -2351,6 +2356,7 @@ pub fn run() {
                 }
                 tauri::RunEvent::Exit => {
                     comfy_engine::stop(&app_handle.state::<AppState>().comfy_process);
+                    ai_replace::stop();
 
                     #[cfg(target_os = "macos")]
                     unsafe { libc::_exit(0); }

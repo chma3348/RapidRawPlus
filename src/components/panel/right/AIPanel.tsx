@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
+import { flushSync } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { v4 as uuidv4 } from 'uuid';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
@@ -844,6 +846,21 @@ export default function AIPanel() {
       handleAddAiPatchContainer(Mask.Brush, { tool });
     }
   };
+
+  // The lit tool paints from the first press on the photo. It is only then
+  // that a retouch is made for it, so that opening the panel changes nothing;
+  // made before the press reaches the canvas, which starts the stroke.
+  const pickOnPress = useRef<(() => void) | null>(null);
+  pickOnPress.current = activePatchContainerId ? null : () => handlePickTool(pickedTool);
+  useEffect(() => {
+    const press = (e: PointerEvent) => {
+      const pick = pickOnPress.current;
+      const onPhoto = (e.target as Element | null)?.closest?.('.konvajs-content');
+      if (pick && onPhoto && e.button === 0 && !e.metaKey && !e.ctrlKey) flushSync(pick);
+    };
+    document.addEventListener('pointerdown', press, true);
+    return () => document.removeEventListener('pointerdown', press, true);
+  }, []);
 
   // The healing brush asked for by key (H, as Lightroom).
   const pendingRequest = useEditorRequests((r) => r.request);
@@ -2181,6 +2198,27 @@ function SettingsPanel({
     displayContainer.fillMethod === 'fast' || isQuickErasePatch ? 'fast' : 'content-aware',
   );
   const [generateMode, setGenerateMode] = useState(false);
+  // The new Remove/Replace model, once its files are installed: painted over
+  // and run, with words only for putting something new in. The older models
+  // stay available behind a switch.
+  const [aiReplace, setAiReplace] = useState({ ready: false, prompts: false });
+  const [olderModel, setOlderModel] = useState(displayContainer.fillMethod === 'classic');
+  const [replaceProgress, setReplaceProgress] = useState<{ stage: string; at: number } | null>(null);
+  const newEngine = aiReplace.ready && !olderModel;
+  useEffect(() => {
+    invoke<{ ready: boolean; prompts: boolean }>(Invokes.AiReplaceStatus)
+      .then(setAiReplace)
+      .catch(() => setAiReplace({ ready: false, prompts: false }));
+  }, [container?.id]);
+  useEffect(() => {
+    const unlisten = listen<{ stage: string; at: number }>('ai-replace-progress', (e) => setReplaceProgress(e.payload));
+    return () => {
+      unlisten.then((f) => f());
+    };
+  }, []);
+  useEffect(() => {
+    if (!isGeneratingAi) setReplaceProgress(null);
+  }, [isGeneratingAi]);
   const [contentScale, setContentScale] = useState(1.0);
   const [matchPhoto, setMatchPhoto] = useState(0.8);
   const [availableLoras, setAvailableLoras] = useState<Array<string>>([]);
@@ -2342,6 +2380,7 @@ function SettingsPanel({
       setContentScale(container.contentScale ?? 1.0);
       setMatchPhoto(container.matchPhoto ?? 0.8);
       setLoras(container.loras ?? []);
+      setOlderModel(container.fillMethod === 'classic');
     }
   }, [container?.id]);
 
@@ -2350,7 +2389,7 @@ function SettingsPanel({
   // what it was last filled with. Re-decided when the selection changes or
   // a model becomes available (the model list loads after the panel), so the
   // choice is never left stranded off once a model appears.
-  const generativePossible = !!(isGenerativeAvailable || isEngineFill);
+  const generativePossible = !!(isGenerativeAvailable || isEngineFill || aiReplace.ready);
   const prevGenerativePossible = useRef(generativePossible);
   useEffect(() => {
     if (!container) {
@@ -2382,6 +2421,8 @@ function SettingsPanel({
       activeSubMask.type === Mask.AiForeground ||
       activeSubMask.type === Mask.AiSky);
 
+  const replaceMode = generateMode && !newEngine;
+
   const handleGenerateClick = () => {
     if (!container) {
       console.error('[ai] generate blocked: no active patch container');
@@ -2393,12 +2434,17 @@ function SettingsPanel({
       return;
     }
     // A prompt or Replace always needs the generative model.
-    const fillMethod: 'generative' | 'content-aware' | 'fast' =
-      generateMode || prompt.trim() || !useFastInpaint ? 'generative' : offMethod;
+    const fillMethod: 'generative' | 'content-aware' | 'fast' | 'classic' =
+      replaceMode || prompt.trim() || !useFastInpaint
+        ? aiReplace.ready && olderModel
+          ? 'classic'
+          : 'generative'
+        : offMethod;
+    const generates = fillMethod === 'generative' || fillMethod === 'classic';
     updateContainer(container.id, {
       prompt,
       reconstructSinglePath,
-      generateMode,
+      generateMode: replaceMode,
       contentScale,
       matchPhoto,
       loras,
@@ -2406,19 +2452,12 @@ function SettingsPanel({
     });
     // The single-path engine is a generative route: with Fast AI fill chosen
     // it would override LaMa and run the engine anyway.
-    onGenerativeReplace(
-      container.id,
-      prompt,
-      fillMethod === 'fast',
-      fillMethod === 'generative' && reconstructSinglePath,
-      generateMode,
-      {
-        contentScale,
-        matchPhoto,
-        loras,
-        fillEngine: fillMethod === 'content-aware' ? 'content-aware' : undefined,
-      },
-    );
+    onGenerativeReplace(container.id, prompt, fillMethod === 'fast', generates && reconstructSinglePath, replaceMode, {
+      contentScale,
+      matchPhoto,
+      loras,
+      fillEngine: fillMethod === 'content-aware' || fillMethod === 'classic' ? fillMethod : undefined,
+    });
   };
 
   const handleVariantClick = (variantId: string) => {
@@ -2440,7 +2479,9 @@ function SettingsPanel({
   const isSky = (container as any)?.patchType === 'sky';
   // A fill: Remove's, or any older retouch made from a selection.
   const isFill = !isRepair && !isSky && tool !== 'enhance';
-  const generative = generateMode || !useFastInpaint;
+  const generative = replaceMode || !useFastInpaint;
+  const simpleFill = newEngine && generative;
+  const running = isGeneratingAi || displayContainer.isLoading;
   return (
     <div className="space-y-3" onClick={(e) => e.stopPropagation()}>
       <div className="flex items-center gap-2">
@@ -2492,13 +2533,13 @@ function SettingsPanel({
           )}
           <Switch
             checked={generative}
-            disabled={!generativePossible || generateMode}
+            disabled={!generativePossible || replaceMode}
             label={t('editor.ai.settings.useGenerativeAi', { defaultValue: 'Use Generative AI' })}
             onChange={(on: boolean) => setUseFastInpaint(!on)}
             tooltip={
               !generativePossible
                 ? t('editor.ai.settings.basicInpaintTooltipDisabled')
-                : generateMode
+                : replaceMode
                   ? t('editor.ai.settings.generativeChosen', {
                       defaultValue: 'Replace selected content always generates.',
                     })
@@ -2547,16 +2588,48 @@ function SettingsPanel({
             </div>
           )}
           <Text variant={TextVariants.small}>
-            {isQuickErasePatch && (generative || offMethod === 'fast')
-              ? t('editor.ai.settings.quickEraseDesc')
-              : !generative && offMethod === 'content-aware'
-                ? t('editor.ai.settings.contentAwareDesc', {
-                    defaultValue: 'Fill the selection with texture copied from the rest of the photo.',
+            {simpleFill && prompt.trim()
+              ? t('editor.ai.settings.replaceDesc', {
+                  defaultValue:
+                    'Takes away what you painted, then adds this to the scene in its light. Paint an area about the size it should be.',
+                })
+              : simpleFill
+                ? t('editor.ai.settings.removeDesc', {
+                    defaultValue:
+                      'Takes away what you painted and rebuilds what is behind it. Only the painted area changes, so paint its shadow or reflection too.',
                   })
-                : useFastInpaint
-                  ? t('editor.ai.settings.fastInpaintDesc')
-                  : t('editor.ai.settings.generativeDesc')}
+                : isQuickErasePatch && (generative || offMethod === 'fast')
+                  ? t('editor.ai.settings.quickEraseDesc')
+                  : !generative && offMethod === 'content-aware'
+                    ? t('editor.ai.settings.contentAwareDesc', {
+                        defaultValue: 'Fill the selection with texture copied from the rest of the photo.',
+                      })
+                    : useFastInpaint
+                      ? t('editor.ai.settings.fastInpaintDesc')
+                      : t('editor.ai.settings.generativeDesc')}
           </Text>
+          {simpleFill && (
+            <Input
+              className="w-full"
+              disabled={running || !aiReplace.prompts}
+              onChange={(e: any) => setPrompt(e.target.value)}
+              onBlur={() => updateContainer(container.id, { prompt })}
+              onKeyDown={(e: any) => {
+                if (e.key === 'Enter') handleGenerateClick();
+              }}
+              placeholder={
+                aiReplace.prompts
+                  ? t('editor.ai.settings.replacePlaceholder', {
+                      defaultValue: 'Or say what to put here',
+                    })
+                  : t('editor.ai.settings.replaceNeedsReader', {
+                      defaultValue: 'Needs the prompt reader (Settings)',
+                    })
+              }
+              type="text"
+              value={prompt}
+            />
+          )}
           <Button
             className="w-full"
             disabled={
@@ -2575,17 +2648,49 @@ function SettingsPanel({
             <span className="ml-2">
               {isGeneratingAi || displayContainer.isLoading
                 ? t('editor.ai.settings.generating')
-                : generateMode || prompt.trim()
-                  ? 'Replace selection'
-                  : isEngineFill
-                    ? prompt.trim()
-                      ? t('editor.ai.settings.generateWithAiButton')
-                      : t('editor.ai.settings.inpaintSelectionButton')
-                    : useFastInpaint
-                      ? t('editor.ai.settings.inpaintSelectionButton')
-                      : t('editor.ai.settings.generateWithAiButton')}
+                : simpleFill
+                  ? prompt.trim()
+                    ? t('editor.ai.settings.replaceButton', { defaultValue: 'Replace' })
+                    : t('editor.ai.settings.removeButton', { defaultValue: 'Remove' })
+                  : generateMode || prompt.trim()
+                    ? 'Replace selection'
+                    : isEngineFill
+                      ? prompt.trim()
+                        ? t('editor.ai.settings.generateWithAiButton')
+                        : t('editor.ai.settings.inpaintSelectionButton')
+                      : useFastInpaint
+                        ? t('editor.ai.settings.inpaintSelectionButton')
+                        : t('editor.ai.settings.generateWithAiButton')}
             </span>
           </Button>
+          {simpleFill && running && replaceProgress && (
+            <div className="flex items-center gap-2">
+              <div className="flex-1 min-w-0">
+                <Text variant={TextVariants.small} className="block text-text-secondary">
+                  {replaceProgress.stage === 'installing'
+                    ? t('editor.ai.settings.replaceInstalling', {
+                        defaultValue: 'Setting up (once, about 60 MB)…',
+                      })
+                    : replaceProgress.stage === 'starting'
+                      ? t('editor.ai.settings.replaceStarting', { defaultValue: 'Loading the model…' })
+                      : t('editor.ai.settings.replacePainting', { defaultValue: 'Painting…' })}
+                </Text>
+                <div className="mt-1 h-1 rounded-full bg-surface overflow-hidden">
+                  <div
+                    className="h-full bg-accent transition-[width] duration-500"
+                    style={{ width: `${Math.round(Math.max(0.03, replaceProgress.at) * 100)}%` }}
+                  />
+                </div>
+              </div>
+              <button
+                type="button"
+                className="text-xs px-2 py-1 rounded-md bg-surface text-text-secondary hover:text-text-primary transition-colors"
+                onClick={() => invoke(Invokes.CancelAiReplace)}
+              >
+                {t('editor.ai.settings.replaceCancel', { defaultValue: 'Cancel' })}
+              </button>
+            </div>
+          )}
           {selectionNotReady && !isGeneratingAi && !displayContainer.isLoading && (
             <Text variant={TextVariants.small} className="block mt-2 text-text-secondary">
               {selectionNotReadyReason}
@@ -2714,151 +2819,172 @@ function SettingsPanel({
       )}
       {isFill && (
         <CollapsibleSection
-          title={t('editor.ai.settings.replaceWith', { defaultValue: 'Replace with…' })}
+          title={
+            aiReplace.ready
+              ? t('editor.ai.settings.olderModels', { defaultValue: 'Older fill models' })
+              : t('editor.ai.settings.replaceWith', { defaultValue: 'Replace with…' })
+          }
           isOpen={collapsibleState.generative}
           onToggle={() => handleToggleSection('generative')}
           canToggleVisibility={false}
           isContentVisible={true}
         >
-          <div className="space-y-3 pt-2">
-            <div className="mb-3">
-              <Text variant={TextVariants.small} weight={TextWeights.medium} className="mb-1 block">
-                {t('modelRegistry.model')}
-              </Text>
-              <ModelPicker
-                taskType={ModelTaskType.Inpaint}
-                value={appSettings?.preferredModels?.inpaint ?? null}
-                onChange={handleInpaintModelChange}
-              />
-            </div>
-            <div className="mt-3">
+          {aiReplace.ready && (
+            <div className="pt-2">
               <Switch
-                checked={generateMode}
-                disabled={isGeneratingAi || displayContainer.isLoading}
-                label="Replace selected content"
-                onChange={setGenerateMode}
-                tooltip="Generate a replacement using the selection and surrounding scene. Leave the prompt blank for automatic content, or describe what should replace the selection. Turn off and clear the prompt for fast texture repair."
+                checked={olderModel}
+                disabled={running}
+                label={t('editor.ai.settings.useOlderModel', { defaultValue: 'Use an older model' })}
+                onChange={setOlderModel}
+                tooltip={t('editor.ai.settings.useOlderModelTooltip', {
+                  defaultValue: 'FLUX.1 Fill or SDXL, with LoRAs. Slower, and more likely to paint something new.',
+                })}
               />
             </div>
-            {generateMode && (
-              <div className="mt-3 p-2 bg-bg-tertiary rounded-md">
-                <Text variant={TextVariants.small} className="block text-text-secondary mt-1">
-                  The model sees your selection with surrounding scene context and replaces it in one pass. Describe the
-                  new content, or leave the prompt blank for an automatic fill. Lighting and perspective come from the
-                  photo; only the selected area is applied.
+          )}
+          {!newEngine && (
+            <div className="space-y-3 pt-2">
+              <div className="mb-3">
+                <Text variant={TextVariants.small} weight={TextWeights.medium} className="mb-1 block">
+                  {t('modelRegistry.model')}
                 </Text>
-              </div>
-            )}
-            {isFluxSelected && (
-              <div className="mt-3 p-2 bg-bg-tertiary rounded-md">
-                <div className="flex items-center justify-between mb-1">
-                  <Text variant={TextVariants.heading}>LoRAs</Text>
-                  <button
-                    className="text-xs px-2 py-1 rounded-md bg-bg-primary text-text-secondary hover:text-text-primary transition-colors"
-                    onClick={refreshLoras}
-                    title="Re-read the loras folder"
-                  >
-                    Refresh
-                  </button>
-                </div>
-                <Text variant={TextVariants.small} className="mb-2 block text-text-secondary">
-                  Flux only. Each one nudges the model's style; strength 0.5–0.8 is usually plenty.
-                </Text>
-                {availableLoras.length === 0 && (
-                  <Text variant={TextVariants.small} className="block text-text-secondary">
-                    None installed. Drop <code>.safetensors</code> files into{' '}
-                    <span className="break-all">{loraFolder || 'the engine models/loras folder'}</span> and switch the
-                    model picker away and back to refresh.
-                  </Text>
-                )}
-                {availableLoras.map((name: string) => {
-                  const active = loras.find((l) => l.name === name);
-                  return (
-                    <div key={name} className="mb-2">
-                      <Switch
-                        checked={!!active}
-                        disabled={isGeneratingAi || displayContainer.isLoading}
-                        label={name.replace(/\.(safetensors|ckpt|pt)$/i, '')}
-                        onChange={(on: boolean) =>
-                          setLoras((prev) =>
-                            on ? [...prev, { name, strength: 0.8 }] : prev.filter((l) => l.name !== name),
-                          )
-                        }
-                      />
-                      {active && (
-                        <Slider
-                          label="Strength"
-                          min={0}
-                          max={150}
-                          step={5}
-                          defaultValue={80}
-                          value={Math.round(active.strength * 100)}
-                          onChange={(e: any) =>
-                            setLoras((prev) =>
-                              prev.map((l) => (l.name === name ? { ...l, strength: Number(e.target.value) / 100 } : l)),
-                            )
-                          }
-                          onDragStateChange={(dragging: boolean) => {
-                            if (dragging) {
-                              loraDrag.current = true;
-                              return;
-                            }
-                            if (!loraDrag.current) return;
-                            loraDrag.current = false;
-                            if (container) updateContainer(container.id, { loras });
-                          }}
-                          suffix="%"
-                        />
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-            {isReconstructPatch && !generateMode && !prompt.trim() && (
-              <div className="mt-3">
-                <Switch
-                  checked={reconstructSinglePath}
-                  disabled={isGeneratingAi || displayContainer.isLoading}
-                  label="Single path test"
-                  onChange={setReconstructSinglePath}
-                  tooltip="Experimental: run this Reconstruct selection as one prompt-conditioned engine pass, without fast cleanup or fallback substitution."
+                <ModelPicker
+                  taskType={ModelTaskType.Inpaint}
+                  value={appSettings?.preferredModels?.inpaint ?? null}
+                  onChange={handleInpaintModelChange}
                 />
               </div>
-            )}
-            <AnimatePresence>
-              {(generateMode || isEngineFill || !useFastInpaint) && (
-                <motion.div
-                  animate={{ opacity: 1, height: 'auto', marginTop: '0.75rem' }}
-                  className="overflow-hidden"
-                  exit={{ opacity: 0, height: 0, marginTop: 0 }}
-                  initial={{ opacity: 0, height: 0, marginTop: 0 }}
-                  transition={{ duration: 0.2 }}
-                >
-                  <div className="flex items-center gap-2">
-                    <Input
-                      className="grow"
-                      disabled={isGeneratingAi || displayContainer.isLoading}
-                      onChange={(e: any) => {
-                        setPrompt(e.target.value);
-                      }}
-                      onBlur={() => isActive && updateContainer(container.id, { prompt })}
-                      onKeyDown={(e: any) => {
-                        if (e.key === 'Enter') handleGenerateClick();
-                      }}
-                      placeholder={
-                        generateMode
-                          ? 'Optional: blue sky with soft clouds, a red linen shirt…'
-                          : t('editor.ai.settings.placeholder')
-                      }
-                      type="text"
-                      value={prompt}
-                    />
-                  </div>
-                </motion.div>
+              <div className="mt-3">
+                <Switch
+                  checked={generateMode}
+                  disabled={isGeneratingAi || displayContainer.isLoading}
+                  label="Replace selected content"
+                  onChange={setGenerateMode}
+                  tooltip="Generate a replacement using the selection and surrounding scene. Leave the prompt blank for automatic content, or describe what should replace the selection. Turn off and clear the prompt for fast texture repair."
+                />
+              </div>
+              {generateMode && (
+                <div className="mt-3 p-2 bg-bg-tertiary rounded-md">
+                  <Text variant={TextVariants.small} className="block text-text-secondary mt-1">
+                    The model sees your selection with surrounding scene context and replaces it in one pass. Describe
+                    the new content, or leave the prompt blank for an automatic fill. Lighting and perspective come from
+                    the photo; only the selected area is applied.
+                  </Text>
+                </div>
               )}
-            </AnimatePresence>
-          </div>
+              {isFluxSelected && (
+                <div className="mt-3 p-2 bg-bg-tertiary rounded-md">
+                  <div className="flex items-center justify-between mb-1">
+                    <Text variant={TextVariants.heading}>LoRAs</Text>
+                    <button
+                      className="text-xs px-2 py-1 rounded-md bg-bg-primary text-text-secondary hover:text-text-primary transition-colors"
+                      onClick={refreshLoras}
+                      title="Re-read the loras folder"
+                    >
+                      Refresh
+                    </button>
+                  </div>
+                  <Text variant={TextVariants.small} className="mb-2 block text-text-secondary">
+                    Flux only. Each one nudges the model's style; strength 0.5–0.8 is usually plenty.
+                  </Text>
+                  {availableLoras.length === 0 && (
+                    <Text variant={TextVariants.small} className="block text-text-secondary">
+                      None installed. Drop <code>.safetensors</code> files into{' '}
+                      <span className="break-all">{loraFolder || 'the engine models/loras folder'}</span> and switch the
+                      model picker away and back to refresh.
+                    </Text>
+                  )}
+                  {availableLoras.map((name: string) => {
+                    const active = loras.find((l) => l.name === name);
+                    return (
+                      <div key={name} className="mb-2">
+                        <Switch
+                          checked={!!active}
+                          disabled={isGeneratingAi || displayContainer.isLoading}
+                          label={name.replace(/\.(safetensors|ckpt|pt)$/i, '')}
+                          onChange={(on: boolean) =>
+                            setLoras((prev) =>
+                              on ? [...prev, { name, strength: 0.8 }] : prev.filter((l) => l.name !== name),
+                            )
+                          }
+                        />
+                        {active && (
+                          <Slider
+                            label="Strength"
+                            min={0}
+                            max={150}
+                            step={5}
+                            defaultValue={80}
+                            value={Math.round(active.strength * 100)}
+                            onChange={(e: any) =>
+                              setLoras((prev) =>
+                                prev.map((l) =>
+                                  l.name === name ? { ...l, strength: Number(e.target.value) / 100 } : l,
+                                ),
+                              )
+                            }
+                            onDragStateChange={(dragging: boolean) => {
+                              if (dragging) {
+                                loraDrag.current = true;
+                                return;
+                              }
+                              if (!loraDrag.current) return;
+                              loraDrag.current = false;
+                              if (container) updateContainer(container.id, { loras });
+                            }}
+                            suffix="%"
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {isReconstructPatch && !generateMode && !prompt.trim() && (
+                <div className="mt-3">
+                  <Switch
+                    checked={reconstructSinglePath}
+                    disabled={isGeneratingAi || displayContainer.isLoading}
+                    label="Single path test"
+                    onChange={setReconstructSinglePath}
+                    tooltip="Experimental: run this Reconstruct selection as one prompt-conditioned engine pass, without fast cleanup or fallback substitution."
+                  />
+                </div>
+              )}
+              <AnimatePresence>
+                {(generateMode || isEngineFill || !useFastInpaint) && (
+                  <motion.div
+                    animate={{ opacity: 1, height: 'auto', marginTop: '0.75rem' }}
+                    className="overflow-hidden"
+                    exit={{ opacity: 0, height: 0, marginTop: 0 }}
+                    initial={{ opacity: 0, height: 0, marginTop: 0 }}
+                    transition={{ duration: 0.2 }}
+                  >
+                    <div className="flex items-center gap-2">
+                      <Input
+                        className="grow"
+                        disabled={isGeneratingAi || displayContainer.isLoading}
+                        onChange={(e: any) => {
+                          setPrompt(e.target.value);
+                        }}
+                        onBlur={() => isActive && updateContainer(container.id, { prompt })}
+                        onKeyDown={(e: any) => {
+                          if (e.key === 'Enter') handleGenerateClick();
+                        }}
+                        placeholder={
+                          generateMode
+                            ? 'Optional: blue sky with soft clouds, a red linen shirt…'
+                            : t('editor.ai.settings.placeholder')
+                        }
+                        type="text"
+                        value={prompt}
+                      />
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+          )}
         </CollapsibleSection>
       )}
       {!isRepair && !isSky && (

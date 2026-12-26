@@ -9,8 +9,9 @@
 //!   edit_session batch PHOTO LIST.json OUT_DIR   ([{name, edits, max?, region?, mask?}, ...]: a PNG
 //!                                   each, or mask N as renders place it; decoded once)
 //!   edit_session auto PHOTO [EDITS.json|hdr]   (what Auto sets; hdr: a merge's Auto settings)
-//!   edit_session retouch PHOTO EDITS.json PATCH.json OUT.json remove|heal|clone
-//!                                   (Remove, content-aware, or Heal/Clone: the patch's data)
+//!   edit_session retouch PHOTO EDITS.json PATCH.json OUT.json ai|remove|heal|clone
+//!                                   (AI Remove/Replace, content-aware Remove, or Heal/Clone:
+//!                                   the patch's data; for ai, RAPIDRAW_ENGINE_DIR is the engine)
 //!   edit_session subject PHOTO X0,Y0,X1,Y1 OUT.json [X,Y,+|-;...]
 //!                                   (a box, then include/exclude clicks; photo pixels)
 //!   edit_session mask PHOTO EDITS.json INDEX OUT.png   (a mask as renders place it)
