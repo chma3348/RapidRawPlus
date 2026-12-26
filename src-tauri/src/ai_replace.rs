@@ -118,10 +118,19 @@ fn one_of(wish: &str) -> String {
     }
 }
 
-fn add_prompt(wish: &str) -> String {
+/// For an outline `long` times as long as it is wide.
+fn add_prompt(wish: &str, long: f32) -> String {
     let wish = one_of(wish);
+    // One thing asked to be "large in it" came out at two thirds of the
+    // outline or less; this way it fills it. In a strip it would run out at
+    // the sides: asked to fill one, a gull was painted twice as tall.
+    let size = if wish.starts_with("one single ") && long < 3.5 {
+        "so large that it fills the red outline from edge to edge"
+    } else {
+        "inside the red outline, large in it"
+    };
     format!(
-        "Add {wish} inside the red outline, large in it, and remove the red outline. \
+        "Add {wish} {size}, and remove the red outline. \
          Photorealistic, whole and uncropped, natural size for the scene, the photo's own light, \
          focus and grain, with a natural contact shadow. Keep everything else exactly the same."
     )
@@ -1578,6 +1587,8 @@ fn add(
     if x0 > x1 {
         return Ok(New::Nothing);
     }
+    let sides = ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32);
+    let long = sides.0.max(sides.1) / sides.0.min(sides.1);
     let on_line = |x: u32, y: u32| {
         x >= x0
             && x <= x1
@@ -1593,7 +1604,7 @@ fn add(
     }
     let ask = Ask {
         size: (w, h),
-        prompt: Some(add_prompt(wish)),
+        prompt: Some(add_prompt(wish, long)),
         references: vec![(outlined, 1.)],
         steps: REPLACE_STEPS.to_vec(),
         seed,
@@ -2330,6 +2341,8 @@ mod tests {
         ] {
             assert_eq!(one_of(as_typed), as_typed);
         }
+        let fills = |wish, long| add_prompt(wish, long).contains("fills the red outline");
+        assert!(fills("a gull", 1.5) && !fills("a gull", 5.) && !fills("two gulls", 1.5));
     }
 
     #[test]

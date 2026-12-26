@@ -26,8 +26,13 @@ export interface HealLine {
   brushSize?: number;
   /** Where the user dragged the source to, relative to the stroke. */
   cloneOffset?: Offset;
-  /** Where the heal chose to borrow from, reported back after each run. */
-  autoOffset?: Offset;
+  /**
+   * Where the heal chose to borrow from, reported back after each run.
+   * `painted`: it borrowed from nowhere, and was painted to fit instead.
+   */
+  autoOffset?: Offset & { painted?: boolean };
+  /** Asked with Refresh source to be copied from the photo, not painted. */
+  copied?: boolean;
   /** Sources turned down with Refresh source, kept clear of next time. */
   rejectedSources?: Offset[];
   /** 'eraser' for a stroke that takes away from the others, not a spot. */

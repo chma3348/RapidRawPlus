@@ -18,7 +18,7 @@ import { fillSelections, selectionSignature } from '../utils/fillSelections';
 import { globalImageCache } from '../utils/ImageLRUCache';
 import { v4 as uuidv4 } from 'uuid';
 import { SubMask } from '../components/panel/right/Masks';
-import { healLines, type Offset } from '../store/useHealSelection';
+import { healLines, type HealLine, type Offset } from '../store/useHealSelection';
 import { Invokes } from '../components/ui/AppProperties';
 import { useAuth } from '@clerk/react';
 import type { ReplacementBlendOptions } from '../components/panel/right/ReplacementBlendControls';
@@ -451,7 +451,7 @@ export function useAiMasking() {
         const patchData = JSON.parse(patchJson);
         // The source each stroke was healed from, in stroke order, so the
         // canvas draws where it really borrowed from. Not part of the patch.
-        const sources: Array<Offset | null> = patchData?.healSources || [];
+        const sources: Array<HealLine['autoOffset'] | null> = patchData?.healSources || [];
         if (patchData) delete patchData.healSources;
         // Units in the order the backend split them: a stroke each, or a
         // whole sub-mask that has no strokes. Each stroke is known by its

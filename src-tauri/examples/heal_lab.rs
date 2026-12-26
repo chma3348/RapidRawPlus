@@ -241,7 +241,87 @@ fn blotch(out: &RgbaImage, clean: &RgbImage, mask: &GrayImage, spot: &Spot) -> f
     (s / n.max(1) as f64) as f32
 }
 
+/// The spot rebuilt from many places at once (`content_aware`), laid in
+/// through the brush's own soft edge.
+fn from_many(photo: &RgbaImage, spot: &Spot, occupied: &GrayImage) -> RgbaImage {
+    let (w, h) = photo.dimensions();
+    let margin = (spot.w.max(spot.h) as u32 * 3).max(96);
+    let x0 = (spot.x0 as u32).saturating_sub(margin);
+    let y0 = (spot.y0 as u32).saturating_sub(margin);
+    let x1 = (spot.x0 as u32 + spot.w as u32 + margin).min(w);
+    let y1 = (spot.y0 as u32 + spot.h as u32 + margin).min(h);
+    let near = image::imageops::crop_imm(photo, x0, y0, x1 - x0, y1 - y0).to_image();
+    let hole = image::imageops::crop_imm(occupied, x0, y0, x1 - x0, y1 - y0).to_image();
+    let mut out = photo.clone();
+    if let Ok(filled) = darkroom_index::content_aware::fill(&near, &hole, &Default::default()) {
+        for (x, y, f) in filled.enumerate_pixels() {
+            let a = spot.alpha_at((x + x0) as i32, (y + y0) as i32);
+            let o = out.get_pixel_mut(x + x0, y + y0);
+            for c in 0..3 {
+                o[c] = (o[c] as f32 * (1.0 - a) + f[c] as f32 * a).round() as u8;
+            }
+        }
+    }
+    out
+}
+
+/// The spot as the app rebuilds it.
+fn erase(
+    photo: &RgbaImage,
+    spot: &Spot,
+    occupied: &GrayImage,
+    model: &std::sync::Mutex<ort::session::Session>,
+) -> RgbaImage {
+    let mut out = photo.clone();
+    darkroom_index::heal_rebuild::rebuild(
+        &mut out,
+        spot,
+        occupied,
+        |_, _| false,
+        &mut darkroom_index::heal_rebuild::eraser(model),
+    )
+    .unwrap();
+    out
+}
+
+/// How much finest detail lies in the stroke against the clean photo's.
+fn detail(out: &RgbaImage, clean: &RgbImage, spot: &Spot) -> f32 {
+    let (w, h) = clean.dimensions();
+    let energy = |at: &dyn Fn(u32, u32) -> f32| {
+        let mut sum = 0f64;
+        for y in 0..spot.h as i32 {
+            for x in 0..spot.w as i32 {
+                let (x, y) = (x + spot.x0, y + spot.y0);
+                if spot.alpha_at(x, y) < 0.9
+                    || x < 1
+                    || y < 1
+                    || x + 1 >= w as i32
+                    || y + 1 >= h as i32
+                {
+                    continue;
+                }
+                let (x, y) = (x as u32, y as u32);
+                let round = (at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1)) / 4.0;
+                sum += ((at(x, y) - round) as f64).powi(2);
+            }
+        }
+        sum.sqrt()
+    };
+    let a = energy(&|x, y| {
+        let p = out.get_pixel(x, y);
+        luma(&Rgb([p[0], p[1], p[2]]))
+    });
+    let b = energy(&|x, y| luma(clean.get_pixel(x, y)));
+    (a / b.max(1.0)) as f32
+}
+
 fn main() {
+    let eraser = std::sync::Mutex::new(
+        ort::session::Session::builder()
+            .unwrap()
+            .commit_from_file(std::env::var("HEAL_ERASER").expect("path of lama_fp16.onnx"))
+            .unwrap(),
+    );
     let args: Vec<String> = std::env::args().skip(1).collect();
     let out_dir = std::path::PathBuf::from(&args[0]);
     std::fs::create_dir_all(&out_dir).unwrap();
@@ -255,7 +335,7 @@ fn main() {
         let clean = photo.to_rgb8();
         let (w, h) = clean.dimensions();
         let edges = edge_points(&clean);
-        let mut rng = Rng(0x9E3779B97F4A7C15 ^ ((pi as u64 + 1) * 0x2545F4914F6CDD1D));
+        let mut rng = Rng(0x9E3779B97F4A7C15 ^ (pi as u64 + 1).wrapping_mul(0x2545F4914F6CDD1D));
         let plan = [
             (Kind::Dust, false),
             (Kind::Dust, false),
@@ -335,6 +415,9 @@ fn main() {
             let mut new = damaged_rgba.clone();
             heal_in_place(&mut new, &spot, new_off, Some(&boosted));
             let ms_new = t.elapsed().as_millis();
+            let t = std::time::Instant::now();
+            let patched = from_many(&damaged_rgba, &spot, &boosted);
+            let ms_many = t.elapsed().as_millis();
             if std::env::var("HEAL_DEBUG").ok().as_deref() == Some(&format!("{stem}#{ci}")) {
                 let cy = spot.y0 + spot.h as i32 / 2;
                 for x in (spot.x0 - 6..spot.x0 + spot.w as i32 + 6).step_by(3) {
@@ -352,16 +435,24 @@ fn main() {
                 }
             }
 
+            let t = std::time::Instant::now();
+            let erased = erase(&damaged_rgba, &spot, &boosted, &eraser);
+            let ms_erase = t.elapsed().as_millis();
+            let e_erase = blotch(&erased, &clean, &boosted, &spot);
+            let e_many = blotch(&patched, &clean, &boosted, &spot);
             let (e_dmg, e_old, e_new) = (
                 error(&damaged_rgba, &clean, &boosted),
                 blotch(&old, &clean, &boosted, &spot),
                 blotch(&new, &clean, &boosted, &spot),
             );
             println!(
-                "{stem} #{ci} {:?}{} brush {:.0}: damaged {e_dmg:.1} | old {e_old:.1} src {old_off:?} {ms_old}ms | new {e_new:.1} src {new_off:?} {ms_new}ms",
+                "{stem} #{ci} {:?}{} brush {:.0}: damaged {e_dmg:.1} | old {e_old:.1} src {old_off:?} {ms_old}ms | new {e_new:.1} src {new_off:?} {ms_new}ms | many {e_many:.1} {ms_many}ms | erase {e_erase:.1} {ms_erase}ms | detail {:.2} {:.2} {:.2}",
                 case.kind,
                 if case.near_edge { " @edge" } else { "" },
-                case.brush
+                case.brush,
+                detail(&new, &clean, &spot),
+                detail(&patched, &clean, &spot),
+                detail(&erased, &clean, &spot)
             );
             let key = format!(
                 "{:?}{}",
@@ -407,9 +498,11 @@ fn main() {
                 crop(&outlined),
                 crop(&DynamicImage::ImageRgba8(old).to_rgb8()),
                 crop(&DynamicImage::ImageRgba8(new).to_rgb8()),
+                crop(&DynamicImage::ImageRgba8(patched).to_rgb8()),
+                crop(&DynamicImage::ImageRgba8(erased).to_rgb8()),
             ];
             let tile = 300u32;
-            let mut row = RgbImage::from_pixel(4 * (tile + 6), tile + 6, Rgb([255, 255, 255]));
+            let mut row = RgbImage::from_pixel(6 * (tile + 6), tile + 6, Rgb([255, 255, 255]));
             for (k, p) in panels.iter().enumerate() {
                 let r =
                     image::imageops::resize(p, tile, tile, image::imageops::FilterType::Nearest);

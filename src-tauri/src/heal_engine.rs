@@ -93,7 +93,7 @@ impl Spot {
 
     /// Radius of the largest disc inside the footprint: a click spot's
     /// radius, a stroke's half-width.
-    fn inner_radius(&self) -> f32 {
+    pub(crate) fn inner_radius(&self) -> f32 {
         let seed: Vec<bool> = self.alpha.iter().map(|a| *a <= 0.0).collect();
         // Cells beyond the box are outside the footprint too.
         let d = distance_to(&seed, self.w, self.h, true);

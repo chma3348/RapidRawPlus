@@ -698,7 +698,7 @@ pub fn run_lama_inpainting(
     // once the user's exposure boost is applied. Normalize the mask's local
     // neighborhood into a visible range for inference and scale the fill
     // back afterwards — effectively inpainting in the viewing exposure.
-    // The statistic is a high percentile of the context *near* the mask;
+    // The statistic is the median of the context *near* the mask;
     // the crop's far corners may contain unrelated bright content that
     // must not suppress the gain.
     let (mut bx0, mut by0, mut bx1, mut by1) = (fw, fh, 0u32, 0u32);
@@ -726,27 +726,19 @@ pub fn run_lama_inpainting(
             }
         }
     }
-    context.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    // Median: the fill must match the *typical* immediate surroundings; a
-    // single bright object at the ring's edge must not veto the gain.
-    let typical = context
-        .get(context.len() / 2)
-        .copied()
-        .unwrap_or(1.0)
-        .max(1e-4);
-    let gain = if typical < 0.35 {
-        (0.6 / typical).min(64.0)
-    } else {
-        1.0
-    };
+    let brightest = inf_f32
+        .pixels()
+        .zip(inf_mask.pixels())
+        .filter(|(_, m)| m[0] == 0)
+        .fold(0f32, |b, (p, _)| b.max(p[0]).max(p[1]).max(p[2]));
+    let lift = crate::heal_rebuild::Lift::new(context, brightest);
     log::info!(
-        "lama: crop {}x{}, inference {}x{}, context median {:.4}, gain {:.2}",
+        "lama: crop {}x{}, inference {}x{}, {:?}",
         crop_w,
         crop_h,
         fw,
         fh,
-        typical,
-        gain
+        lift
     );
 
     let mut img_tensor = Array::<f32, _>::zeros((1, 3, tensor_dim, tensor_dim));
@@ -760,9 +752,9 @@ pub fn run_lama_inpainting(
             let p = inf_f32.get_pixel(sx, sy);
             let m = inf_mask.get_pixel(sx, sy)[0];
 
-            img_tensor[[0, 0, y, x]] = (p[0] * gain).clamp(0.0, 1.0);
-            img_tensor[[0, 1, y, x]] = (p[1] * gain).clamp(0.0, 1.0);
-            img_tensor[[0, 2, y, x]] = (p[2] * gain).clamp(0.0, 1.0);
+            img_tensor[[0, 0, y, x]] = lift.up(p[0]);
+            img_tensor[[0, 1, y, x]] = lift.up(p[1]);
+            img_tensor[[0, 2, y, x]] = lift.up(p[2]);
             msk_tensor[[0, 0, y, x]] = if m > 0 { 1.0 } else { 0.0 };
         }
     }
@@ -785,19 +777,22 @@ pub fn run_lama_inpainting(
         }
     }
     log::info!(
-        "lama: gain {:.2}, model fill mean {:.3}/255 in mask",
-        gain,
+        "lama: model fill mean {:.3}/255 in mask",
         masked_out_sum / masked_out_n.max(1) as f64
     );
 
     let mut result_inf = RgbaImage::new(fw, fh);
     for y in 0..fh {
         for x in 0..fw {
-            // The model outputs 0..255; undo the inference gain so the fill
+            // The model outputs 0..255; undo the lift so the fill
             // matches the source's real (possibly very dark) exposure.
-            let r = (output_tensor[[0, 0, y as usize, x as usize]] / gain).clamp(0.0, 255.0) as u8;
-            let g = (output_tensor[[0, 1, y as usize, x as usize]] / gain).clamp(0.0, 255.0) as u8;
-            let b = (output_tensor[[0, 2, y as usize, x as usize]] / gain).clamp(0.0, 255.0) as u8;
+            let code = |c: usize| {
+                let v = output_tensor[[0, c, y as usize, x as usize]] / 255.0;
+                (lift.down(v) * 255.0).round() as u8
+            };
+            let r = code(0);
+            let g = code(1);
+            let b = code(2);
             result_inf.put_pixel(x, y, Rgba([r, g, b, 255]));
         }
     }

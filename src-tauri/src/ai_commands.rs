@@ -4778,6 +4778,10 @@ pub async fn apply_clone_patch(
     let mut spots = Vec::with_capacity(units.len());
     for (unit, unit_offset) in units {
         let avoid = rejected(&unit);
+        // Refresh source on a painted spot asks for one copied instead.
+        let copied = unit.parameters["lines"][0]["copied"] == true
+            || unit_offset.is_some()
+            || !avoid.is_empty();
         let unit_def = build_def(vec![unit]);
         let mask =
             generate_mask_bitmap(&unit_def, img_w, img_h, 1.0, (0.0, 0.0), warped.as_deref()).map(
@@ -4797,7 +4801,7 @@ pub async fn apply_clone_patch(
                     spot_mask
                 },
             );
-        spots.push((mask, unit_offset, avoid));
+        spots.push((mask, unit_offset, avoid, copied));
     }
     let mut occupied = image::GrayImage::new(img_w, img_h);
     for mask in spots.iter().filter_map(|s| s.0.as_ref()) {
@@ -4806,7 +4810,17 @@ pub async fn apply_clone_patch(
         }
     }
     ms_masks += t_mask.elapsed().as_millis();
-    for (mask, unit_offset, avoid) in spots {
+    // A heal is painted by the erase model where that is on this Mac, and
+    // copied from elsewhere in the photo where it is not.
+    let eraser = (heal && spots.iter().any(|s| !s.3))
+        .then(|| {
+            crate::model_registry::get_or_init_registry(&app_handle, &state.model_registry)
+                .and_then(|r| r.get_session("lama-fp16", None))
+                .map_err(|e| log::info!("[heal] copying, not painting: {e}"))
+                .ok()
+        })
+        .flatten();
+    for (mask, unit_offset, avoid, copied) in spots {
         chosen_sources.push(serde_json::Value::Null);
         let Some(spot_mask) = mask else {
             continue;
@@ -4815,6 +4829,31 @@ pub async fn apply_clone_patch(
         let Some(spot) = crate::heal_engine::Spot::from_mask(&spot_mask) else {
             continue;
         };
+        if let Some(model) = eraser.as_ref().filter(|_| !copied) {
+            let t_heal = std::time::Instant::now();
+            let painted = crate::heal_rebuild::rebuild(
+                &mut working,
+                &spot,
+                &occupied,
+                |x, y| union_mask.get_pixel(x, y)[0] > 0,
+                &mut crate::heal_rebuild::eraser(model),
+            );
+            ms_heal += t_heal.elapsed().as_millis();
+            match painted {
+                Ok(()) => {
+                    for (u, s) in union_mask.pixels_mut().zip(spot_mask.pixels()) {
+                        if s[0] > 0 {
+                            u[0] = 255;
+                        }
+                    }
+                    *chosen_sources.last_mut().unwrap() =
+                        serde_json::json!({ "x": 0, "y": 0, "painted": true });
+                    healed_spots += 1;
+                    continue;
+                }
+                Err(e) => log::warn!("[heal] copying, painting failed: {e:#}"),
+            }
+        }
         let (ox, oy) = match unit_offset {
             Some(off) => off,
             None => {
@@ -4887,7 +4926,6 @@ pub async fn apply_clone_patch(
         t_encode.elapsed().as_millis(),
         t_total.elapsed().as_millis()
     );
-    let _ = app_handle;
     Ok(patch_json)
 }
 

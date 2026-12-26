@@ -2096,7 +2096,7 @@ function HealSpotActions() {
         onClick={() => request('refresh')}
         className="flex flex-1 items-center justify-center gap-1.5 rounded-md bg-surface px-2 py-1.5 text-xs text-text-primary hover:bg-card-active"
         data-tooltip={t('editor.ai.settings.refreshSourceHint', {
-          defaultValue: 'Borrow from somewhere else, chosen automatically',
+          defaultValue: 'Copy it from elsewhere in the photo instead; press again for another place',
         })}
       >
         <RotateCcw size={13} />
@@ -2281,6 +2281,7 @@ function SettingsPanel({
             line.cloneOffset?.y,
             // Refresh source turns the current one down: heal again.
             line.rejectedSources?.length,
+            line.copied,
           ]),
         ),
       ])

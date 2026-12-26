@@ -33,6 +33,8 @@ interface HealSpot {
   offset: Offset;
   /** The source offset as stored, in image pixels. */
   imageOffset: Offset;
+  /** Painted to fit: there is no source to show or drag. */
+  painted: boolean;
   scale: number;
 }
 
@@ -234,23 +236,25 @@ const HealSelectedSpot = ({
   };
   return (
     <Group>
-      <Line {...hitLine} name="heal-source" x={sourceX} y={sourceY} />
+      {!spot.painted && <Line {...hitLine} name="heal-source" x={sourceX} y={sourceY} />}
       <Line {...hitLine} name="heal-spot" x={spotDx} y={spotDy} />
       {showOutline && (
         <>
-          <Shape
-            x={sourceX}
-            y={sourceY}
-            listening={false}
-            sceneFunc={(context) => drawHealOutline(context, spot.points, spot.width, px, 0.6)}
-          />
+          {!spot.painted && (
+            <Shape
+              x={sourceX}
+              y={sourceY}
+              listening={false}
+              sceneFunc={(context) => drawHealOutline(context, spot.points, spot.width, px, 0.6)}
+            />
+          )}
           <Shape
             x={spotDx}
             y={spotDy}
             listening={false}
             sceneFunc={(context) => drawHealOutline(context, spot.points, spot.width, px, 1)}
           />
-          {length > 16 * px && (
+          {!spot.painted && length > 16 * px && (
             <>
               <Line
                 points={[cx + ux * 8 * px, cy + uy * 8 * px, sx, sy]}
@@ -1734,6 +1738,7 @@ const ImageCanvas = memo(
             width: Math.max(line.brushSize || 20, 1) * scale,
             offset: { x: offset.x * scale, y: offset.y * scale },
             imageOffset: { x: offset.x, y: offset.y },
+            painted: !line.cloneOffset && !!line.autoOffset?.painted,
             scale,
           });
         });
@@ -1837,11 +1842,13 @@ const ImageCanvas = memo(
     );
 
     // Refresh source: turn down the current source and let the heal choose
-    // another (it keeps clear of every one turned down).
+    // another (it keeps clear of every one turned down). A painted spot has
+    // none to turn down: it is copied from the photo from then on.
     const refreshHealSource = useCallback(
       (spot: HealSpot) => {
         updateHealLine(spot, (line) => {
           const { cloneOffset: _manual, autoOffset: _auto, ...rest } = line;
+          if (spot.painted) return { ...rest, copied: true };
           return {
             ...rest,
             rejectedSources: [...(line.rejectedSources || []), spot.imageOffset],
