@@ -4570,7 +4570,7 @@ pub(crate) fn auto_clone_offset(
 /// The source the heal picked before `heal_engine::find_source`; kept for the
 /// clone path and comparisons.
 pub(crate) fn auto_clone_offset_avoiding(
-    image: &RgbaImage,
+    image: &impl crate::heal_engine::Picture,
     mask: &GrayImage,
     bounds: (u32, u32, u32, u32),
     avoid: &[(i32, i32)],
@@ -4582,36 +4582,31 @@ pub(crate) fn auto_clone_offset_avoiding(
 /// a larger one — plus the rect it was cut from when it is a tile.
 type FillUnit = (MaskComponent, Option<(u32, u32, u32, u32)>);
 
+/// Copies the masked pixels from `offset` away, exactly as they are.
 pub(crate) fn clone_offset_copy(
-    image: &RgbaImage,
+    image: &crate::heal_engine::Deep,
     mask: &GrayImage,
     offset_x: i32,
     offset_y: i32,
-) -> RgbaImage {
+) -> crate::heal_engine::Deep {
     let (w, h) = image.dimensions();
     let mut out = image.clone();
-    for y in 0..h {
-        for x in 0..w {
-            if mask.get_pixel(x, y)[0] == 0 {
-                continue;
-            }
-            // Clamp so a source point outside the frame reuses the edge
-            // rather than leaving a hole.
-            let sx = (x as i32 + offset_x).clamp(0, w as i32 - 1) as u32;
-            let sy = (y as i32 + offset_y).clamp(0, h as i32 - 1) as u32;
-            let src = *image.get_pixel(sx, sy);
-            let dst = out.get_pixel_mut(x, y);
-            dst[0] = src[0];
-            dst[1] = src[1];
-            dst[2] = src[2];
+    for (x, y, p) in out.enumerate_pixels_mut() {
+        if mask.get_pixel(x, y)[0] == 0 {
+            continue;
         }
+        // Clamp so a source point outside the frame reuses the edge
+        // rather than leaving a hole.
+        let sx = (x as i32 + offset_x).clamp(0, w as i32 - 1) as u32;
+        let sy = (y as i32 + offset_y).clamp(0, h as i32 - 1) as u32;
+        *p = *image.get_pixel(sx, sy);
     }
     out
 }
 
-/// Clone/heal stamp: builds a patch by copying from a source offset,
-/// harmonised to its surroundings exactly like a fill patch so the seam
-/// disappears. Deterministic and fast — no engine involved.
+/// Clone/heal stamp: builds a patch by copying from a source offset, as it
+/// is (clone) or toned to its surroundings (heal). Deterministic and fast —
+/// no engine involved.
 #[tauri::command]
 pub async fn apply_clone_patch(
     path: String,
@@ -4744,10 +4739,11 @@ pub async fn apply_clone_patch(
             DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_)
         );
     let encoded_full = if is_linear {
-        ai_processing::gamma_encode_rgba8(&source_image)
+        ai_processing::gamma_encode_deep(&source_image)
     } else {
-        source_image.to_rgba8()
+        source_image.to_rgb16()
     };
+    drop(source_image);
 
     // Heal and clone differ in exactly one way: a clone reproduces the
     // source verbatim, a heal keeps its texture but takes its tone from the
@@ -4837,9 +4833,7 @@ pub async fn apply_clone_patch(
                 }
             }
         } else {
-            let mut c = clone_offset_copy(&working, &spot_mask, ox, oy);
-            harmonize_patch(&working, &mut c, &spot_mask, 1.0);
-            working = c;
+            working = clone_offset_copy(&working, &spot_mask, ox, oy);
             for (u, s) in union_mask.pixels_mut().zip(spot_mask.pixels()) {
                 u[0] = u[0].max(s[0]);
             }
@@ -4864,7 +4858,7 @@ pub async fn apply_clone_patch(
         return Ok("null".to_string());
     }
     let t_encode = std::time::Instant::now();
-    let mut patch = encode_patch_result_value(&working, is_linear, &union_mask)?;
+    let mut patch = encode_repair_value(&working, is_linear, &union_mask)?;
     crate::color_engine::patches::tag_raw_scale(&mut patch, raw_scales);
     // Taken off by the caller, which writes them onto the strokes.
     patch["healSources"] = serde_json::Value::Array(chosen_sources);
@@ -4967,10 +4961,10 @@ pub async fn invoke_generative_replace_with_mask_def(
         patches.retain(|p| p.get("id").and_then(|id| id.as_str()) != Some(&patch_definition.id));
     }
 
-    let (base_image, raw_scales) = get_full_image_for_processing(&state)?;
+    let (base_image, mut raw_scales) = get_full_image_for_processing(&state)?;
     // Checked again: a photo opened during that read may have supplied it.
     ensure_photo_loaded(&state, &path, "fill")?;
-    let source_image =
+    let mut source_image =
         composite_patches_on_image(&base_image, &source_image_adjustments, raw_scales)
             .map_err(|e| format!("Failed to prepare source image: {}", e))?;
     // A fill waits minutes on the engine; nothing it no longer needs is
@@ -5121,6 +5115,7 @@ pub async fn invoke_generative_replace_with_mask_def(
             "The selection is empty — brush over the area to remove, then try again.".to_string(),
         );
     }
+    crate::color_engine::patches::scale_to_area(&mut source_image, &mut raw_scales, &mask_bitmap);
     let composite_mask_bitmap = if reconstruct_fill
         && !effective_use_fast_inpaint
         && !semantic_replace
@@ -5725,17 +5720,74 @@ fn encode_patch_result_value(
         image::imageops::FilterType::Lanczos3,
     );
     let mut color_image = RgbImage::new(patch_w, patch_h);
-    let mask_image = scaled_mask_bitmap;
     for ((out, patch_pixel), m) in color_image
         .pixels_mut()
         .zip(patch_rgba.pixels())
-        .zip(mask_image.pixels())
+        .zip(scaled_mask_bitmap.pixels())
     {
         if m[0] > 0 {
             *out = Rgb([patch_pixel[0], patch_pixel[1], patch_pixel[2]]);
         }
     }
+    patch_value(
+        color_image.as_raw(),
+        image::ExtendedColorType::Rgb8,
+        patch_is_gamma,
+        &scaled_mask_bitmap,
+    )
+}
 
+/// A heal's or clone's result as a patch. A RAW's is kept in sixteen bits
+/// (fourteen of them: the last two are noise that would not compress), so
+/// its shadows are as fine as the photo's; anything else in the eight it
+/// came in.
+fn encode_repair_value(
+    repaired: &crate::heal_engine::Deep,
+    is_raw: bool,
+    mask: &GrayImage,
+) -> Result<Value, String> {
+    use rayon::prelude::*;
+    let covered = |i: usize| mask.as_raw()[i / 3] > 0;
+    if is_raw {
+        let codes: Vec<u8> = repaired
+            .as_raw()
+            .par_iter()
+            .enumerate()
+            .flat_map_iter(|(i, v)| {
+                let v = if covered(i) {
+                    v.saturating_add(2) & !3
+                } else {
+                    0
+                };
+                v.to_ne_bytes()
+            })
+            .collect();
+        return patch_value(&codes, image::ExtendedColorType::Rgb16, true, mask);
+    }
+    let codes: Vec<u8> = repaired
+        .as_raw()
+        .par_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            if covered(i) {
+                ((*v as u32 + 128) / 257) as u8
+            } else {
+                0
+            }
+        })
+        .collect();
+    patch_value(&codes, image::ExtendedColorType::Rgb8, false, mask)
+}
+
+/// The patch stored in the edit: its colour (`color`, stored as `kind`) and
+/// its mask, both the mask's size.
+fn patch_value(
+    color: &[u8],
+    kind: image::ExtendedColorType,
+    patch_is_gamma: bool,
+    mask_image: &GrayImage,
+) -> Result<Value, String> {
+    let (patch_w, patch_h) = mask_image.dimensions();
     // Full frame, black outside the mask (which the blend never reads), and
     // compressed properly. The fast PNG settings stored two real fills'
     // colour at 1.5 and 2.97 MB and their masks at 280 and 188 KB; these
@@ -5753,10 +5805,7 @@ fn encode_patch_result_value(
         .map_err(|e| e.to_string())?;
         Ok(out)
     };
-    let color_base64 = general_purpose::STANDARD.encode(compact_png(
-        color_image.as_raw(),
-        image::ExtendedColorType::Rgb8,
-    )?);
+    let color_base64 = general_purpose::STANDARD.encode(compact_png(color, kind)?);
     let mask_base64 = general_purpose::STANDARD.encode(compact_png(
         mask_image.as_raw(),
         image::ExtendedColorType::L8,
@@ -5767,14 +5816,6 @@ fn encode_patch_result_value(
         "mask": mask_base64,
         "encoding": if patch_is_gamma { "gamma" } else { "linear" },
     }))
-}
-
-fn encode_patch_result(
-    patch_rgba: &RgbaImage,
-    patch_is_gamma: bool,
-    mask_bitmap: &GrayImage,
-) -> Result<String, String> {
-    Ok(encode_patch_result_value(patch_rgba, patch_is_gamma, mask_bitmap)?.to_string())
 }
 
 fn current_patch_data_value<'a>(
@@ -5929,6 +5970,7 @@ fn attach_reconstruct_response_metadata(
 #[allow(clippy::too_many_arguments)]
 async fn run_spot_enhance_patch(
     source_image: &DynamicImage,
+    raw_scales: Option<crate::color_engine::patches::RawScales>,
     mask: &GrayImage,
     task_type: crate::model_registry::TaskType,
     task_key: &str,
@@ -6089,6 +6131,7 @@ async fn run_spot_enhance_patch(
         crop_origin: (x0, y0),
         full_mask: mask.clone(),
         is_linear,
+        raw_scales,
     });
 
     Ok((result, is_linear))
@@ -6168,7 +6211,9 @@ pub async fn respot_enhance(
             texture.unwrap_or(0.0),
             grain.unwrap_or(0.0),
         );
-        encode_patch_result(&result, cache.is_linear, &cache.full_mask)
+        let mut patch = encode_patch_result_value(&result, cache.is_linear, &cache.full_mask)?;
+        crate::color_engine::patches::tag_raw_scale(&mut patch, cache.raw_scales);
+        Ok(patch.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -6213,10 +6258,10 @@ pub async fn invoke_spot_enhance_with_mask_def(
         patches.retain(|p| p.get("id").and_then(|id| id.as_str()) != Some(&patch_definition.id));
     }
 
-    let (base_image, raw_scales) = get_full_image_for_processing(&state)?;
+    let (base_image, mut raw_scales) = get_full_image_for_processing(&state)?;
     // Checked again: a photo opened during that read may have supplied it.
     ensure_photo_loaded(&state, &path, "enhance")?;
-    let source_image =
+    let mut source_image =
         composite_patches_on_image(&base_image, &source_image_adjustments, raw_scales)
             .map_err(|e| format!("Failed to prepare source image: {}", e))?;
 
@@ -6270,8 +6315,10 @@ pub async fn invoke_spot_enhance_with_mask_def(
         );
     }
 
+    crate::color_engine::patches::scale_to_area(&mut source_image, &mut raw_scales, &mask_bitmap);
     let (patch_rgba, patch_is_gamma) = run_spot_enhance_patch(
         &source_image,
+        raw_scales,
         &mask_bitmap,
         task_type,
         &task,
@@ -6285,7 +6332,9 @@ pub async fn invoke_spot_enhance_with_mask_def(
     .await
     .inspect_err(|e| log::error!("[spot] enhance FAILED: {}", e))?;
 
-    encode_patch_result(&patch_rgba, patch_is_gamma, &mask_bitmap)
+    let mut patch = encode_patch_result_value(&patch_rgba, patch_is_gamma, &mask_bitmap)?;
+    crate::color_engine::patches::tag_raw_scale(&mut patch, raw_scales);
+    Ok(patch.to_string())
 }
 
 #[cfg(test)]
@@ -7725,6 +7774,7 @@ mod fill_mask_orientation_tests {
                 crop,
                 Some(&reference),
                 shown,
+                None,
             )
             .expect("render mask");
             let fill_on_photo = |sub_masks: Vec<SubMask>| {
@@ -7812,13 +7862,14 @@ mod fill_preflight_tests {
 #[cfg(test)]
 mod clone_stamp_tests {
     use super::clone_offset_copy;
-    use image::{GrayImage, Luma, Rgba, RgbaImage};
+    use crate::heal_engine::Deep;
+    use image::{GrayImage, Luma, Rgb};
 
-    fn gradient(w: u32, h: u32) -> RgbaImage {
-        let mut img = RgbaImage::new(w, h);
+    fn gradient(w: u32, h: u32) -> Deep {
+        let mut img = Deep::new(w, h);
         for y in 0..h {
             for x in 0..w {
-                img.put_pixel(x, y, Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255]));
+                img.put_pixel(x, y, Rgb([x as u16 * 900, y as u16 * 900, 128]));
             }
         }
         img
@@ -7855,6 +7906,35 @@ mod clone_stamp_tests {
         let out = clone_offset_copy(&img, &mask, -20, -20);
         assert_eq!(out.get_pixel(0, 0).0[..3], img.get_pixel(0, 0).0[..3]);
         assert_eq!(out.get_pixel(3, 3).0[..3], img.get_pixel(0, 0).0[..3]);
+    }
+
+    /// A RAW's repair keeps the photo's own tones to well under one of the
+    /// eight-bit codes it used to be stored in, however bright the light its
+    /// scale was set by; a rendered photo's keeps its exact pixels.
+    #[test]
+    fn a_repair_is_stored_as_fine_as_the_photo() {
+        use crate::color_engine::patches;
+        let mask = GrayImage::from_pixel(64, 8, Luma([255]));
+        let stored = |deep: &Deep, raw| {
+            let value = super::encode_repair_value(deep, raw, &mask).unwrap();
+            patches::decode_layer(value["color"].as_str().unwrap()).unwrap()
+        };
+        // Shadows a hundredth to a fifth of the way up a picture scaled by 128.
+        let light = |x: u32| 0.01 * (x + 1) as f32 / 12.8;
+        let picture = image::Rgb32FImage::from_fn(64, 8, |x, _| Rgb([light(x); 3]));
+        let deep = crate::ai_processing::gamma_encode_deep(&picture.into());
+        for (x, _, p) in stored(&deep, true).enumerate_pixels() {
+            let back = p[0].powf(crate::ai_processing::LAMA_GAMMA);
+            assert!(
+                (back / light(x) - 1.).abs() < 0.003,
+                "{x}: {back} for {}",
+                light(x)
+            );
+        }
+        let eight = Deep::from_fn(64, 8, |x, y| Rgb([(x * 3 + y) as u16 * 257; 3]));
+        for (x, y, p) in stored(&eight, false).enumerate_pixels() {
+            assert_eq!((p[0] * 255.).round() as u32, x * 3 + y);
+        }
     }
 
     #[test]

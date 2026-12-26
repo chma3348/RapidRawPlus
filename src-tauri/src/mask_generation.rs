@@ -2583,12 +2583,15 @@ pub fn generate_mask_bitmap(
         crop_offset,
         warped_image,
         None,
+        None,
     )
 }
 
 /// A mask's bitmap on the photo as it is shown — cropped, and oriented as
 /// `photo`, the photo's current orientation — whatever orientation the mask
 /// was made under. What the editor's overlay and every render use.
+/// `photo_size`: the whole photo's, at full size.
+#[allow(clippy::too_many_arguments)]
 pub fn generate_photo_mask_bitmap(
     mask_def: &MaskDefinition,
     width: u32,
@@ -2597,6 +2600,7 @@ pub fn generate_photo_mask_bitmap(
     crop_offset: (f32, f32),
     warped_image: Option<&DynamicImage>,
     photo: Orientation,
+    photo_size: Option<(u32, u32)>,
 ) -> Option<GrayImage> {
     compose_mask_bitmap(
         mask_def,
@@ -2606,9 +2610,11 @@ pub fn generate_photo_mask_bitmap(
         crop_offset,
         warped_image,
         Some(photo),
+        photo_size,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compose_mask_bitmap(
     mask_def: &MaskDefinition,
     width: u32,
@@ -2617,11 +2623,67 @@ fn compose_mask_bitmap(
     crop_offset: (f32, f32),
     warped_image: Option<&DynamicImage>,
     photo: Option<Orientation>,
+    photo_size: Option<(u32, u32)>,
 ) -> Option<GrayImage> {
     if !mask_def.visible || mask_def.sub_masks.is_empty() {
         return None;
     }
 
+    // Grow and Feather look past a crop's edge at the rest of the mask: made
+    // with that much of the photo round it, and cut back after.
+    if let Some((pw, ph)) = photo_size.filter(|_| mask_def.is_steady())
+        && (mask_def.grow != 0.0 || mask_def.feather != 0.0)
+    {
+        let turned = photo.is_some_and(|p| p.orientation_steps % 2 == 1);
+        let (pw, ph) = if turned { (ph, pw) } else { (pw, ph) };
+        // At most 3% of the short side: Grow's furthest, and beyond Feather's
+        // two sigmas.
+        let margin = (pw.min(ph) as f32 * scale * 0.032).ceil() as u32 + 2;
+        let before = |offset: f32| margin.min(offset.max(0.0) as u32);
+        let after = |full: u32, offset: f32, size: u32| {
+            margin.min((full as f32 * scale - offset - size as f32).max(0.0) as u32)
+        };
+        let (left, top) = (before(crop_offset.0), before(crop_offset.1));
+        let right = after(pw, crop_offset.0, width);
+        let bottom = after(ph, crop_offset.1, height);
+        if left + top + right + bottom > 0 {
+            let whole = compose_in_frame(
+                mask_def,
+                width + left + right,
+                height + top + bottom,
+                scale,
+                (crop_offset.0 - left as f32, crop_offset.1 - top as f32),
+                warped_image,
+                photo,
+                photo_size,
+            );
+            return Some(image::imageops::crop_imm(&whole, left, top, width, height).to_image());
+        }
+    }
+    Some(compose_in_frame(
+        mask_def,
+        width,
+        height,
+        scale,
+        crop_offset,
+        warped_image,
+        photo,
+        photo_size,
+    ))
+}
+
+/// `compose_mask_bitmap` of just the frame given.
+#[allow(clippy::too_many_arguments)]
+fn compose_in_frame(
+    mask_def: &MaskDefinition,
+    width: u32,
+    height: u32,
+    scale: f32,
+    crop_offset: (f32, f32),
+    warped_image: Option<&DynamicImage>,
+    photo: Option<Orientation>,
+    photo_size: Option<(u32, u32)>,
+) -> GrayImage {
     let mut final_mask = GrayImage::new(width, height);
 
     for sub_mask in &mask_def.sub_masks {
@@ -2661,7 +2723,15 @@ fn compose_mask_bitmap(
 
     if mask_def.grow != 0.0 || mask_def.feather != 0.0 {
         // Container-level honing works on whole objects, so it gets 3x the
-        // per-component range to be visibly effective.
+        // per-component range to be visibly effective. Sized by the photo,
+        // as the components' own are (`edge_frame`).
+        let (width, height) = match photo_size {
+            Some((w, h)) if mask_def.is_steady() => {
+                let at = |v: u32| ((v as f32 * scale).round() as u32).max(1);
+                (at(w), at(h))
+            }
+            _ => (width, height),
+        };
         apply_grow_and_feather(
             &mut final_mask,
             mask_def.grow * 3.0,
@@ -2684,7 +2754,7 @@ fn compose_mask_bitmap(
         }
     }
 
-    Some(final_mask)
+    final_mask
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2698,6 +2768,7 @@ pub fn generate_mask_overlay(
     crop_offset: (f32, f32),
     mut js_adjustments: Option<serde_json::Value>,
     matte: Option<bool>,
+    photo_size: Option<(u32, u32)>,
     state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
     if let Some(ref mut adj) = js_adjustments {
@@ -2730,6 +2801,7 @@ pub fn generate_mask_overlay(
         scaled_crop_offset,
         warped_image.as_deref(),
         photo,
+        photo_size,
     ) {
         let mut rgba_mask = RgbaImage::new(width, height);
         if matte.unwrap_or(false) {
@@ -3177,6 +3249,7 @@ mod geometry_tests {
                         (6.0 * scale, 4.0 * scale),
                         Some(&warped),
                         Orientation::of_photo(&now),
+                        None,
                     )
                     .expect("a mask");
                     let want = image::imageops::resize(
@@ -3224,6 +3297,7 @@ mod geometry_tests {
                 (0.0, 0.0),
                 None,
                 Orientation::of_photo(&now),
+                None,
             )
             .unwrap();
             assert!(iou(&mask, &expected) > 0.9, "{now}");
@@ -3315,6 +3389,7 @@ mod wand_tests {
             (0.0, 0.0),
             Some(picture),
             Orientation::default(),
+            None,
         )
         .unwrap_or_else(|| GrayImage::new(w, h))
     }
@@ -3448,6 +3523,7 @@ mod wand_tests {
                 (0.0, 0.0),
                 Some(&picture),
                 Orientation::default(),
+                None,
             )
             .unwrap();
             let low = mask.pixels().map(|p| p[0]).min().unwrap();
@@ -3545,6 +3621,7 @@ mod wand_tests {
                     (6.0, 4.0),
                     Some(&picture),
                     Orientation::of_photo(&now),
+                    None,
                 )
                 .expect("a mask");
                 let overlap = iou(&mask, &expected);
@@ -3698,6 +3775,7 @@ mod wand_tests {
                             crop,
                             Some(&picture),
                             photo,
+                            None,
                         )
                         .unwrap();
                         assert!(new == old, "{params} at {scale} ({flag:?}) changed");
@@ -3741,6 +3819,7 @@ mod wand_tests {
                 crop,
                 Some(&picture),
                 shown,
+                None,
             )
             .unwrap();
             let mut baked = params.clone();

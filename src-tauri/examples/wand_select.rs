@@ -243,8 +243,17 @@ fn main() -> anyhow::Result<()> {
         let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
         let upright = Orientation::default();
         let render = |p: Value, sw: u32, sh: u32, s: f32| {
-            generate_photo_mask_bitmap(&mask_def(p), sw, sh, s, (0.0, 0.0), Some(&warped), upright)
-                .unwrap_or_else(|| GrayImage::new(sw, sh))
+            generate_photo_mask_bitmap(
+                &mask_def(p),
+                sw,
+                sh,
+                s,
+                (0.0, 0.0),
+                Some(&warped),
+                upright,
+                None,
+            )
+            .unwrap_or_else(|| GrayImage::new(sw, sh))
         };
 
         // Timings: the first run builds the flood grid; later ones (another
@@ -328,6 +337,7 @@ fn main() -> anyhow::Result<()> {
             (crop.0 * s2, crop.1 * s2),
             Some(&warped),
             shown,
+            None,
         )
         .unwrap_or_else(|| GrayImage::new(dw, dh));
         let fill_mask = |p: Value| {

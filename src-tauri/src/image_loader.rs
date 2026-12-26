@@ -551,19 +551,14 @@ pub fn composite_patches_on_image(
             .and_then(|v| v.as_str())
             .context("Missing color data")?;
         let color_bytes = general_purpose::STANDARD.decode(color_b64)?;
-        let color_image_u8 = image::load_from_memory(&color_bytes)?.to_rgb8();
-
-        let (patch_w, patch_h) = color_image_u8.dimensions();
-        let color_image_f32 = if base_w != patch_w || base_h != patch_h {
-            let resized = imageops::resize(
-                &color_image_u8,
-                base_w,
-                base_h,
-                imageops::FilterType::Lanczos3,
-            );
-            DynamicImage::ImageRgb8(resized).to_rgb32f()
+        // Eight bits, or sixteen for a repair of a RAW.
+        let color_image = image::load_from_memory(&color_bytes)?;
+        let color_image_f32 = if color_image.dimensions() != (base_w, base_h) {
+            color_image
+                .resize_exact(base_w, base_h, imageops::FilterType::Lanczos3)
+                .to_rgb32f()
         } else {
-            DynamicImage::ImageRgb8(color_image_u8).to_rgb32f()
+            color_image.to_rgb32f()
         };
 
         composited_rgba

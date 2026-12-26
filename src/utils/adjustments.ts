@@ -1067,14 +1067,10 @@ export function v3ForPaste(
 
 /**
  * Curves and vignette roundness are read as they were when they were made,
- * so what is taken from a photo's v3 settings takes that along: the curves
- * together, as one reading covers them all.
+ * so what is taken from a photo's v3 settings takes that along.
  */
 function withV3Readings(taken: V3Paste, from: Fields) {
   if ('curve' in taken || 'channel_curves' in taken) {
-    const { curve, channel_curves } = defaultV3Controls();
-    taken.curve = structuredClone(from.curve ?? curve);
-    taken.channel_curves = structuredClone(from.channel_curves ?? channel_curves);
     taken.curve_on_screen = !!from.curve_on_screen;
   }
   if (taken.effects && 'vignette_roundness' in taken.effects) {
@@ -1102,6 +1098,13 @@ export function changedV3(before: unknown, after: unknown): Partial<V3Controls> 
 /** A photo's v3 settings with pasted ones (from `v3ForPaste`) laid over them. */
 export function mergePastedV3(target: V3Controls | undefined, pasted: V3Paste): V3Controls {
   const merged: V3Paste = { ...(target as unknown as Fields | undefined), ...pasted };
+  // One reading covers all of a photo's curves: its own that are read
+  // otherwise than the pasted ones cannot stay beside them.
+  if ('curve_on_screen' in pasted && !!target?.curve_on_screen !== !!pasted.curve_on_screen) {
+    const { curve, channel_curves } = defaultV3Controls();
+    if (!('curve' in pasted)) merged.curve = curve;
+    if (!('channel_curves' in pasted)) merged.channel_curves = channel_curves;
+  }
   for (const part of ['detail', 'effects'] as const) {
     if (pasted[part]) merged[part] = { ...((target?.[part] ?? {}) as unknown as Fields), ...pasted[part] };
   }

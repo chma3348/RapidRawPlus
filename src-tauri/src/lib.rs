@@ -179,6 +179,24 @@ fn get_image_dimensions(path: String) -> Result<ImageDimensions, String> {
         .map_err(|e| e.to_string())
 }
 
+/// A photo's size as it is decoded, before it is turned or cropped: the
+/// frame its masks and crop are placed in.
+#[tauri::command]
+async fn decoded_size(path: String, app_handle: tauri::AppHandle) -> Result<(f64, f64), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.state::<AppState>();
+        let report =
+            color_engine::application::input_snapshot(&state, &path, &serde_json::json!({}))
+                .map_err(|e| format!("{e:#}"))?;
+        let side = |k: &str| report[k].as_f64().filter(|v| *v >= 1.0);
+        side("width")
+            .zip(side("height"))
+            .ok_or_else(|| "The photo's size could not be read".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn cancel_thumbnail_generation(
     state: tauri::State<AppState>,
@@ -2153,6 +2171,7 @@ pub fn run() {
             generate_all_community_previews,
             save_temp_file,
             get_image_dimensions,
+            decoded_size,
             frontend_ready,
             cancel_thumbnail_generation,
             update_wgpu_transform,

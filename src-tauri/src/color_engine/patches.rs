@@ -105,6 +105,69 @@ pub fn tag_raw_scale(data: &mut Value, scales: Option<RawScales>) {
     }
 }
 
+/// Makes `picture` (a RAW's, divided by `scales.now`) ready for a fill of
+/// `mask`: divided by the scale of the light round about instead of by the
+/// whole photo's. A fill is made in eight bits, and with the sun in the
+/// frame a face in the shade had about ten codes of them; its result came
+/// out in coloured bands.
+pub fn scale_to_area(
+    picture: &mut DynamicImage,
+    scales: &mut Option<RawScales>,
+    mask: &image::GrayImage,
+) {
+    /// The side of the squares the area is counted in, and how many of them
+    /// round the mask belong to it.
+    const SQUARE: u32 = 64;
+    const ROUND: i32 = 4;
+    let Some(scales) = scales else { return };
+    let (w, h) = mask.dimensions();
+    if (picture.width(), picture.height()) != (w, h) {
+        return;
+    }
+    let (across, down) = (w.div_ceil(SQUARE) as i32, h.div_ceil(SQUARE) as i32);
+    let mut area = vec![false; (across * down) as usize];
+    for (x, y, m) in mask.enumerate_pixels() {
+        if m[0] > 0 {
+            area[(y / SQUARE) as usize * across as usize + (x / SQUARE) as usize] = true;
+        }
+    }
+    let near = |x: u32, y: u32| {
+        let (x, y) = ((x / SQUARE) as i32, (y / SQUARE) as i32);
+        ((y - ROUND).max(0)..(y + ROUND + 1).min(down)).any(|y| {
+            ((x - ROUND).max(0)..(x + ROUND + 1).min(across))
+                .any(|x| area[(y * across + x) as usize])
+        })
+    };
+    let round: Vec<bool> = (0..down)
+        .flat_map(|y| (0..across).map(move |x| (x, y)))
+        .map(|(x, y)| near(x as u32 * SQUARE, y as u32 * SQUARE))
+        .collect();
+    let (data, channels) = match picture {
+        DynamicImage::ImageRgba32F(p) => (&mut p.as_mut()[..], 4),
+        DynamicImage::ImageRgb32F(p) => (&mut p.as_mut()[..], 3),
+        _ => return,
+    };
+    let mut light = Vec::new();
+    for y in (0..h).step_by(3) {
+        for x in (0..w).step_by(3) {
+            if round[(y / SQUARE) as usize * across as usize + (x / SQUARE) as usize] {
+                let i = (y as usize * w as usize + x as usize) * channels;
+                light.extend([data[i], data[i + 1], data[i + 2], 0.].map(|v| v * scales.now));
+            }
+        }
+    }
+    if light.is_empty() {
+        return;
+    }
+    let scale = scale_of(&light);
+    let by = scales.now / scale;
+    if by != 1. {
+        data.par_chunks_mut(channels)
+            .for_each(|p| p[..3].iter_mut().for_each(|v| *v *= by));
+        scales.now = scale;
+    }
+}
+
 fn sampled(pixels: &Rgba32FImage) -> Vec<f32> {
     let raw = pixels.as_raw();
     let stride = (raw.len() / 4 / 400_000).max(1);
@@ -604,11 +667,11 @@ impl Sampler {
     }
 }
 
-/// A patch's colour, at its own size.
-fn decode_layer(encoded: &str) -> Result<image::Rgb32FImage> {
+/// A patch's colour, at its own size: eight bits, or sixteen for a repair
+/// of a RAW.
+pub(crate) fn decode_layer(encoded: &str) -> Result<image::Rgb32FImage> {
     let bytes = general_purpose::STANDARD.decode(encoded)?;
-    let image = image::load_from_memory(&bytes)?.to_rgb8();
-    Ok(DynamicImage::ImageRgb8(image).to_rgb32f())
+    Ok(image::load_from_memory(&bytes)?.to_rgb32f())
 }
 
 fn mask_for(patch: &Value, data: &Value, width: u32, height: u32) -> Result<image::GrayImage> {
@@ -753,6 +816,28 @@ mod tests {
     }
 
     /// A patch stored as display pixels must arrive as the same colour the
+    /// A fill in the shade of a photo with the sun in it is made at the
+    /// shade's own scale, and comes back as the same light.
+    #[test]
+    fn a_fill_is_scaled_to_the_light_around_it() {
+        let light = |x: u32| if x < 512 { 0.4f32 } else { 100. };
+        let mut picture = DynamicImage::ImageRgba32F(Rgba32FImage::from_fn(1536, 256, |x, _| {
+            image::Rgba([light(x) / 128., light(x) / 128., light(x) / 128., 1.])
+        }));
+        let mask = image::GrayImage::from_fn(1536, 256, |x, _| {
+            image::Luma([if x < 100 { 255 } else { 0 }])
+        });
+        let mut scales = Some(RawScales {
+            now: 128.,
+            classic: 64.,
+        });
+        scale_to_area(&mut picture, &mut scales, &mask);
+        let scales = scales.unwrap();
+        assert_eq!((scales.now, scales.classic), (1., 64.));
+        let here = picture.to_rgb32f().get_pixel(50, 50)[0];
+        assert!((here * scales.now - 0.4).abs() < 1e-5, "{here}");
+    }
+
     /// source would have been decoded to — not as its raw stored numbers.
     #[test]
     fn a_display_patch_is_decoded_into_the_working_space() {

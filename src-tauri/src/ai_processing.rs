@@ -555,6 +555,29 @@ pub(crate) fn gamma_encode_rgba8(image: &DynamicImage) -> RgbaImage {
     out
 }
 
+/// `gamma_encode_rgba8` in sixteen bits, for repairs.
+pub(crate) fn gamma_encode_deep(image: &DynamicImage) -> crate::heal_engine::Deep {
+    use rayon::prelude::*;
+    let e = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / LAMA_GAMMA) * 65535.0).round() as u16;
+    let (w, h) = image.dimensions();
+    let codes: Vec<u16> = match image {
+        DynamicImage::ImageRgba32F(p) => {
+            let codes = p.as_raw().par_chunks(4);
+            codes
+                .flat_map_iter(|p| [e(p[0]), e(p[1]), e(p[2])])
+                .collect()
+        }
+        DynamicImage::ImageRgb32F(p) => p.as_raw().par_iter().map(|v| e(*v)).collect(),
+        other => other
+            .to_rgb32f()
+            .as_raw()
+            .par_iter()
+            .map(|v| e(*v))
+            .collect(),
+    };
+    crate::heal_engine::Deep::from_raw(w, h, codes).expect("three codes a pixel")
+}
+
 /// Inpaints the masked region. Returns the composited image and whether it
 /// is gamma-encoded (`true` for float/RAW sources): linear deep-shadow
 /// values are unrepresentable in 8 bits, and the model was trained on

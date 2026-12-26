@@ -2767,6 +2767,15 @@ fn merge_pasted_v3(target: &mut Value, pasted: &Value) {
         *target = serde_json::json!({});
     }
     let target = target.as_object_mut().expect("just made an object");
+    // One reading covers all of a photo's curves: its own that are read
+    // otherwise than the pasted ones cannot stay beside them.
+    let on_screen = |v: Option<&Value>| v.and_then(Value::as_bool).unwrap_or(false);
+    if let Some(reading) = pasted.get("curve_on_screen")
+        && on_screen(target.get("curve_on_screen")) != on_screen(Some(reading))
+    {
+        target.remove("curve");
+        target.remove("channel_curves");
+    }
     for (k, v) in pasted {
         match (target.get_mut(k), v.as_object()) {
             (Some(existing), Some(fields))
@@ -4515,6 +4524,18 @@ mod paste_tests {
         let mut fresh = Value::Null;
         merge_pasted_v3(&mut fresh, &serde_json::json!({"temperature": 25}));
         assert_eq!(fresh, serde_json::json!({"temperature": 25}));
+
+        // A pasted curve keeps the photo's others when they are read alike,
+        // and replaces them when they are not.
+        let bent = serde_json::json!([[0, 0.3, 0.5, 0.75, 1]]);
+        let pasted = serde_json::json!({"curve": [0, 0.2, 0.5, 0.8, 1], "curve_on_screen": true});
+        for (reading, kept) in [(true, true), (false, false)] {
+            let mut photo = serde_json::json!({"channel_curves": bent, "curve_on_screen": reading});
+            merge_pasted_v3(&mut photo, &pasted);
+            assert_eq!(photo.get("channel_curves").is_some(), kept);
+            assert_eq!(photo["curve"], pasted["curve"]);
+            assert_eq!(photo["curve_on_screen"], true);
+        }
     }
 }
 

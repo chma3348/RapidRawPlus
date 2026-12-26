@@ -200,7 +200,7 @@ struct Plan {
     colour: Option<ColourNr>,
     /// Dehaze: the dark channel's minimum-filter radius and the guided
     /// filter's radius that refines the transmission map.
-    dehaze: Option<(usize, usize)>,
+    dehaze: bool,
     /// Negative Dehaze's scattering: the fine and broad blurs light is mixed
     /// toward, and how much of each (its veil curve and colour are the
     /// grading pass's).
@@ -510,12 +510,7 @@ impl Plan {
                 }
             }),
             colour: ColourNr::new(detail, scale),
-            dehaze: (detail.dehaze > 0.).then(|| {
-                (
-                    ((15.0 * scale).round() as usize).max(1),
-                    ((30.0 * scale).round() as usize).max(1),
-                )
-            }),
+            dehaze: detail.dehaze > 0.,
             haze: (detail.dehaze < 0.).then(|| {
                 let a = (-detail.dehaze / 100.).min(1.0);
                 let [half, full] = super::dehaze_table::SCATTER;
@@ -557,10 +552,10 @@ impl Plan {
         let color = self.colour.as_ref().map_or(0, |n| {
             2 * n.radius + exact_radius(n.guide_sigma) + 2 * n.adaptive.0
         });
-        // Dehaze runs first and everything after reads its result.
-        let dehaze = self.dehaze.map_or(0, |(min, guide)| min + 2 * guide);
+        // Removing haze reads no neighbours: how hazy each part is comes
+        // from the whole picture (`HazeMap`).
         let haze = self.haze.map_or(0, |(_, broad, _)| broad.support());
-        haze + dehaze + luminance + color.max(bands)
+        haze + luminance + color.max(bands)
     }
 }
 
@@ -627,12 +622,24 @@ impl Gaussian {
 /// What the detail stage needs to know about the whole photograph when it
 /// is handed only part of it (a zoomed-in region): its colour noise
 /// (`photo_colour_noise`, at full resolution, so every render of it reduces
-/// it alike whatever its size) and its haze colour (`airlight`). Measured
-/// on the image itself when not given.
+/// it alike whatever its size), its haze colour (`airlight`) and how hazy
+/// each part of it is. Measured on the image itself when not given.
 #[derive(Clone, Copy, Default)]
-pub struct Whole {
+pub struct Whole<'a> {
     pub noise: Option<f32>,
     pub airlight: Option<[f32; 3]>,
+    pub haze: Option<Haze<'a>>,
+}
+
+/// How hazy each pixel of an image is (0 none, 1 nothing but haze).
+#[derive(Clone, Copy)]
+pub enum Haze<'a> {
+    /// The picture's map, and where in the picture the image starts.
+    Map(&'a HazeMap, (u32, u32)),
+    /// Read already, one value a pixel, and how much of it an earlier
+    /// Dehaze (0..1) took off: a mask's Dehaze reads the haze of the
+    /// photo, and adds to the whole photo's Dehaze.
+    Read(&'a [f32], f32),
 }
 
 /// How far, in pixels at `scale`, any output pixel of `detail` can see: a
@@ -716,7 +723,26 @@ fn apply_in_strips(
     // strip, two strips would disagree about it and the seam would show.
     let airlight = plan
         .dehaze
-        .map(|_| whole.airlight.unwrap_or_else(|| airlight(image.as_raw())));
+        .then(|| whole.airlight.unwrap_or_else(|| airlight(image.as_raw())));
+    let own_map;
+    let haze = match (airlight, whole.haze) {
+        (None, _) => None,
+        (_, Some(haze)) => Some(haze),
+        (Some(a), None) => {
+            let raw = image.as_raw();
+            own_map = HazeMap::of((image.width(), image.height()), scale, a, weights, |i| {
+                [raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2]]
+            });
+            Some(Haze::Map(&own_map, (0, 0)))
+        }
+    };
+    // The haze of the rows from `top`.
+    let haze_from = |top: usize| {
+        haze.map(|haze| match haze {
+            Haze::Map(map, (x, y)) => Haze::Map(map, (x, y + top as u32)),
+            Haze::Read(plane, done) => Haze::Read(&plane[top * width..], done),
+        })
+    };
     // So is its colour noise, which colour noise reduction adapts to. It is
     // judged at this size (`here`) and for the photograph (`photo`), and the
     // two follow from the photograph's own noise by the same rule at every
@@ -747,7 +773,7 @@ fn apply_in_strips(
             detail,
             &plan,
             weights,
-            airlight,
+            airlight.zip(haze_from(0)),
             noise,
         );
         image.as_mut().copy_from_slice(&processed);
@@ -773,7 +799,7 @@ fn apply_in_strips(
             detail,
             &plan,
             weights,
-            airlight,
+            airlight.zip(haze_from(top)),
             noise,
         );
         drop(region);
@@ -802,7 +828,7 @@ fn process(
     detail: &Detail,
     plan: &Plan,
     weights: [f32; 3],
-    airlight: Option<[f32; 3]>,
+    haze: Option<([f32; 3], Haze)>,
     noise: Option<(f32, f32)>,
 ) -> Vec<f32> {
     let pixels = width * height;
@@ -840,21 +866,12 @@ fn process(
     // Dehaze first: it changes colour as well as brightness, and every later
     // stage should act on the clearer image.
     let dehazed;
-    let rgba = match (plan.dehaze, airlight) {
-        (Some((min_radius, guide_radius)), Some(a)) => {
-            dehazed = dehaze(
-                rgba,
-                width,
-                height,
-                detail.dehaze / 100.,
-                a,
-                min_radius,
-                guide_radius,
-                weights,
-            );
+    let rgba = match haze {
+        Some((a, haze)) => {
+            dehazed = dehaze(rgba, width, detail.dehaze / 100., a, haze, weights);
             &dehazed[..]
         }
-        _ => rgba,
+        None => rgba,
     };
     let luminance: Vec<f32> = (0..pixels)
         .into_par_iter()
@@ -1152,47 +1169,175 @@ pub(crate) fn airlight_of(pixels: usize, at: impl Fn(usize) -> [f32; 3]) -> [f32
     sum.map(|v| ((v / n.max(1.0)) as f32).max(0.05))
 }
 
+/// The size haze is read at, as a share of the full-size photograph's. The
+/// dark channel is a minimum, so at full size it finds the noise and the
+/// finest texture instead of the haze, and a Dehaze read there was a third
+/// as strong as the same one on a preview. This and the windows below give
+/// the strength fitted to Lightroom on 3000-pixel renders.
+const HAZE_SCALE: f32 = 0.2;
+/// The dark channel's window and the guided filter's, in full-size pixels.
+const HAZE_RADII: [f32; 2] = [25., 30.];
+
+/// How hazy each part of a picture is: how bright its darkest channel is
+/// locally, against the haze colour (He, Sun and Tang's dark channel), made
+/// to follow the picture's edges with a guided filter. Read once from the
+/// whole picture made small, and applied through each pixel's own
+/// brightness, so a preview, a zoomed part and an export all find the same.
+pub struct HazeMap {
+    width: usize,
+    height: usize,
+    /// Haze = `line[0]` x the pixel's brightness + `line[1]`.
+    line: Vec<[f32; 2]>,
+    /// The map's pixels per pixel of the picture, each way.
+    step: [f32; 2],
+    airlight: [f32; 3],
+    weights: [f32; 3],
+}
+
+impl HazeMap {
+    /// Of a picture `size` big, `scale` times full size, read through `at`.
+    pub fn of(
+        size: (u32, u32),
+        scale: f32,
+        airlight: [f32; 3],
+        weights: [f32; 3],
+        at: impl Fn(usize) -> [f32; 3] + Sync,
+    ) -> Self {
+        let by = (HAZE_SCALE / scale).min(1.);
+        let (width, height) = (size.0 as usize, size.1 as usize);
+        let small = |n: usize| ((n as f32 * by).round() as usize).clamp(1, n);
+        let (w, h) = (small(width), small(height));
+        let picture = shrink((width, height), (w, h), at);
+        let dark: Vec<f32> = picture.iter().map(|p| darkest(p, airlight)).collect();
+        let guide: Vec<f32> = picture.iter().map(|p| brightness(p, weights).0).collect();
+        let [reach, radius] = HAZE_RADII.map(|r| ((r * scale * by).round() as usize).max(1));
+        let dark = min_filter(&dark, w, h, reach);
+        let (slope, offset) = guided_line(&guide, &dark, w, h, radius, 1e-3);
+        Self {
+            width: w,
+            height: h,
+            line: slope.into_iter().zip(offset).map(|(a, b)| [a, b]).collect(),
+            step: [w as f32 / width as f32, h as f32 / height as f32],
+            airlight,
+            weights,
+        }
+    }
+
+    /// The haze of each pixel of an image starting at `from` in the picture.
+    pub fn read(&self, rgba: &[f32], width: usize, from: (u32, u32)) -> Vec<f32> {
+        let mut out = vec![0f32; rgba.len() / 4];
+        let taps = |n: usize, from: u32, step: f32, last: usize| -> Vec<(usize, usize, f32)> {
+            (0..n)
+                .map(|i| {
+                    let at = ((i as f32 + from as f32 + 0.5) * step - 0.5).clamp(0., last as f32);
+                    let low = at as usize;
+                    (low, (low + 1).min(last), at - low as f32)
+                })
+                .collect()
+        };
+        let columns = taps(width, from.0, self.step[0], self.width - 1);
+        let rows = taps(out.len() / width, from.1, self.step[1], self.height - 1);
+        out.par_chunks_mut(width)
+            .zip(rgba.par_chunks(width * 4))
+            .zip(rows.par_iter())
+            .for_each(|((out, row), &(y0, y1, fy))| {
+                let (above, below) = (&self.line[y0 * self.width..], &self.line[y1 * self.width..]);
+                for ((out, p), &(x0, x1, fx)) in out.iter_mut().zip(row.chunks(4)).zip(&columns) {
+                    let mix = |c: usize| {
+                        let top = above[x0][c] + (above[x1][c] - above[x0][c]) * fx;
+                        let bottom = below[x0][c] + (below[x1][c] - below[x0][c]) * fx;
+                        top + (bottom - top) * fy
+                    };
+                    let haze = mix(0) * brightness(&p[..3], self.weights).0 + mix(1);
+                    *out = haze.min(darkest(&p[..3], self.airlight)).clamp(0., 1.);
+                }
+            });
+        out
+    }
+}
+
+/// A pixel's darkest channel against the haze colour: the most haze there
+/// can be in it.
+fn darkest(p: &[f32], airlight: [f32; 3]) -> f32 {
+    (0..3)
+        .map(|c| p[c].max(0.) / airlight[c])
+        .fold(f32::MAX, f32::min)
+}
+
+/// A picture made smaller by averaging what each new pixel covers.
+fn shrink(
+    from: (usize, usize),
+    to: (usize, usize),
+    at: impl Fn(usize) -> [f32; 3] + Sync,
+) -> Vec<[f32; 3]> {
+    // Each new pixel's old ones, with the share of it each covers.
+    let covers = |from: usize, to: usize| -> Vec<Vec<(usize, f32)>> {
+        let step = from as f64 / to as f64;
+        (0..to)
+            .map(|i| {
+                let (a, b) = (i as f64 * step, (i + 1) as f64 * step);
+                (a as usize..(b.ceil() as usize).min(from))
+                    .map(|j| {
+                        let part = b.min((j + 1) as f64) - a.max(j as f64);
+                        (j, (part / step) as f32)
+                    })
+                    .filter(|(_, part)| *part > 1e-6)
+                    .collect()
+            })
+            .collect()
+    };
+    let (columns, rows) = (covers(from.0, to.0), covers(from.1, to.1));
+    rows.par_iter()
+        .flat_map_iter(|rows| {
+            let mut line = vec![[0f32; 3]; to.0];
+            for &(y, share) in rows {
+                for (out, columns) in line.iter_mut().zip(&columns) {
+                    for &(x, part) in columns {
+                        let p = at(y * from.0 + x);
+                        for c in 0..3 {
+                            out[c] += p[c].max(0.) * part * share;
+                        }
+                    }
+                }
+            }
+            line
+        })
+        .collect()
+}
+
 /// Dark-channel dehazing (He, Sun and Tang): the haze model is
 /// `I = J·t + A·(1 − t)`, so with the airlight `A` known and the transmission
-/// `t` estimated from how bright the darkest channel is locally, the clear
-/// scene `J` can be solved for. The transmission map is refined with a
-/// guided filter so it follows the photograph's edges instead of the blocks
-/// of the minimum filter. Only removes haze: adding it (negative Dehaze) is
-/// the grading pass's veil (`haze_veil` in the shader), as Lightroom's is.
-#[allow(clippy::too_many_arguments)]
+/// `t` from how hazy each part is (`HazeMap`), the clear scene `J` can be
+/// solved for. Only removes haze: adding it (negative Dehaze) is the grading
+/// pass's veil (`haze_veil` in the shader), as Lightroom's is.
+///
+/// No pixel is taken to hold more haze than its own darkest channel: beside
+/// a bright sky the map runs a little over the edge, and taking that much
+/// off a dark roof left it black.
 fn dehaze(
     rgba: &[f32],
     width: usize,
-    height: usize,
     amount: f32,
     a: [f32; 3],
-    min_radius: usize,
-    guide_radius: usize,
+    haze: Haze,
     weights: [f32; 3],
 ) -> Vec<f32> {
-    let pixels = width * height;
+    let taken = |amount: f32, haze: f32| (1. - 0.95 * amount.min(1.) * haze).clamp(0.1, 1.);
+    let read;
+    let (haze, before) = match haze {
+        Haze::Map(map, from) => {
+            debug_assert_eq!(map.weights, weights);
+            read = map.read(rgba, width, from);
+            (&read[..], 0.)
+        }
+        Haze::Read(plane, before) => (plane, before),
+    };
     let mut out = rgba.to_vec();
-    let dark_min: Vec<f32> = (0..pixels)
-        .into_par_iter()
-        .map(|i| {
-            let p = &rgba[i * 4..i * 4 + 3];
-            (0..3)
-                .map(|c| p[c].max(0.0) / a[c])
-                .fold(f32::MAX, f32::min)
-        })
-        .collect();
-    let dark = min_filter(&dark_min, width, height, min_radius);
-    let omega = 0.95 * amount.min(1.0);
-    let raw: Vec<f32> = dark.par_iter().map(|d| 1.0 - omega * d).collect();
-    let guide: Vec<f32> = (0..pixels)
-        .into_par_iter()
-        .map(|i| brightness(&rgba[i * 4..i * 4 + 3], weights).0)
-        .collect();
-    let transmission = guided(&guide, &raw, width, height, guide_radius, 1e-3);
     out.par_chunks_mut(4)
-        .zip(transmission.par_iter())
-        .for_each(|(p, t)| {
-            let t = t.clamp(0.1, 1.0);
+        .zip(haze.par_iter())
+        .for_each(|(p, haze)| {
+            let haze = haze.min(darkest(&p[..3], a));
+            let t = taken(before + amount, haze) / taken(before, haze);
             for c in 0..3 {
                 p[c] = (p[c] - a[c]) / t + a[c];
             }
@@ -1245,6 +1390,23 @@ fn min_rows(plane: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
 /// He, Sun and Tang's guided filter: smooths `input` while keeping the edges
 /// that `guide` has. Reaches twice `radius`.
 fn guided(guide: &[f32], input: &[f32], w: usize, h: usize, radius: usize, eps: f32) -> Vec<f32> {
+    let (a, b) = guided_line(guide, input, w, h, radius, eps);
+    (0..w * h)
+        .into_par_iter()
+        .map(|k| a[k] * guide[k] + b[k])
+        .collect()
+}
+
+/// The guided filter before its last step: each pixel's result is the first
+/// times the guide, plus the second.
+fn guided_line(
+    guide: &[f32],
+    input: &[f32],
+    w: usize,
+    h: usize,
+    radius: usize,
+    eps: f32,
+) -> (Vec<f32>, Vec<f32>) {
     let product: Vec<f32> = guide
         .par_iter()
         .zip(input.par_iter())
@@ -1266,12 +1428,7 @@ fn guided(guide: &[f32], input: &[f32], w: usize, h: usize, radius: usize, eps: 
         .into_par_iter()
         .map(|k| mean_i[k] - a[k] * mean_g[k])
         .collect();
-    let mean_a = box_mean(&a, w, h, radius);
-    let mean_b = box_mean(&b, w, h, radius);
-    (0..w * h)
-        .into_par_iter()
-        .map(|k| mean_a[k] * guide[k] + mean_b[k])
-        .collect()
+    (box_mean(&a, w, h, radius), box_mean(&b, w, h, radius))
 }
 
 /// Opponent colour in cube-root light (roughly as Lab sees it, so shadow
@@ -1932,7 +2089,7 @@ mod tests {
             1.0,
             Whole {
                 noise: Some(0.0),
-                airlight: None,
+                ..Whole::default()
             },
         );
         assert!(
@@ -2057,6 +2214,48 @@ mod tests {
             error(&hazier) > error(&hazy),
             "negative dehaze did not add haze"
         );
+    }
+
+    /// Haze is read from the picture made small, so noise and the size it is
+    /// rendered at do not decide how strong Dehaze is, and a dark roof
+    /// against a bright sky is never left black.
+    #[test]
+    fn dehaze_is_as_strong_at_every_size_and_leaves_no_black_edges() {
+        let luminance = |p: &image::Rgba<f32>| (0..3).map(|c| SRGB_Y[c] * p[c]).sum::<f32>();
+        let full = image(1200, 900, |x, y| {
+            let grain = 1. + 0.5 * noise(x, y);
+            // A bright sky, a dark roof, and a hazy wall.
+            let v = if y < 300 {
+                0.9
+            } else if x < 600 {
+                0.06
+            } else {
+                0.35
+            };
+            [v * grain, v * 0.97 * grain, v * 1.05 * grain]
+        });
+        let small = image::imageops::resize(&full, 300, 225, image::imageops::FilterType::Triangle);
+        let detail = Detail {
+            dehaze: 60.,
+            ..Detail::default()
+        };
+        let mean = |img: &image::Rgba32FImage, of: [u32; 4]| {
+            let k = img.width() / 300;
+            let [x, y, w, h] = of.map(|v| v * k);
+            let part = image::imageops::crop_imm(img, x, y, w, h).to_image();
+            part.pixels().map(luminance).sum::<f32>() / (w * h) as f32
+        };
+        let wall = [200, 120, 80, 80];
+        let kept = [(full, 1.0), (small, 0.25)].map(|(before, scale)| {
+            let mut after = before.clone();
+            apply(&mut after, &detail, SRGB_Y, scale, Whole::default());
+            for (a, b) in after.pixels().zip(before.pixels()) {
+                assert!(luminance(a) > 0.2 * luminance(b), "{b:?} became {a:?}");
+            }
+            mean(&after, wall) / mean(&before, wall)
+        });
+        assert!(kept[0] < 0.95, "dehaze did nothing: {kept:?}");
+        assert!((kept[0] - kept[1]).abs() < 0.03, "by size: {kept:?}");
     }
 
     /// The tiling contract: a strip boundary must never change a pixel.

@@ -5,6 +5,7 @@ import { adjustmentsUnsaved, rememberSavedAdjustments, useEditorStore } from '..
 import { useUIStore } from '../store/useUIStore';
 import { useSettingsStore } from '../store/useSettingsStore';
 import { useLibraryStore } from '../store/useLibraryStore';
+import { applyToPhotos } from '../utils/applyToPhotos';
 import { Adjustments, COPYABLE_ADJUSTMENT_KEYS, changedV3, v3ForPaste, withLutReading } from '../utils/adjustments';
 import { Invokes, Panel } from '../components/ui/AppProperties';
 import { debouncedSave } from './useEditorActions';
@@ -698,11 +699,7 @@ export function useImageProcessing(
             if (v3) (delta as Record<string, unknown>).v3 = v3;
             if (Object.keys(delta).length > 0) {
               otherPaths.forEach((p) => globalImageCache.delete(p));
-              invoke(Invokes.ApplyAdjustmentsToPaths, {
-                paths: otherPaths,
-                adjustments: delta,
-                sourcePath: selectedImage.path,
-              }).catch((err) => {
+              applyToPhotos(otherPaths, delta, selectedImage.path).catch((err) => {
                 console.error('Failed to apply adjustments to multi-selection:', err);
               });
             }

@@ -156,9 +156,48 @@ fn distance_to(seed: &[bool], w: usize, h: usize, edge_is_seed: bool) -> Vec<f32
     d
 }
 
-fn px(image: &RgbaImage, x: i32, y: i32) -> [f32; 3] {
-    let p = image.get_pixel(x as u32, y as u32);
-    [p[0] as f32, p[1] as f32, p[2] as f32]
+/// A picture as repairs read and write it: codes of 0..255 whatever they
+/// are stored in. A RAW is repaired in sixteen bits ([`Deep`]): scaled so
+/// that its brightest light fits, its shadows have only a handful of
+/// eight-bit codes, and a repair made in those showed as coloured bands.
+pub trait Picture: Sync {
+    fn size(&self) -> (u32, u32);
+    fn code(&self, x: u32, y: u32) -> [f32; 3];
+    fn set_code(&mut self, x: u32, y: u32, code: [f32; 3]);
+}
+
+pub type Deep = image::ImageBuffer<image::Rgb<u16>, Vec<u16>>;
+
+impl Picture for RgbaImage {
+    fn size(&self) -> (u32, u32) {
+        self.dimensions()
+    }
+    fn code(&self, x: u32, y: u32) -> [f32; 3] {
+        let p = self.get_pixel(x, y);
+        [p[0] as f32, p[1] as f32, p[2] as f32]
+    }
+    fn set_code(&mut self, x: u32, y: u32, code: [f32; 3]) {
+        let p = self.get_pixel_mut(x, y);
+        for c in 0..3 {
+            p[c] = code[c].clamp(0., 255.).round() as u8;
+        }
+    }
+}
+
+impl Picture for Deep {
+    fn size(&self) -> (u32, u32) {
+        self.dimensions()
+    }
+    fn code(&self, x: u32, y: u32) -> [f32; 3] {
+        self.get_pixel(x, y).0.map(|v| v as f32 / 257.)
+    }
+    fn set_code(&mut self, x: u32, y: u32, code: [f32; 3]) {
+        self.get_pixel_mut(x, y).0 = code.map(|v| (v.clamp(0., 255.) * 257.).round() as u16);
+    }
+}
+
+fn px(image: &impl Picture, x: i32, y: i32) -> [f32; 3] {
+    image.code(x as u32, y as u32)
 }
 
 /// Where a spot's matching samples sit, relative to nothing: image pixels.
@@ -225,12 +264,13 @@ fn dev(p: [f32; 3], m: [f32; 3]) -> f32 {
 /// one are not compared. Candidates near a turned-down source (`avoid`) are
 /// skipped; when nothing else fits, the best source is given again.
 pub fn find_source(
-    image: &RgbaImage,
+    image: &impl Picture,
     spot: &Spot,
     occupied: Option<&GrayImage>,
     avoid: &[(i32, i32)],
 ) -> (i32, i32) {
-    let (iw, ih) = (image.width() as i32, image.height() as i32);
+    let (iw, ih) = image.size();
+    let (iw, ih) = (iw as i32, ih as i32);
     let r = spot.inner_radius();
     let band = spot.band();
     let stride = ((r / 6.0).round() as i32).max(1);
@@ -403,12 +443,13 @@ fn weighted_blur(v: &[f32], wt: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f
 /// left out (a source beside the very object being removed would otherwise
 /// tint the repair with it).
 pub fn heal_in_place(
-    image: &mut RgbaImage,
+    image: &mut impl Picture,
     spot: &Spot,
     offset: (i32, i32),
     occupied: Option<&GrayImage>,
 ) {
-    let (iw, ih) = (image.width() as i32, image.height() as i32);
+    let (iw, ih) = image.size();
+    let (iw, ih) = (iw as i32, ih as i32);
     let band = spot.band();
     let pad = band + 2;
     let x0 = (spot.x0 - pad).max(0);
@@ -506,11 +547,9 @@ pub fn heal_in_place(
             if a <= 0.0 {
                 continue;
             }
-            let p = image.get_pixel_mut((x0 + x as i32) as u32, (y0 + y as i32) as u32);
-            for c in 0..3 {
-                let v = src[i][c] + corr[c][i];
-                p[c] = (tgt[i][c] * (1.0 - a) + v * a).clamp(0.0, 255.0).round() as u8;
-            }
+            let healed =
+                std::array::from_fn(|c| tgt[i][c] * (1.0 - a) + (src[i][c] + corr[c][i]) * a);
+            image.set_code((x0 + x as i32) as u32, (y0 + y as i32) as u32, healed);
         }
     }
 }
@@ -529,22 +568,19 @@ pub fn heal_in_place(
 /// candidate near one of `avoid` is taken. When nothing else fits, the best
 /// source is given again.
 pub fn legacy_find_source(
-    image: &RgbaImage,
+    image: &impl Picture,
     mask: &GrayImage,
     bounds: (u32, u32, u32, u32),
     avoid: &[(i32, i32)],
 ) -> (i32, i32) {
-    let (w, h) = image.dimensions();
+    let (w, h) = image.size();
     let (bx0, by0, bx1, by1) = bounds;
     let bw = (bx1 - bx0 + 1) as i32;
     let bh = (by1 - by0 + 1) as i32;
     let size = bw.max(bh).max(8);
     let luma = |x: i32, y: i32| -> f32 {
-        let p = image.get_pixel(
-            x.clamp(0, w as i32 - 1) as u32,
-            y.clamp(0, h as i32 - 1) as u32,
-        );
-        0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32
+        let p = px(image, x.clamp(0, w as i32 - 1), y.clamp(0, h as i32 - 1));
+        0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
     };
 
     // Sample the clean photo in a band around the spot. These are the pixels

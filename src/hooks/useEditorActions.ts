@@ -22,7 +22,8 @@ import {
 import { Invokes } from '../components/ui/AppProperties';
 import { globalImageCache } from '../utils/ImageLRUCache';
 import { syncFillAdjustmentMasks } from '../utils/fillAdjustmentMasks';
-import { carryShapes, carryThroughWarp, turnPhoto } from '../utils/orientation';
+import { applyToPhotos } from '../utils/applyToPhotos';
+import { carryCrop, carryShapes, carryThroughWarp, isTurned, turnPhoto, warpOf } from '../utils/orientation';
 
 /** Records an undo step once changes settle. A slider held still is not settled: one drag is one step, recorded when it is let go. */
 export const debouncedSetHistory = debounce((newAdj: Adjustments) => {
@@ -284,46 +285,48 @@ export function useEditorActions() {
         selectedImage && realPath(selectedImage.path) !== realPath(copiedFromPath)
           ? (['crop', 'masks'] as const).filter((k) => k in adjustmentsToApply)
           : [];
+      const isOpen = () => useEditorStore.getState().selectedImage?.path === selectedImage?.path;
+      let moved = Promise.resolve();
       if (selectedImage && pathsToUpdate.includes(selectedImage.path)) {
         const appliedHere: Partial<Adjustments> = { ...adjustmentsToApply };
         fitted.forEach((k) => delete appliedHere[k]);
         const rest = () =>
-          setAdjustments((prev) => ({
-            ...prev,
-            ...appliedHere,
-            ...(v3 ? { v3: mergePastedV3(prev.v3, v3) } : {}),
-          }));
+          setAdjustments((prev) => {
+            const next = {
+              ...prev,
+              ...appliedHere,
+              ...(v3 ? { v3: mergePastedV3(prev.v3, v3) } : {}),
+            };
+            // A pasted turn takes this photo's own crop along.
+            return !('crop' in adjustmentsToApply) && isTurned(prev, next)
+              ? carryCrop(prev, next, selectedImage)
+              : next;
+          });
         // This photo's own masks stay on their subjects through a pasted
         // Transform or lens correction.
-        const warp = Object.fromEntries(
-          Object.entries(appliedHere).filter(([k]) => /^(transform|lens)[A-Z]/.test(k)),
-        ) as Partial<Adjustments>;
+        const warp = warpOf(appliedHere);
         if ('masks' in appliedHere || !Object.keys(warp).length) rest();
         else
-          void applyWarp(warp).then(() => {
-            if (useEditorStore.getState().selectedImage?.path === selectedImage.path) rest();
+          moved = applyWarp(warp).then(() => {
+            if (isOpen()) rest();
           });
       }
 
-      invoke(Invokes.ApplyAdjustmentsToPaths, {
-        paths: pathsToUpdate,
-        adjustments: adjustmentsToApply,
-        sourcePath: copiedFromPath,
-      })
-        .then(() => {
-          if (selectedImage && pathsToUpdate.includes(selectedImage.path)) {
-            invoke('load_metadata', { path: selectedImage.path }).then((meta: any) => {
-              if (meta.adjustments) {
-                setAdjustments((prev: any) => ({
-                  ...prev,
-                  lensMaker: meta.adjustments.lensMaker,
-                  lensModel: meta.adjustments.lensModel,
-                  lensDistortionParams: meta.adjustments.lensDistortionParams,
-                  ...Object.fromEntries(fitted.map((k) => [k, meta.adjustments[k] ?? INITIAL_ADJUSTMENTS[k]])),
-                }));
-              }
-            });
-          }
+      applyToPhotos(pathsToUpdate, adjustmentsToApply, copiedFromPath, selectedImage?.path)
+        .then(async () => {
+          if (!selectedImage || !pathsToUpdate.includes(selectedImage.path)) return;
+          const meta: any = await invoke(Invokes.LoadMetadata, { path: selectedImage.path });
+          await moved;
+          if (!meta?.adjustments || !isOpen()) return;
+          // The lens's own numbers are looked up as the paste is saved, and
+          // it is they that move the picture, and this photo's masks with it.
+          const { lensMaker, lensModel, lensDistortionParams } = meta.adjustments;
+          await applyWarp({ lensMaker, lensModel, lensDistortionParams });
+          if (fitted.length && isOpen())
+            setAdjustments((prev: any) => ({
+              ...prev,
+              ...Object.fromEntries(fitted.map((k) => [k, meta.adjustments[k] ?? INITIAL_ADJUSTMENTS[k]])),
+            }));
         })
         .catch((err) => toast.error(`Failed to paste adjustments: ${err}`));
 

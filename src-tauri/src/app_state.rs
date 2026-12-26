@@ -194,6 +194,8 @@ pub struct SpotRaw {
     pub crop_origin: (u32, u32),
     pub full_mask: image::GrayImage,
     pub is_linear: bool,
+    /// The light a RAW's pixels here are scaled to.
+    pub raw_scales: Option<crate::color_engine::patches::RawScales>,
 }
 
 pub struct AppState {

@@ -1094,6 +1094,7 @@ export default function Editor({ onBackToLibrary, onContextMenu, transformWrappe
         subMasks: blankSentSubMasks(maskDef.subMasks, useEditorStore.getState().patchesSentToBackend),
       };
 
+      const photo = useEditorStore.getState().selectedImage;
       const dataUrl: string = await invoke(Invokes.GenerateMaskOverlay, {
         cropOffset,
         height: Math.round(renderSize.height),
@@ -1101,6 +1102,7 @@ export default function Editor({ onBackToLibrary, onContextMenu, transformWrappe
         scale: renderSize.scale,
         width: Math.round(renderSize.width),
         path: useEditorStore.getState().selectedImage?.path ?? null,
+        photoSize: photo?.width && photo.height ? [photo.width, photo.height] : null,
         jsAdjustments: maskOverlayAdjustments(
           jsAdjustments,
           maskDef.subMasks,

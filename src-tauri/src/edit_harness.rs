@@ -190,6 +190,7 @@ pub fn mask_bitmap(
         (0.0, 0.0),
         warped.as_deref(),
         photo,
+        Some((w, h)),
     )
     .ok_or_else(|| "The mask is hidden or empty".to_string())
 }

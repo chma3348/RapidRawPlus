@@ -69,6 +69,10 @@ function fromSource(o: Partial<Orientation>, photo: Size): Move {
   };
 }
 
+/** Whether a photo is turned or mirrored in the one and not in the other. */
+export const isTurned = (a: Partial<Orientation>, b: Partial<Orientation>) =>
+  steps(a) !== steps(b) || !!a.flipHorizontal !== !!b.flipHorizontal || !!a.flipVertical !== !!b.flipVertical;
+
 const isPoint = (p: any): p is Point => typeof p?.x === 'number' && typeof p?.y === 'number';
 
 /** Moves a distance measured from a point of the photo. */
@@ -185,7 +189,7 @@ export function carryShapes(prev: Adjustments, next: Adjustments, photo: Size | 
 
 /** The crop, on the same part of the photo in its new orientation. Only for
  *  turns and flips: they leave its sides upright. */
-function carryCrop(prev: Adjustments, next: Adjustments, photo: Size | null | undefined): Adjustments {
+export function carryCrop(prev: Adjustments, next: Adjustments, photo: Size | null | undefined): Adjustments {
   const crop = prev.crop;
   if (!crop || !photo?.width || !photo?.height) return next;
   const centre = fromSource(
@@ -314,5 +318,5 @@ export async function carryThroughWarp(
 }
 
 /** The settings that warp the photo. */
-const warpOf = (a: Adjustments) =>
+export const warpOf = (a: Partial<Adjustments>): Partial<Adjustments> =>
   Object.fromEntries(Object.entries(a).filter(([key]) => /^(transform|lens)[A-Z]/.test(key)));

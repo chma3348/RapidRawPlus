@@ -279,6 +279,9 @@ impl Weigh for NeighbourhoodCache {
     }
 }
 
+/// A prepared picture, the haze colour its map was read against, and the map.
+type KeptHaze = (Weak<HalfImage>, [f32; 3], Arc<super::detail::HazeMap>);
+
 #[derive(Default)]
 pub struct V3Caches {
     source: Mutex<Sources>,
@@ -304,6 +307,8 @@ pub struct V3Caches {
     tones: Mutex<Option<(std::sync::Weak<HalfImage>, super::plan::PhotoTones)>>,
     /// The whole photo's light (`PhotoLight`), measured once per photo.
     light: Mutex<Option<(Weak<DecodedFrame>, PhotoLight)>>,
+    /// How hazy each part of the prepared picture shown is (`haze_map`).
+    haze: Mutex<Option<KeptHaze>>,
     /// The RAW last developed for the editor, and through which profile:
     /// what its patches must be made from.
     shown: Mutex<Option<(PathBuf, super::camera_profile::ProfileId)>>,
@@ -1262,6 +1267,7 @@ fn mask_bitmap(
     sampled: Option<&Arc<DynamicImage>>,
     picture: (&str, u64, u64, Option<u64>),
     photo: crate::mask_generation::Orientation,
+    photo_size: (u32, u32),
 ) -> Result<Arc<image::GrayImage>> {
     use std::hash::{Hash, Hasher};
     let mut shape = serde_json::to_value(mask)?;
@@ -1294,6 +1300,7 @@ fn mask_bitmap(
             offset,
             sampled.map(|s| s.as_ref()),
             photo,
+            Some(photo_size),
         )
         .context("Could not generate v3 mask")?,
     );
@@ -1325,6 +1332,7 @@ fn spatial(
     window: Option<Window>,
     scale: f32,
     whole_airlight: Option<[f32; 3]>,
+    haze: Option<&super::detail::HazeMap>,
 ) -> Result<Arc<DynamicImage>> {
     use std::hash::{Hash, Hasher};
     let effects = &controls.effects;
@@ -1375,6 +1383,10 @@ fn spatial(
     let whole = super::detail::Whole {
         noise,
         airlight: whole_airlight,
+        haze: haze.map(|map| {
+            let (x, y) = held.map_or((0, 0), |r| (r.0, r.1));
+            super::detail::Haze::Map(map, (x, y))
+        }),
     };
     let mut pixels = image.to_rgba32f();
     drop(image);
@@ -1670,6 +1682,35 @@ fn photo_light(caches: &V3Caches, source: &Arc<DecodedFrame>) -> PhotoLight {
         *cache = Some((Arc::downgrade(source), light));
     }
     light
+}
+
+/// How hazy each part of a prepared picture is, kept until another picture
+/// is shown: it does not depend on the slider.
+fn haze_map(
+    caches: &V3Caches,
+    picture: &Arc<HalfImage>,
+    scale: f32,
+    airlight: [f32; 3],
+    weights: [f32; 3],
+) -> Arc<super::detail::HazeMap> {
+    if let Ok(cache) = caches.haze.lock()
+        && let Some((of, light, map)) = cache.as_ref()
+        && std::ptr::eq(of.as_ptr(), Arc::as_ptr(picture))
+        && *light == airlight
+    {
+        return map.clone();
+    }
+    let map = Arc::new(super::detail::HazeMap::of(
+        (picture.width, picture.height),
+        scale,
+        airlight,
+        weights,
+        |i| std::array::from_fn(|c| picture.data[i * 4 + c].to_f32()),
+    ));
+    if let Ok(mut cache) = caches.haze.lock() {
+        *cache = Some((Arc::downgrade(picture), airlight, map.clone()));
+    }
+    map
 }
 
 /// The picture as the means of square blocks, about `side` along its longer
@@ -2172,32 +2213,44 @@ fn sampling_image(
         return Ok(found);
     }
     // Neutral: the same engine, the same transforms, no controls.
-    // The sampling render goes through the same prepared-image cache as the
-    // preview. Put the preview's entry back afterwards, or the next slider
-    // move pays to rebuild it from the full-resolution source.
-    let preview = caches
-        .prepared
-        .lock()
-        .ok()
-        .map(|mut c| std::mem::take(&mut *c));
+    // The sampling render goes through the same caches as the preview. Put
+    // the preview's entries back afterwards, or the next slider move pays to
+    // rebuild them from the full-resolution source.
+    fn set_aside<T: Default>(cache: &Mutex<T>) -> Option<T> {
+        cache.lock().ok().map(|mut c| std::mem::take(&mut *c))
+    }
+    let preview = (
+        set_aside(&caches.prepared),
+        set_aside(&caches.detail),
+        set_aside(&caches.neighbourhood),
+    );
     // Masks sample colours in sRGB, whatever the output space.
     let neutral = sampling_edits(edits);
-    let frame = render(
-        context,
-        state,
-        caches,
-        quality,
-        path,
-        &neutral,
-        None,
-        false,
-        OutputSpace::Srgb,
-        Area::Whole,
-    );
-    if let (Some(entries), Ok(mut cache)) = (preview, caches.prepared.lock()) {
-        *cache = entries;
+    let part = |i| {
+        render(
+            context,
+            state,
+            caches,
+            quality,
+            path,
+            &neutral,
+            None,
+            false,
+            OutputSpace::Srgb,
+            Area::Band(i),
+        )
+    };
+    let made = in_bands(caches, part, |frame| frame.preview_rgba8().into_raw())
+        .map(|(whole, frame)| whole.unwrap_or_else(|| frame.preview_rgba8()));
+    fn put_back<T>(cache: &Mutex<T>, entries: Option<T>) {
+        if let (Some(entries), Ok(mut cache)) = (entries, cache.lock()) {
+            *cache = entries;
+        }
     }
-    let image = Arc::new(DynamicImage::ImageRgba8(frame?.preview_rgba8()));
+    put_back(&caches.prepared, preview.0);
+    put_back(&caches.detail, preview.1);
+    put_back(&caches.neighbourhood, preview.2);
+    let image = Arc::new(DynamicImage::ImageRgba8(made?));
     if let Ok(mut cache) = caches.sampling.lock() {
         *cache = Some((key, image.clone()));
     }
@@ -2304,14 +2357,36 @@ pub fn render_for_export(
             Area::Band(i),
         )
     };
-    // A large picture is rendered in bands: each is exactly that part of the
-    // whole, and only one band's stages are in memory at a time.
+    let (whole, mut frame) = in_bands(&caches, part, |frame| frame.encoded_srgb.as_raw().clone())?;
+    if let Some(whole) = whole {
+        frame.encoded_srgb = whole;
+        frame.region = None;
+    }
+    Ok(frame)
+}
+
+/// A large picture rendered in bands (`part`): each is exactly that part of
+/// the whole, and only one band's stages are in memory at a time. Gives the
+/// whole, as `take` reads each band, and the last band's frame; or no whole
+/// when the picture was rendered in one, which that frame then is.
+#[allow(clippy::type_complexity)]
+fn in_bands<T: image::Primitive>(
+    caches: &V3Caches,
+    part: impl Fn(u32) -> Result<RenderedFrame>,
+    take: impl Fn(&RenderedFrame) -> Vec<T>,
+) -> Result<(
+    Option<image::ImageBuffer<image::Rgba<T>, Vec<T>>>,
+    RenderedFrame,
+)>
+where
+    image::Rgba<T>: image::Pixel<Subpixel = T>,
+{
     let mut frame = part(0)?;
     let Some((_, canvas)) = frame.region else {
-        return Ok(frame);
+        return Ok((None, frame));
     };
     let row = canvas.0 as usize * 4;
-    let mut whole = image::Rgba32FImage::new(canvas.0, canvas.1);
+    let mut whole = image::ImageBuffer::new(canvas.0, canvas.1);
     for i in 0..export_bands(canvas) {
         if i > 0 {
             // The last band's neighbourhood is no use to this one.
@@ -2320,16 +2395,13 @@ pub fn render_for_export(
             }
             frame = part(i)?;
         }
-        // Rendered whole after all: that is the export.
+        // Rendered whole after all.
         let Some(((_, y, _, h), _)) = frame.region else {
-            return Ok(frame);
+            return Ok((None, frame));
         };
-        whole.as_mut()[y as usize * row..(y + h) as usize * row]
-            .copy_from_slice(frame.encoded_srgb.as_raw());
+        whole.as_mut()[y as usize * row..(y + h) as usize * row].copy_from_slice(&take(&frame));
     }
-    frame.encoded_srgb = whole;
-    frame.region = None;
-    Ok(frame)
+    Ok((Some(whole), frame))
 }
 
 /// When the last render started or ended, in milliseconds since the first.
@@ -2777,6 +2849,27 @@ fn render(
         hasher.finish()
     };
     let unedited = image.clone();
+    let own_luminance = spaces::rgb_to_xyz(source.color.primaries)
+        .row(1)
+        .as_vec3()
+        .to_array();
+    // How hazy each part of the picture is, for Dehaze anywhere in the edit.
+    let removes_haze = controls.detail.dehaze > 0. || {
+        let mut any = false;
+        for m in active.iter().filter(|m| m.is_steady()) {
+            any |= controls_for(&m.adjustments, true)?.detail.dehaze > 0.;
+        }
+        any
+    };
+    let haze_map = removes_haze.then(|| {
+        haze_map(
+            caches,
+            &stored,
+            scale,
+            whole_airlight.unwrap_or_else(|| stored.airlight()),
+            own_luminance,
+        )
+    });
     // What the spatial stages are made from when not cached: the part of
     // the picture they ask for (`part_to_make`), or the whole.
     let kept = |part: Option<super::renderer::Rect>| match part {
@@ -2823,6 +2916,7 @@ fn render(
             window,
             scale,
             whole_airlight,
+            haze_map.as_deref(),
         )?
     };
     if window.is_some_and(|w| w.band) {
@@ -2943,8 +3037,10 @@ fn render(
         transfer: Transfer::Linear,
         reference: source.color.reference,
     };
-    let [working_luminance, own_luminance] = [Primaries::DavinciWideGamut, source.color.primaries]
-        .map(|p| super::spaces::rgb_to_xyz(p).row(1).as_vec3().to_array());
+    let working_luminance = spaces::rgb_to_xyz(Primaries::DavinciWideGamut)
+        .row(1)
+        .as_vec3()
+        .to_array();
     for mask in active {
         let local = controls_for(&mask.adjustments, true)?;
         // Vignette, grain and the lens effects describe the whole frame; a
@@ -2987,6 +3083,7 @@ fn render(
                 sampled.as_ref().map(|(key, _)| *key),
             ),
             crate::mask_generation::Orientation::of_photo(edits),
+            source.pixels.dimensions(),
         )?;
         let bitmap = match &window {
             Some(w) => Arc::new(
@@ -3027,9 +3124,25 @@ fn render(
                     None => seen,
                 });
             }
+            // The photo's own haze, as the global Dehaze reads it, whatever
+            // the edit has done to the light since.
+            let hazy = haze_map
+                .as_ref()
+                .filter(|_| mask.is_steady() && local.detail.dehaze > 0.)
+                .map(|map| {
+                    let from = window.map_or((0, 0), |w| (w.ext.0, w.ext.1));
+                    map.read(
+                        float_pixels(&unedited).as_raw(),
+                        copy.width() as usize,
+                        from,
+                    )
+                });
             let whole = super::detail::Whole {
                 noise,
                 airlight: haze,
+                haze: hazy.as_ref().map(|plane| {
+                    super::detail::Haze::Read(plane, (controls_dehaze / 100.).clamp(0., 1.))
+                }),
             };
             let luminance = if own {
                 own_luminance
@@ -3873,6 +3986,7 @@ mod audit_tests {
                 None,
                 1.,
                 None,
+                None,
             )
             .unwrap();
             let fresh = spatial(
@@ -3883,6 +3997,7 @@ mod audit_tests {
                 (0, 0, None),
                 None,
                 1.,
+                None,
                 None,
             )
             .unwrap();

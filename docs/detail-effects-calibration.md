@@ -73,6 +73,15 @@ built as those (`dehaze_table.rs`, fitted by `tools/fit_dehaze.py`; applied in
 dark-channel haze removal, plus two contrast bands (sigma 16 and 200) and a
 tone/colour curve fitted to Lightroom's.
 
+How hazy each part is (`HazeMap` in `detail.rs`) is read once, from the whole
+picture at a fifth of full size, and used at every size. Read at the render's
+own size (until 25 December), its dark channel found noise instead of haze at
+full size: Dehaze 60 darkened a portrait by 6.6 levels in the preview and 2.4
+in the export (now 6.6 and 5.8). The map's size and windows were chosen to
+give the strength fitted to Lightroom, which was measured on 3000 px renders.
+A mask's Dehaze reads the same map, and no pixel is taken to hold more haze
+than its own darkest channel, which used to leave black patches on skylines.
+
 | | dL* at L* 10 / 50 / 90 | chroma at L* 50 | detail fine / broad |
 |---|---|---|---|
 | Lightroom -100 | +34.6 / +28.1 / +3.9 | 0.38 | 0.40 / 0.55 |
