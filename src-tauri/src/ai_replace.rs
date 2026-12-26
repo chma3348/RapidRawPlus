@@ -525,6 +525,17 @@ fn apart(a: &[f32], b: &[f32], w: usize, h: usize, soft: f32) -> Vec<f32> {
 /// Brings what was painted to the photograph's tones.
 /// `added` if something new was asked for, which may reach past the selection.
 fn match_tones(photo: &Picture, painted: &mut Picture, hidden: &[f32], added: bool) {
+    match_tones_of(photo, painted, hidden, added, false);
+}
+
+/// `thing` if what stands in the scene has tones of its own to keep.
+fn match_tones_of(
+    photo: &Picture,
+    painted: &mut Picture,
+    hidden: &[f32],
+    added: bool,
+    thing: bool,
+) {
     let (w, h) = (photo.width() as usize, photo.height() as usize);
     let far: Vec<f32> = hidden.iter().map(|d| (*d > 6.) as u8 as f32).collect();
     if far.iter().all(|k| *k == 0.) {
@@ -563,8 +574,23 @@ fn match_tones(photo: &Picture, painted: &mut Picture, hidden: &[f32], added: bo
             tone = carry(&diff, &known, w, h);
         }
     }
-    for (g, t) in painted.iter_mut().zip(tone) {
-        *g = (*g + t).clamp(0., 1.);
+    if thing {
+        // As light changes: what takes a little off bright grass takes next to
+        // nothing off a dark coat before it, which else turns to black metal,
+        // and a sky painted too purple leaves a white sail white.
+        let ground = carry(painted, &known, w, h);
+        for ((g, t), b) in painted.iter_mut().zip(tone).zip(ground) {
+            let share = if *g < b {
+                *g / b.max(0.02)
+            } else {
+                (1. - *g) / (1. - b).max(0.02)
+            };
+            *g = (*g + t * share.clamp(0., 1.)).clamp(0., 1.);
+        }
+    } else {
+        for (g, t) in painted.iter_mut().zip(tone) {
+            *g = (*g + t).clamp(0., 1.);
+        }
     }
     if !added {
         take_out_spill(photo, painted, hidden);
@@ -664,8 +690,11 @@ fn hold_to(photo: Extremes, painted: &mut Picture, cover: &[f32]) {
     // A photo with nothing white in it doesn't say what white is there.
     let white = light(photo.white);
     let top = photo.white.iter().fold(0f32, |m, v| m.max(*v));
+    // Haze lies over it as it does over the rest, in its own colour.
+    let haze = light(photo.black);
+    let lift = (haze.min(0.3) - light(own.black)).max(0.) / haze.max(0.01);
     let map: [(f32, f32); 3] = std::array::from_fn(|c| {
-        let low = own.black[c].max(photo.black[c].min(0.3));
+        let low = own.black[c] + lift * photo.black[c];
         let high = if white > 0.7 && top > 0. {
             own.white[c].min(photo.white[c].max(0.75 * top))
         } else {
@@ -939,6 +968,52 @@ fn to_its_end(
     });
     let grown = imageops::resize(&grown, wide.w, wide.h, imageops::FilterType::Triangle);
     (grown, wide)
+}
+
+/// Leaves out of what is `covered` the ground that was brushed over along with
+/// something: where the photograph already shows what was painted, it stays.
+/// Grass and waves painted anew are of another size than those round them.
+fn give_back(photo: &Picture, painted: &Picture, covered: Vec<bool>) -> Vec<bool> {
+    let (w, h) = (photo.width() as usize, photo.height() as usize);
+    let off: Vec<f32> = (photo.iter().zip(painted.iter()))
+        .map(|(o, g)| o - g)
+        .collect();
+    let least = |of: &[f32]| of[0].abs() + of[1].abs() + of[2].abs();
+    // Something broad, or a wire: that is told from ground by how uneven the
+    // ground is itself.
+    let broad: Vec<f32> = blur(&off, w, h, 3, 3.5).chunks(3).map(least).collect();
+    let fine: Vec<f32> = blur(&off, w, h, 3, 1.2).chunks(3).map(least).collect();
+    let rough = |of: &Picture| {
+        let (a, b) = (blur(of, w, h, 3, 1.2), blur(of, w, h, 3, 6.));
+        let own: Vec<f32> = (a.chunks(3).zip(b.chunks(3)))
+            .map(|(a, b)| least(&[a[0] - b[0], a[1] - b[1], a[2] - b[2]]))
+            .collect();
+        blur(&own, w, h, 1, 8.)
+    };
+    let uneven = rough(painted);
+    let differs = as_mask(w, h, |i| {
+        covered[i] && (broad[i] > 0.09 + uneven[i] * 0.8 || fine[i] > 0.12 + uneven[i] * 4.)
+    });
+    let (labels, found) = mask_components(&differs, 127);
+    let specks: std::collections::HashSet<u32> =
+        found.iter().filter(|c| c.area < 14).map(|c| c.id).collect();
+    let mut other: Vec<bool> = labels
+        .iter()
+        .map(|l| *l > 0 && !specks.contains(l))
+        .collect();
+    let long = w.max(h) as f32;
+    close(&mut other, w, h, long * 0.012);
+    fill_holes(&mut other, w, h);
+    let near = distance(&other, w, h);
+    let kept: Vec<bool> = (near.iter().zip(&covered))
+        .map(|(d, c)| *c && *d <= long * 0.012)
+        .collect();
+    let count = |of: &[bool]| of.iter().filter(|p| **p).count() as f32;
+    log::info!(
+        "[replace] {:.2} of what was painted differs",
+        count(&kept) / count(&covered)
+    );
+    kept
 }
 
 /// Evens out the step in colour along the join of a removal: what is left of
@@ -1656,19 +1731,79 @@ fn in_shadow(light: &[f32], dark: &[f32]) -> bool {
 }
 
 /// Something new in the scene: how far each pixel is of the thing itself,
-/// and how far of its shadow on what was there before.
+/// how far of its shadow on what was there before, and how far of ground
+/// that is painted anew along with it.
 struct Found {
     thing: Vec<f32>,
     shade: Vec<f32>,
+    anew: Vec<f32>,
 }
 
-/// What of `painted` is new. `outline` is asked for the outline of the thing
-/// in a part of it.
+/// How much detail `painted` has round each pixel that `photo` doesn't, or
+/// the other way round. A shadow only darkens what is there, and has none.
+fn new_detail(photo: &[f32], painted: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let ratio: Vec<f32> = photo
+        .iter()
+        .zip(painted)
+        .map(|(o, g)| ((g + 0.05) / (o + 0.05)).ln())
+        .collect();
+    let broad = blur(&ratio, w, h, 3, 5.);
+    let fine: Vec<f32> = ratio
+        .chunks_exact(3)
+        .zip(broad.chunks_exact(3))
+        .map(|(r, b)| (0..3).map(|c| (r[c] - b[c]).abs()).sum::<f32>() / 3.)
+        .collect();
+    blur(&fine, w, h, 1, 4.)
+}
+
+/// How much alike the details of both are round each pixel, from -1 to 1;
+/// 0 where the photograph has none.
+fn same_detail(photo: &[f32], painted: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let fine = |p: &[f32]| -> Vec<f32> {
+        let light: Vec<f32> = p
+            .chunks_exact(3)
+            .map(|p| (p[0] + p[1] + p[2]) / 3.)
+            .collect();
+        let broad = blur(&light, w, h, 1, 5.);
+        light.iter().zip(broad).map(|(l, b)| l - b).collect()
+    };
+    let (o, g) = (fine(photo), fine(painted));
+    let times = |a: &[f32], b: &[f32]| {
+        let all: Vec<f32> = a.iter().zip(b).map(|(a, b)| a * b).collect();
+        blur(&all, w, h, 1, 5.)
+    };
+    let (both, own, other) = (times(&o, &g), times(&o, &o), times(&g, &g));
+    (0..w * h)
+        .map(|i| {
+            if own[i].max(0.).sqrt() < 0.006 {
+                0.
+            } else {
+                both[i] / (own[i] * other[i]).max(1e-10).sqrt()
+            }
+        })
+        .collect()
+}
+
+/// Takes away what is less than twice `r` wide.
+fn open(region: &mut [bool], w: usize, h: usize, r: f32) {
+    let out: Vec<bool> = region.iter().map(|r| !r).collect();
+    let kept: Vec<bool> = distance(&out, w, h).iter().map(|d| *d > r).collect();
+    let back = distance(&kept, w, h);
+    region
+        .iter_mut()
+        .zip(back)
+        .for_each(|(c, d)| *c &= d <= r + 0.5);
+}
+
+/// What of `painted` is new. It is ground, not a thing, if it goes along as
+/// much as `ground` of the selection's edge. `outline` is asked for the
+/// outline of the thing in a part of it.
 fn new_things(
     photo: &Picture,
     painted: &Picture,
     selection: &[bool],
     long: f32,
+    ground: f32,
     outline: &mut dyn FnMut(Area) -> Option<GrayImage>,
 ) -> New<Found> {
     let (w, h) = (photo.width() as usize, photo.height() as usize);
@@ -1714,18 +1849,25 @@ fn new_things(
             full += core[i] as usize;
         }
     }
-    if full * 10 >= line.max(1) * 3 {
+    if full as f32 >= line.max(1) as f32 * ground {
         return New::Ground;
     }
     // Its shadow: fainter, near by, and joined to it.
+    // Below it further off too: in water it is mirrored all the way down.
     let reach = distance(&core, w, h);
+    let across = bounds(&core, w).map_or(0..0, |b| b.x as usize..(b.x + b.w) as usize);
+    let mut under = vec![false; w * h];
+    for i in w..w * h {
+        under[i] = across.contains(&(i % w)) && (core[i - w] || under[i - w]);
+    }
     let mut shade: Vec<f32> = apart(photo, painted, w, h, 3.)
         .iter()
-        .zip(reach.iter().zip(&far))
-        .map(|(d, (reach, far))| {
+        .enumerate()
+        .map(|(i, d)| {
+            let more = if under[i] { long * 0.5 } else { 0. };
             ((d * 255. - 4.) / 6.).clamp(0., 1.)
-                * (1. - (reach - long * 0.2) / (long * 0.12)).clamp(0., 1.)
-                * (1. - (far - long * 0.25) / (long * 0.1)).clamp(0., 1.)
+                * (1. - (reach[i] - long * 0.2 - more) / (long * 0.12)).clamp(0., 1.)
+                * (1. - (far[i] - long * 0.25 - more) / (long * 0.1)).clamp(0., 1.)
         })
         .collect();
     let (labels, _) = mask_components(&as_mask(w, h, |i| core[i] || shade[i] > 0.15), 127);
@@ -1749,11 +1891,35 @@ fn new_things(
     let own: Vec<bool> = (0..w * h)
         .map(|i| core[i] && strong[i] && !in_shadow(&o[i * 3..i * 3 + 3], &g[i * 3..i * 3 + 3]))
         .collect();
-    let mut thing = core.clone();
-    if let Some(outlined) = bounds(&own, w).and_then(|area| {
+    let fresh = new_detail(&o, &g, w, h);
+    let usual = {
+        let mut all: Vec<f32> = (0..w * h)
+            .filter(|i| !core[*i] && shade[*i] < 0.02)
+            .map(|i| fresh[i])
+            .collect();
+        all.sort_unstable_by(f32::total_cmp);
+        all.get(all.len() / 2).copied().unwrap_or(0.)
+    };
+    let much = (usual * 3.).max(0.05);
+    let mut outlined_in = |area: Area, of: &[bool]| {
         let found: Vec<bool> = outline(area)?.pixels().map(|p| p[0] > 127).collect();
-        fits(&found, &own, area, w).then_some(found)
-    }) {
+        fits(&found, of, area, w).then_some(found)
+    };
+    let mut thing = core.clone();
+    if let Some(mut outlined) = bounds(&own, w).and_then(|area| outlined_in(area, &own)) {
+        // Grey wings before a grey sky look like a shadow, and only the body
+        // was asked about. Unlike one, they have details of their own.
+        let seen = bounds(&own, w).zip(bounds(&core, w));
+        let wider = seen.filter(|(a, b)| b.w * b.h > a.w * a.h * 5 / 4);
+        if let Some(whole) = wider.and_then(|(_, area)| outlined_in(area, &core)) {
+            let count = |of: &dyn Fn(usize) -> bool| (0..w * h).filter(|i| of(*i)).count();
+            let more = count(&|i| whole[i] && !outlined[i]);
+            let detailed = count(&|i| whole[i] && !outlined[i] && fresh[i] > much * 0.6);
+            let kept = count(&|i| whole[i] && outlined[i]);
+            if detailed * 2 > more && kept * 100 > count(&|i| outlined[i]) * 85 {
+                outlined = whole;
+            }
+        }
         let near = distance(&outlined, w, h);
         thing = (0..w * h).map(|i| near[i] <= 1.5 || own[i]).collect();
         close(&mut thing, w, h, 1.5);
@@ -1765,10 +1931,39 @@ fn new_things(
     }
     // A balloon is given one too, hanging in the sky below it.
     keep_joined_to(&thing, &mut shade);
+    // Ground seen through it (between twigs, in a wheel) is the photograph's
+    // where its own details are still there.
+    let same = same_detail(&o, &g, w, h);
+    let mut seen: Vec<bool> = (0..w * h)
+        .map(|i| thing[i] && same[i] > 0.6 && fresh[i] < much)
+        .collect();
+    open(&mut seen, w, h, 3.);
+    // A speck of it is chance: foam that a white breast happens to resemble.
+    let least = thing.iter().filter(|t| **t).count() as f32 * 0.01;
+    let (labels, _) = mask_components(&as_mask(w, h, |i| seen[i]), 127);
+    let mut size = vec![0f32; labels.iter().max().map_or(0, |l| *l as usize) + 1];
+    labels.iter().for_each(|l| size[*l as usize] += 1.);
+    for (s, l) in seen.iter_mut().zip(&labels) {
+        *s &= size[*l as usize] > least;
+    }
+    for i in (0..w * h).filter(|i| seen[*i]) {
+        thing[i] = false;
+        if !in_shadow(&o[i * 3..i * 3 + 3], &g[i * 3..i * 3 + 3]) {
+            shade[i] = 0.;
+        }
+    }
+    // And where it stands the ground may have been painted anew (a rock made
+    // larger, water with its reflection): no shadow on what was there.
+    let mut anew: Vec<bool> = (0..w * h)
+        .map(|i| !thing[i] && !seen[i] && shade[i] > 0.3 && fresh[i] > much && same[i] < 0.6)
+        .collect();
+    open(&mut anew, w, h, 5.);
+    let anew: Vec<f32> = anew.iter().map(|a| *a as u8 as f32).collect();
     let thing: Vec<f32> = thing.iter().map(|c| *c as u8 as f32).collect();
     New::Thing(Found {
         thing: blur(&thing, w, h, 1, 1.5),
         shade: blur(&shade, w, h, 1, 2.5),
+        anew: blur(&anew, w, h, 1, 3.),
     })
 }
 
@@ -1829,7 +2024,7 @@ fn fits(found: &[bool], own: &[bool], area: Area, w: usize) -> bool {
 }
 
 /// Throws the shadow of something new on the photograph itself, which keeps
-/// its own texture. Off the thing, that is all that differs.
+/// its own texture. In haze it is no blacker than the darkest there.
 fn relight(
     done: &mut Filled,
     area: Area,
@@ -1837,6 +2032,7 @@ fn relight(
     photo: &Picture,
     painted: &Picture,
     found: &Found,
+    tones: Extremes,
 ) {
     let (w, h) = (photo.width() as usize, photo.height() as usize);
     let known: Vec<f32> = found
@@ -1883,8 +2079,13 @@ fn relight(
         if part <= 0. {
             continue;
         }
+        let at = |of: &[f32]| -> [f32; 3] { std::array::from_fn(|c| of[i * 3 + c] / round[i]) };
+        let (was, is) = (at(&before), at(&after));
+        let light = |p: [f32; 3]| (p[0] + p[1] + p[2]) / 3.;
+        let least = light(tones.black).min(light(was));
+        let back = ((least - light(is)) / (light(was) - light(is)).max(0.01)).clamp(0., 1.);
         for c in 0..3 {
-            let (b, a) = (before[i * 3 + c] / round[i], after[i * 3 + c] / round[i]);
+            let (b, a) = (was[c], is[c] + (was[c] - is[c]) * back);
             if a < b {
                 s[c] = 1. + ((a + 0.01) / (b + 0.01) - 1.) * part;
             } else {
@@ -2233,27 +2434,38 @@ fn add(
         return Ok(New::Nothing);
     };
     let all = vec![f32::MAX; seen.selection.len()];
-    match_tones(&seen.photo, &mut seen.painted, &all, true);
+    let plain = seen.painted.clone();
+    match_tones_of(&seen.photo, &mut seen.painted, &all, true, true);
     let eight = to_eight(&seen.painted);
     let found = match new_things(
         &seen.photo,
         &seen.painted,
         &seen.selection,
         seen.long,
+        // One bench is made to fill the outline, and is no ground for that.
+        if one_of(wish).starts_with("one single ") {
+            0.55
+        } else {
+            0.3
+        },
         &mut |within| painter.outline(&eight, within),
     ) {
         New::Thing(found) => found,
         New::Ground => return Ok(New::Ground),
         New::Nothing => return Ok(New::Nothing),
     };
-    let mut painted = seen.painted.clone();
-    // With its shadow: in haze that is no blacker than the rest.
-    let both: Vec<f32> = (found.thing.iter().zip(&found.shade))
-        .map(|(t, s)| t.max(*s))
-        .collect();
-    hold_to(tones, &mut painted, &both);
-    relight(done, area, turn, &seen.photo, &painted, &found);
-    let laid = lay_seen(done, area, turn, &seen, &painted, found.thing);
+    // Once more, now that it is known what is new: a brown muzzle before grass
+    // as light as it was taken for that grass, and given its colour.
+    let (w, h) = (plain.width() as usize, plain.height() as usize);
+    let new = found.thing.iter().zip(&found.anew);
+    let new: Vec<bool> = new.map(|(t, a)| t.max(*a) > 0.02).collect();
+    let mut painted = plain;
+    match_tones_of(&seen.photo, &mut painted, &distance(&new, w, h), true, true);
+    relight(done, area, turn, &seen.photo, &painted, &found, tones);
+    hold_to(tones, &mut painted, &found.thing);
+    let cover = found.thing.iter().zip(&found.anew);
+    let cover = cover.map(|(t, a)| t.max(*a)).collect();
+    let laid = lay_seen(done, area, turn, &seen, &painted, cover);
     log::info!(
         "[replace] added to {}x{} (stretched {:.1}x) in {:.1}s",
         selected.w,
@@ -2395,6 +2607,7 @@ fn cover_over(
                 log::info!("[replace] what was removed goes on: painting that too");
                 continue;
             }
+            let covered = give_back(&photo, &painted, covered);
             even_out(&photo, &mut painted, &covered, &from);
             covered
         } else {
@@ -3156,7 +3369,7 @@ mod tests {
             .map(|i| (60..320).contains(&(i % 400)) && (60..320).contains(&(i / 400)))
             .collect();
         let outline = as_mask(400, 400, |i| sail(i as u32 % 400, i as u32 / 400));
-        let New::Thing(found) = new_things(&photo, &painted, &selection, 260., &mut |_| {
+        let New::Thing(found) = new_things(&photo, &painted, &selection, 260., 0.3, &mut |_| {
             Some(outline.clone())
         }) else {
             panic!("not taken for a thing");
@@ -3179,12 +3392,188 @@ mod tests {
             }),
             changed: GrayImage::new(400, 400),
         };
-        relight(&mut done, area, Turn::default(), &photo, &painted, &found);
+        let tones = Extremes {
+            black: [0.1; 3],
+            white: [1.; 3],
+        };
+        relight(
+            &mut done,
+            area,
+            Turn::default(),
+            &photo,
+            &painted,
+            &found,
+            tones,
+        );
         let v = |x, y| done.photo.get_pixel(x, y)[0] as f32 / 65535.;
         let (dark, light) = (v(260, 230), v(261, 230));
         assert!(((dark + light) / 2. - 0.25).abs() < 0.03, "{dark} {light}");
         assert!((light / dark - 0.55 / 0.45).abs() < 0.02, "stripes kept");
         assert_eq!(done.changed.get_pixel(350, 350)[0], 0);
+    }
+
+    /// Fine unevenness, different for each `kind`, in specks of `size`.
+    fn rough(x: u32, y: u32, kind: u32, size: u32) -> f32 {
+        let v = (x / size * 73 + y / size * 151 + kind * 57).wrapping_mul(2_654_435_761);
+        (v >> 16) as f32 / 65536. - 0.5
+    }
+
+    fn new_in(
+        photo: &Picture,
+        painted: &Picture,
+        outline: &mut dyn FnMut(Area) -> Option<GrayImage>,
+    ) -> Found {
+        let selection: Vec<bool> = (0..400 * 400)
+            .map(|i| (60..340).contains(&(i % 400)) && (60..340).contains(&(i / 400)))
+            .collect();
+        match new_things(photo, painted, &selection, 280., 0.55, outline) {
+            New::Thing(found) => found,
+            _ => panic!("not taken for a thing"),
+        }
+    }
+
+    #[test]
+    fn grey_wings_before_a_grey_sky_are_no_shadow() {
+        let body = |x: u32, y: u32| (180..220).contains(&x) && (150..240).contains(&y);
+        let wings = |x: u32, y: u32| (80..320).contains(&x) && (170..210).contains(&y);
+        let photo = Picture::from_pixel(400, 400, Rgb([0.6; 3]));
+        let painted = Picture::from_fn(400, 400, |x, y| {
+            Rgb(if body(x, y) {
+                [0.95, 0.8, 0.3]
+            } else if wings(x, y) {
+                [0.35 + 0.15 * rough(x, y, 0, 3); 3]
+            } else {
+                [0.6; 3]
+            })
+        });
+        let found = new_in(&photo, &painted, &mut |area| {
+            let all = area.w > 100;
+            Some(as_mask(400, 400, |i| {
+                let (x, y) = (i as u32 % 400, i as u32 / 400);
+                body(x, y) || (all && wings(x, y))
+            }))
+        });
+        assert!(found.thing[190 * 400 + 110] > 0.99 && found.thing[190 * 400 + 300] > 0.99);
+    }
+
+    #[test]
+    fn the_photograph_shows_through_a_wheel_and_new_ground_is_kept() {
+        let from = |x: u32, y: u32| (x as f32 - 200.).hypot(y as f32 - 180.);
+        let wheel = |x: u32, y: u32| (80. ..100.).contains(&from(x, y));
+        let bank = |x: u32, y: u32| (140..260).contains(&x) && (285..320).contains(&y);
+        let photo = Picture::from_fn(400, 400, |x, y| Rgb([0.5 + 0.2 * rough(x, y, 0, 3); 3]));
+        let painted = Picture::from_fn(400, 400, |x, y| {
+            Rgb(if wheel(x, y) {
+                [0.9, 0.1, 0.1]
+            } else if bank(x, y) {
+                [0.3 + 0.2 * rough(x, y, 1, 3); 3]
+            } else {
+                [0.5 + 0.18 * rough(x, y, 0, 3); 3]
+            })
+        });
+        // Its outline is that of the whole disc.
+        let disc = as_mask(400, 400, |i| from(i as u32 % 400, i as u32 / 400) < 100.);
+        let found = new_in(&photo, &painted, &mut |_| Some(disc.clone()));
+        let at = |x: usize, y: usize| y * 400 + x;
+        assert!(found.thing[at(200, 90)] > 0.99, "the wheel");
+        assert!(found.thing[at(200, 180)] < 0.01, "seen through it");
+        assert!(found.anew[at(200, 180)] < 0.01);
+        assert!(found.anew[at(200, 302)] > 0.9, "painted anew");
+    }
+
+    #[test]
+    fn a_smooth_dark_pot_is_not_given_the_specks_of_dark_stone() {
+        // All that is dark in the photograph is rough; the rest is plain.
+        let (w, h) = (300usize, 300usize);
+        let pot = |x: u32, y: u32| (110..190).contains(&x) && (180..270).contains(&y);
+        let stone = |y: u32| y < 100;
+        let mut picture = Picture::from_fn(300, 300, |x, y| {
+            let fine = rough(x, y, 0, 1);
+            Rgb([if pot(x, y) {
+                0.2
+            } else if stone(y) {
+                0.2 + 0.3 * fine
+            } else {
+                0.5 + 0.02 * fine
+            }; 3])
+        });
+        let cover: Vec<f32> = (0..w * h)
+            .map(|i| pot((i % w) as u32, (i / w) as u32) as u8 as f32)
+            .collect();
+        crate::texture_copy::add(&mut picture, w, h, &cover, 1.5, 1);
+        let mut uneven = 0f32;
+        for (x, y) in (120..180).flat_map(|x| (190..260).map(move |y| (x, y))) {
+            uneven += (picture.get_pixel(x, y)[0] - 0.2).powi(2);
+        }
+        let uneven = (uneven / (60. * 70.)).sqrt();
+        assert!(uneven < 0.02, "specks of {uneven}");
+    }
+
+    #[test]
+    fn the_scenes_tones_do_not_run_into_something_new() {
+        // The scene comes back too light and purple.
+        let coat = |x: u32, y: u32| (100..160).contains(&x) && (100..200).contains(&y);
+        let sail = |x: u32, y: u32| (160..220).contains(&x) && (100..200).contains(&y);
+        let photo = Picture::from_pixel(320, 320, Rgb([0.5, 0.6, 0.6]));
+        let mut painted = Picture::from_fn(320, 320, |x, y| {
+            Rgb(if coat(x, y) {
+                [0.1, 0.06, 0.04]
+            } else if sail(x, y) {
+                [0.97; 3]
+            } else {
+                [0.62, 0.62, 0.72]
+            })
+        });
+        let new: Vec<bool> = (0..320 * 320)
+            .map(|i| (i % 320, i / 320))
+            .map(|(x, y)| coat(x, y) || sail(x, y))
+            .collect();
+        match_tones_of(&photo, &mut painted, &distance(&new, 320, 320), true, true);
+        let (coat, sail) = (painted.get_pixel(130, 150), painted.get_pixel(190, 150));
+        assert!(coat[0] > 0.07 && coat[2] > 0.025, "black: {coat:?}");
+        let tint = sail[1] - sail[0].min(sail[2]);
+        assert!(tint < 0.03, "a tinted sail: {sail:?}");
+        let ground = painted.get_pixel(30, 30);
+        assert!((ground[0] - 0.5).abs() < 0.01, "{ground:?}");
+    }
+
+    #[test]
+    fn haze_has_its_own_colour() {
+        let tones = Extremes {
+            black: [0.4, 0.28, 0.22],
+            white: [1., 0.95, 0.9],
+        };
+        let mut new = Picture::from_fn(40, 40, |x, _| Rgb([(x >= 20) as u8 as f32; 3]));
+        hold_to(tones, &mut new, &[1.; 1600]);
+        let dark = new.get_pixel(5, 5);
+        assert!(dark[0] > dark[1] && dark[1] > dark[2], "{dark:?}");
+        assert!((dark[0] / dark[2] - 0.4 / 0.22).abs() < 0.1, "{dark:?}");
+    }
+
+    #[test]
+    fn ground_brushed_over_stays_but_a_pole_goes() {
+        // Uneven ground, a person and a thin pole, all in one loose stroke.
+        let ground = |x: u32, y: u32| 0.5 + 0.03 * (((x * 7 + y * 13) % 11) as f32 / 11. - 0.5);
+        let person = |x: u32, y: u32| (200..280).contains(&x) && (150..350).contains(&y);
+        let pole = |x: u32, y: u32| (330..333).contains(&x) && (150..350).contains(&y);
+        let photo = Picture::from_fn(500, 500, |x, y| {
+            Rgb([if person(x, y) || pole(x, y) {
+                0.1
+            } else {
+                ground(x, y)
+            }; 3])
+        });
+        let painted = Picture::from_fn(500, 500, |x, y| Rgb([ground(x + 3, y + 5); 3]));
+        let covered: Vec<bool> = (0..500 * 500)
+            .map(|i| (80..420).contains(&(i % 500)) && (80..420).contains(&(i / 500)))
+            .collect();
+        let kept = give_back(&photo, &painted, covered);
+        for (x, y) in (0..500).flat_map(|x| (0..500).map(move |y| (x, y))) {
+            if person(x, y) || pole(x, y) {
+                assert!(kept[(y * 500 + x) as usize], "left at {x},{y}");
+            }
+        }
+        assert!(!kept[120 * 500 + 120] && !kept[250 * 500 + 400]);
     }
 
     #[test]

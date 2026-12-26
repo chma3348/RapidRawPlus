@@ -213,6 +213,16 @@ pub fn add(picture: &mut [f32], w: usize, h: usize, cover: &[f32], stretch: f32,
                 *all.select_nth_unstable_by(n, f32::total_cmp).1
             })
             .collect();
+        // Grain changes little from one tone to the next. More of it at one
+        // is texture: all that is so dark is rough stone, and a dark pot
+        // would be given its specks. A tone not seen goes by those that are.
+        let plain: Vec<f32> = (0..32usize)
+            .map(|t| {
+                let near = |(o, p): (usize, &f32)| p * (1. + o.abs_diff(t) as f32 * 0.12);
+                let all = plain.iter().enumerate();
+                all.map(near).fold(f32::MAX, f32::min)
+            })
+            .collect();
         let seen: Vec<f32> = coarse
             .0
             .iter()
