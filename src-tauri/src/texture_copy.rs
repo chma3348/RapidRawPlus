@@ -175,34 +175,83 @@ pub fn add(picture: &mut [f32], w: usize, h: usize, cover: &[f32], stretch: f32,
             targets.iter().zip(next).for_each(|(i, m)| field[*i] = m);
         }
     }
-    // What softening took from each match. A poor match lends less.
-    let data = &*picture;
-    // How much fine texture there is about each spot. What was painted has
-    // some of its own: only what is missing is lent.
-    let energy: Vec<f32> = data
+    // What softening took from each match, in two sizes: film grain is
+    // coarser than a pixel. A poor match lends less.
+    let softer = soften(&soft, w, h, sigma * 2.);
+    let bands: [Vec<f32>; 2] = [(&*picture, &soft[..]), (&soft[..], &softer[..])]
+        .map(|(fine, coarse)| fine.iter().zip(coarse).map(|(f, c)| f - c).collect());
+    let tone = |i: usize| {
+        let light = (soft[i * 3] + soft[i * 3 + 1] + soft[i * 3 + 2]) / 3.;
+        (light * 31.).clamp(0., 31.) as usize
+    };
+    let mut all = vec![0f32; picture.len()];
+    let softest = soften(&soft, w, h, sigma * 4.);
+    for ((band, coarse), sigma) in bands
         .iter()
-        .zip(&soft)
-        .map(|(d, s)| (d - s) * (d - s))
-        .collect();
-    let energy = soften(&energy, w, h, sigma * 3.);
-    let energy = |i: usize| energy[i * 3] + energy[i * 3 + 1] + energy[i * 3 + 2];
-    let lent: Vec<[f32; 3]> = targets
-        .par_iter()
-        .map(|i| {
-            let (x, y, d) = field[*i];
-            if d == f32::MAX {
-                return [0.; 3];
-            }
-            let s = (y as usize * w + x as usize) * 3;
-            let missing = 1. - energy(*i) / energy(s / 3).max(1e-9);
-            let trust = (-d / 0.02).exp() * cover[*i].min(1.) * missing.max(0.).sqrt();
-            std::array::from_fn(|c| (data[s + c] - soft[s + c]) * trust)
-        })
-        .collect();
-    for (i, l) in targets.iter().zip(lent) {
-        for c in 0..3 {
-            let v = &mut picture[i * 3 + c];
-            *v = (*v + l[c]).clamp(0., 1.);
+        .zip([(&soft, &softer), (&softer, &softest)])
+        .zip([sigma, sigma * 2.])
+    {
+        // How much of it there is about each spot. What was painted has some
+        // of its own: only what is missing is lent.
+        let energy: Vec<f32> = band.iter().map(|d| d * d).collect();
+        let energy = soften(&energy, w, h, sigma * 3.);
+        let energy = |i: usize| energy[i * 3] + energy[i * 3 + 1] + energy[i * 3 + 2];
+        // The photograph's plain grain at each tone, and how much there is to
+        // see at each spot: a smooth one gets no more than plain grain.
+        let mut plain: Vec<Vec<f32>> = vec![Vec::new(); 32];
+        for (x, y) in sources.iter().step_by(3) {
+            let i = *y as usize * w + *x as usize;
+            plain[tone(i)].push(energy(i));
+        }
+        let plain: Vec<f32> = plain
+            .iter_mut()
+            .map(|all| {
+                if all.len() < 50 {
+                    return f32::MAX;
+                }
+                let n = all.len() * 3 / 10;
+                *all.select_nth_unstable_by(n, f32::total_cmp).1
+            })
+            .collect();
+        let seen: Vec<f32> = coarse
+            .0
+            .iter()
+            .zip(coarse.1)
+            .map(|(a, b)| (a - b) * (a - b))
+            .collect();
+        let seen = soften(&seen, w, h, sigma * 3.);
+        let mut lent = vec![0f32; picture.len()];
+        let found: Vec<[f32; 3]> = targets
+            .par_iter()
+            .map(|i| {
+                let (x, y, d) = field[*i];
+                if d == f32::MAX {
+                    return [0.; 3];
+                }
+                let s = y as usize * w + x as usize;
+                let there = energy(s).max(1e-9);
+                let seen = seen[i * 3] + seen[i * 3 + 1] + seen[i * 3 + 2];
+                let most = plain[tone(*i)] * 2. + seen * 6.;
+                let missing = (there.min(most) - energy(*i)) / there;
+                let trust = (-d / 0.02).exp() * missing.max(0.).sqrt();
+                std::array::from_fn(|c| band[s * 3 + c] * trust)
+            })
+            .collect();
+        for (i, l) in targets.iter().zip(found) {
+            lent[i * 3..i * 3 + 3].copy_from_slice(&l);
+        }
+        // Where all is smooth neighbours borrow from far apart, and one of
+        // them from beside a hard edge: a speck, unlike all lent about it.
+        let size: Vec<f32> = lent.iter().map(|l| l.abs()).collect();
+        let usual = soften(&size, w, h, sigma * 5.);
+        for i in 0..lent.len() {
+            let most = usual[i] * 3.;
+            all[i] += lent[i].clamp(-most, most) * cover[i / 3].min(1.);
+        }
+    }
+    for i in targets {
+        for c in i * 3..i * 3 + 3 {
+            picture[c] = (picture[c] + all[c]).clamp(0., 1.);
         }
     }
 }

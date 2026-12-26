@@ -94,8 +94,32 @@ fn ground_prompt(wish: &str) -> String {
     )
 }
 
-fn add_prompt(wish: &str) -> String {
+/// "a dog" as "one single dog, only one,". Asked for "a dog" the model paints
+/// two grown into each other now and then, or one far too large: of twelve
+/// tried this way none was.
+fn one_of(wish: &str) -> String {
     let wish = wish.trim().trim_end_matches('.');
+    // "a patch of snow" is as much of it as was brushed.
+    const MUCH: [&str; 9] = [
+        "patch", "field", "layer", "bed", "pile", "carpet", "lot", "bunch", "group",
+    ];
+    let much = |rest: &str| {
+        let mut words = rest.split_whitespace().map(str::to_lowercase);
+        let much = words.any(|w| MUCH.contains(&w.as_str()));
+        much && words.next().is_some_and(|w| w == "of")
+    };
+    match wish.split_once(' ') {
+        Some((first, rest))
+            if ["a", "an", "one"].contains(&first.to_lowercase().as_str()) && !much(rest) =>
+        {
+            format!("one single {}, only one,", rest.trim_start())
+        }
+        _ => wish.to_string(),
+    }
+}
+
+fn add_prompt(wish: &str) -> String {
+    let wish = one_of(wish);
     format!(
         "Add {wish} inside the red outline, large in it, and remove the red outline. \
          Photorealistic, whole and uncropped, natural size for the scene, the photo's own light, \
@@ -702,16 +726,42 @@ fn with_its_traces(
         .map(|(o, g)| (0..3).map(|c| g[c] - o[c]).sum())
         .collect();
     let darker = blur(&darker, w, h, 1, 3.);
+    // How dark each shape is against what is there without it, and how evenly:
+    // a shadow is the same ground made darker, a thing has tones of its own.
+    let (o, g) = (
+        blur(photo.as_raw(), w, h, 3, 2.),
+        blur(seen.as_raw(), w, h, 3, 2.),
+    );
+    let ratio = |i: usize, c: usize| ((o[i * 3 + c] + 0.02) / (g[i * 3 + c] + 0.02)).ln();
+    let mut even = vec![([0f32; 3], [0f32; 3], 0f32); most + 1];
     let (mut dark, mut thick) = (vec![0u32; most + 1], vec![0f32; most + 1]);
     for i in (0..w * h).filter(|i| joined[*i]) {
         let l = labels[i] as usize;
         dark[l] += (darker[i] > 0.) as u32;
         thick[l] = thick[l].max(deep[i]);
+        if deep[i] > 2. {
+            let (sum, square, n) = &mut even[l];
+            for c in 0..3 {
+                sum[c] += ratio(i, c);
+                square[c] += ratio(i, c).powi(2);
+            }
+            *n += 1.;
+        }
     }
+    let shadow = |l: usize| {
+        let (sum, square, n) = even[l];
+        let mean = sum.map(|v| v / n.max(1.));
+        let spread: f32 = (0..3)
+            .map(|c| (square[c] / n.max(1.) - mean[c] * mean[c]).max(0.).sqrt())
+            .sum();
+        let tint = mean.iter().copied().fold(f32::MIN, f32::max)
+            - mean.iter().copied().fold(f32::MAX, f32::min);
+        dark[l] * 5 > count[l] * 4 && spread / 3. < 0.45 && tint < 0.35
+    };
     let taken: Vec<bool> = (0..w * h)
         .map(|i| {
             let l = labels[i] as usize;
-            let trace = || dark[l] * 5 > count[l] * 4 || thick[l] < 7.;
+            let trace = || thick[l] < 7. || shadow(l);
             from[i] == 0. || (joined[i] && peak[l] > 18. / 255. && count[l] > 60 && trace())
         })
         .collect();
@@ -889,6 +939,69 @@ fn even_out(photo: &Picture, painted: &mut Picture, covered: &[bool], from: &[f3
             }
         }
     }
+}
+
+/// The selection with a ragged edge, for ground: grass, ivy or snow does not
+/// stop along the line of a brush. It only ever gets smaller.
+fn ragged(selection: &GrayImage, area: Area, seed: u64) -> GrayImage {
+    let (w, h) = (area.w as usize, area.h as usize);
+    let long = area.w.max(area.h) as f32;
+    let depth = |x: u32, y: u32| selection.get_pixel(area.x + x, area.y + y)[0] > 40;
+    let outside: Vec<bool> = (0..w * h)
+        .map(|i| !depth((i % w) as u32, (i / w) as u32))
+        .collect();
+    // The sides it reaches the picture's own edge at stay whole.
+    let deep = distance(&outside, w, h);
+    let (all_w, all_h) = selection.dimensions();
+    let to_border = |x: usize, y: usize| {
+        let mut far = f32::MAX;
+        for (at, open) in [
+            (x, area.x > 2),
+            (y, area.y > 2),
+            (w - 1 - x, area.x + area.w + 2 < all_w),
+            (h - 1 - y, area.y + area.h + 2 < all_h),
+        ] {
+            if open {
+                far = far.min(at as f32 + 1.);
+            }
+        }
+        far
+    };
+    let noise = |x: i64, y: i64, layer: u64| {
+        let mut v = seed ^ (layer << 56) ^ ((x as u64) << 28) ^ (y as u64 & 0xfff_ffff);
+        v = (v ^ (v >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        v = (v ^ (v >> 27)).wrapping_mul(0x94d049bb133111eb);
+        ((v ^ (v >> 31)) & 0xffff) as f32 / 65535.
+    };
+    let smooth = |x: f32, y: f32, layer: u64| {
+        let (x0, y0) = (x.floor(), y.floor());
+        let ease = |t: f32| t * t * (3. - 2. * t);
+        let (fx, fy) = (ease(x - x0), ease(y - y0));
+        let at = |dx: i64, dy: i64| noise(x0 as i64 + dx, y0 as i64 + dy, layer);
+        let top = at(0, 0) + (at(1, 0) - at(0, 0)) * fx;
+        let low = at(0, 1) + (at(1, 1) - at(0, 1)) * fx;
+        top + (low - top) * fy
+    };
+    let mut out = GrayImage::new(all_w, all_h);
+    for y in 0..h {
+        for x in 0..w {
+            let layers = [(0.16, 0.45), (0.06, 0.33), (0.022, 0.22)];
+            let rough: f32 = layers
+                .iter()
+                .enumerate()
+                .map(|(n, (size, much))| {
+                    let size = size * long;
+                    much * smooth(x as f32 / size, y as f32 / size, n as u64)
+                })
+                .sum();
+            let deep = deep[y * w + x].min(to_border(x, y));
+            // Never more than an eighth is given away, and mostly less.
+            if deep > 0. && deep > (rough - 0.25).max(0.) * long * 0.2 {
+                out.put_pixel(area.x + x as u32, area.y + y as u32, Luma([255]));
+            }
+        }
+    }
+    out
 }
 
 /// Where something new runs past the selection: strong changes that touch
@@ -1217,10 +1330,10 @@ pub fn fill(job: Job, painter: &mut dyn Painter, progress: &mut dyn FnMut(f32)) 
                 }
             }
         }
-        let asked = if ground {
-            ground_prompt(wish)
+        let (asked, mine) = if ground {
+            (ground_prompt(wish), ragged(&mine, part.area, seed))
         } else {
-            replace_prompt(wish)
+            (replace_prompt(wish), mine)
         };
         let new = match new {
             Some(new) => vec![new],
@@ -2201,6 +2314,53 @@ mod tests {
             let v = done.photo.get_pixel(x, 710)[0];
             assert!(v > 31000, "{v} left at {x}");
         }
+    }
+
+    #[test]
+    fn one_thing_is_asked_for_as_one() {
+        assert_eq!(one_of(" A black dog. "), "one single black dog, only one,");
+        assert_eq!(one_of("an old boat"), "one single old boat, only one,");
+        for as_typed in [
+            "green grass",
+            "two dogs",
+            "Ann",
+            "a",
+            "a patch of snow",
+            "a thick layer of fog",
+        ] {
+            assert_eq!(one_of(as_typed), as_typed);
+        }
+    }
+
+    #[test]
+    fn a_ragged_edge_stays_within_the_selection_and_off_the_frame() {
+        let area = Area {
+            x: 0,
+            y: 100,
+            w: 500,
+            h: 400,
+        };
+        let whole = boxed(900, 700, area);
+        let ragged = ragged(&whole, area, 7);
+        let count = |m: &GrayImage| m.pixels().filter(|p| p[0] > 0).count();
+        assert!(
+            ragged
+                .pixels()
+                .zip(whole.pixels())
+                .all(|(r, w)| r[0] <= w[0])
+        );
+        assert!(
+            count(&ragged) * 10 > count(&whole) * 8,
+            "{}",
+            count(&ragged)
+        );
+        let edge = |x: u32| {
+            (200..400)
+                .filter(|y| ragged.get_pixel(x, *y)[0] > 0)
+                .count()
+        };
+        assert_eq!(edge(0), 200, "the picture's own edge is not frayed");
+        assert!((1..190).contains(&edge(497)), "{}", edge(497));
     }
 
     #[test]
