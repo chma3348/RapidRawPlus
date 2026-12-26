@@ -1061,7 +1061,25 @@ export function v3ForPaste(
     }
     if (Object.keys(picked).length) out[part] = picked;
   }
+  withV3Readings(out, source as unknown as Fields);
   return Object.keys(out).length ? out : null;
+}
+
+/**
+ * Curves and vignette roundness are read as they were when they were made,
+ * so what is taken from a photo's v3 settings takes that along: the curves
+ * together, as one reading covers them all.
+ */
+function withV3Readings(taken: V3Paste, from: Fields) {
+  if ('curve' in taken || 'channel_curves' in taken) {
+    const { curve, channel_curves } = defaultV3Controls();
+    taken.curve = structuredClone(from.curve ?? curve);
+    taken.channel_curves = structuredClone(from.channel_curves ?? channel_curves);
+    taken.curve_on_screen = !!from.curve_on_screen;
+  }
+  if (taken.effects && 'vignette_roundness' in taken.effects) {
+    taken.effects.vignette_shaped = !!at(from, 'effects', 'vignette_shaped');
+  }
 }
 
 /** The v3 settings that differ between `before` and `after`, one level deeper for detail and effects. */
@@ -1077,6 +1095,7 @@ export function changedV3(before: unknown, after: unknown): Partial<V3Controls> 
       out[key] = value;
     }
   }
+  withV3Readings(out, (after ?? {}) as Fields);
   return out as Partial<V3Controls>;
 }
 

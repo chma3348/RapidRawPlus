@@ -15,7 +15,8 @@ pub(crate) struct GpuParameters {
     pub work_to_lms: [[f32; 4]; 3],
     pub lms_to_work: [[f32; 4]; 3],
     pub white_balance: [[f32; 4]; 3],
-    /// [0, 0, exposure gain, 0].
+    /// [exposure in stops, the exposure gain already in the picture (see
+    /// `set_exposed`), exposure gain, 0].
     pub tone: [f32; 4],
     pub color: [f32; 4],
     pub bands: [[f32; 4]; 8],
@@ -32,11 +33,12 @@ pub(crate) struct GpuParameters {
     /// [vignette amount, midpoint, roundness, feather],
     /// [grain amplitude, cell size in full-resolution pixels, roughness,
     ///  render scale],
-    /// [centre amount, film saturation, 0, 0].
+    /// [centre amount, film saturation, vignette roundness is a shape, the
+    ///  photograph's short edge over the picture's (`set_photo_edge`)].
     pub effects: [[f32; 4]; 3],
     /// Red, green, blue curve knots, five each: [value, slope, 0, 0].
     pub channel_curves: [[f32; 4]; 15],
-    /// x: channel curves active.
+    /// x: channel curves active; y: the curves run on the tones on screen.
     pub curve_flags: [u32; 4],
     /// A creative LUT: [intensity, exposure gain into the film simulation,
     /// 0, 0].
@@ -104,6 +106,59 @@ pub(crate) struct GpuParameters {
     /// vignette and grain fall where they would on the whole. All zero for
     /// a whole picture.
     pub region: [u32; 4],
+    /// The tone a grey has on screen (display-encoded), at `SCREEN_STEPS`
+    /// even steps of its DaVinci Intermediate value, four to an entry.
+    pub screen_tones: [[f32; 4]; SCREEN_STEPS.div_ceil(4)],
+    /// x: the Intermediate value from which a grey is white on screen.
+    pub screen_white: [f32; 4],
+}
+
+const SCREEN_STEPS: usize = 257;
+
+/// How bright the rendering shows each grey (see `screen_tones`), and where
+/// it reaches white.
+fn screen_tones(rendering: OutputRendering, cube: Option<&CubeLut>) -> (Vec<f32>, f32) {
+    let hable =
+        |v: f32| (v * (0.15 * v + 0.05) + 0.004) / (v * (0.15 * v + 0.5) + 0.06) - 0.02 / 0.3;
+    let shown = |x: f32| {
+        if let Some(cube) = cube {
+            let [r, g, b] = cube.sample([x; 3]);
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        }
+        let y = spaces::decode(f64::from(x), Transfer::DavinciIntermediate) as f32;
+        let shoulder = |knee: f32| {
+            let over = (y - knee).max(0.);
+            y.min(knee) + over / (1. + over / (1. - knee))
+        };
+        let light = match rendering {
+            OutputRendering::SceneShoulderV1 if y > 0.75 => {
+                0.75 + 0.25 * (1. - (-(y - 0.75) / 0.25).exp())
+            }
+            OutputRendering::SceneLuminanceV1 | OutputRendering::SceneLuminanceV2 => shoulder(0.6),
+            OutputRendering::PreviousFilmic => hable(y * 1.6) / hable(4.),
+            // Close enough for where the curve's knots sit, as is the plain
+            // encoding for a RAW in the previous engine's Basic rendering.
+            OutputRendering::PreviousAgx => shoulder(0.3),
+            _ => y,
+        };
+        if light <= 0.0031308 {
+            12.92 * light
+        } else {
+            1.055 * light.powf(1. / 2.4) - 0.055
+        }
+    };
+    let mut last = 0f32;
+    let tones: Vec<f32> = (0..SCREEN_STEPS)
+        .map(|i| {
+            last = last.max(shown(i as f32 / (SCREEN_STEPS - 1) as f32).clamp(0., 1.));
+            last
+        })
+        .collect();
+    let top = tones[SCREEN_STEPS - 1] - 0.001;
+    let at = tones.partition_point(|&t| t < top).max(1);
+    let share = (top - tones[at - 1]) / (tones[at] - tones[at - 1]).max(1e-9);
+    let white = ((at - 1) as f32 + share.clamp(0., 1.)) / (SCREEN_STEPS - 1) as f32;
+    (tones, white)
 }
 
 /// How each tone zone moves a pixel, per zone [blacks, shadows, highlights,
@@ -347,6 +402,13 @@ impl RenderPlan {
         } else {
             xyz.inverse() * bradford.inverse() * glam::DMat3::from_diagonal(gains) * bradford * xyz
         };
+        // Only a curve reads them.
+        let (tones, white) =
+            if c.curve_on_screen && !(c.tone_is_neutral() && c.channel_curves_are_neutral()) {
+                screen_tones(config.output_rendering, cube.as_deref())
+            } else {
+                (Vec::new(), 0.)
+            };
         let parameters = GpuParameters {
             source_to_work: packed(spaces::conversion(
                 config.source.primaries,
@@ -383,7 +445,7 @@ impl RenderPlan {
                 u32::from(!c.color_is_neutral()),
                 cube.as_ref().map_or(0, |c| c.size),
             ],
-            tone: [c.tone.exposure, 0., c.tone.exposure.exp2(), 0.],
+            tone: [c.tone.exposure, 1., c.tone.exposure.exp2(), 0.],
             basic: [
                 [
                     c.tone.brightness,
@@ -458,7 +520,16 @@ impl RenderPlan {
                 }
                 knots
             },
-            curve_flags: [u32::from(!c.channel_curves_are_neutral()), 0, 0, 0],
+            curve_flags: [
+                u32::from(!c.channel_curves_are_neutral()),
+                u32::from(c.curve_on_screen),
+                0,
+                0,
+            ],
+            screen_tones: std::array::from_fn(|i| {
+                std::array::from_fn(|j| tones.get(i * 4 + j).copied().unwrap_or(1.))
+            }),
+            screen_white: [white, 0., 0., 0.],
             calibration: {
                 let k = &c.calibration;
                 [
@@ -537,8 +608,8 @@ impl RenderPlan {
                 [
                     c.effects.centre / super::optics::CENTRE_SCALE,
                     c.effects.film_saturation / 100.,
-                    0.,
-                    0.,
+                    if c.effects.vignette_shaped { 1. } else { 0. },
+                    1.,
                 ],
             ],
             range_adjustment: std::array::from_fn(|i| {
@@ -554,11 +625,11 @@ impl RenderPlan {
         };
         Ok(Self {
             config,
-            raw_tones: false,
             parameters,
             cube,
             look: None,
             neighbourhood: None,
+            raw_tones: false,
             domain: None,
         })
     }
@@ -666,6 +737,19 @@ impl RenderPlan {
     /// primaries; its brightness does not matter).
     pub fn set_haze(&mut self, colour: [f32; 3]) {
         self.parameters.haze[..3].copy_from_slice(&colour);
+    }
+
+    /// The photograph's short edge as a multiple of the picture's, so a
+    /// crop keeps the grain the whole photograph has.
+    pub fn set_photo_edge(&mut self, ratio: f32) {
+        self.parameters.effects[2][3] = ratio.clamp(0.01, 100.);
+    }
+
+    /// The picture this local pass is given has had `gain` of exposure: its
+    /// lighting sliders, which come before Exposure in the global pass, act
+    /// on the tones it had before.
+    pub fn set_exposed(&mut self, gain: f32) {
+        self.parameters.tone[1] = gain.clamp(1e-4, 1e4);
     }
 
     pub fn set_render_scale(&mut self, scale: f32) {

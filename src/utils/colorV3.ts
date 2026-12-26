@@ -80,6 +80,8 @@ export interface V3Effects {
   vignette_amount: number;
   vignette_midpoint: number;
   vignette_roundness: number;
+  /** Roundness is a shape. Absent on vignettes saved before that. */
+  vignette_shaped?: boolean;
   vignette_feather: number;
   grain_amount: number;
   grain_size: number;
@@ -141,6 +143,11 @@ export interface V3Controls {
   bands: number[][];
   grading: number[][];
   curve: number[];
+  /**
+   * The curves run from black to white as shown, like Lightroom's. Absent on
+   * curves saved before that, which keep their earlier reading.
+   */
+  curve_on_screen?: boolean;
   /** Red, green, blue curves, applied per channel in DaVinci Intermediate. */
   channel_curves: number[][];
   ranges: V3ColorRange[];
@@ -173,7 +180,7 @@ export function mixV3Controls(preset: Partial<V3Controls>, intensity: number): V
   const target = { ...neutral, ...preset };
   const fraction = Math.max(0, Math.min(100, intensity)) / 100;
   const result = { ...target };
-  for (const key of Object.keys(neutral) as (keyof V3Controls)[]) {
+  for (const key of Object.keys(neutral) as Exclude<keyof V3Controls, 'curve_on_screen'>[]) {
     if (key === 'revision') continue;
     if (key === 'effects') {
       // Only the amounts fade: a half-strength preset keeps the vignette's
@@ -181,7 +188,7 @@ export function mixV3Controls(preset: Partial<V3Controls>, intensity: number): V
       // is a correction for the lens, not a look, so it does not fade.
       const from = neutral.effects;
       const to = { ...from, ...(target.effects ?? {}) };
-      const fade = (k: keyof V3Effects) => from[k] + (to[k] - from[k]) * fraction;
+      const fade = (k: Exclude<keyof V3Effects, 'vignette_shaped'>) => from[k] + (to[k] - from[k]) * fraction;
       result.effects = {
         ...to,
         vignette_amount: fade('vignette_amount'),

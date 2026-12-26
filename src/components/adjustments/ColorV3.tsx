@@ -494,7 +494,7 @@ export default function ColorV3Controls({
     />
   );
   const effects: V3Effects = { ...defaultV3Effects(), ...values.effects };
-  const effectSlider = (key: keyof V3Effects, label: string, min: number, max: number) => (
+  const effectSlider = (key: Exclude<keyof V3Effects, 'vignette_shaped'>, label: string, min: number, max: number) => (
     <Slider
       key={`effect-${key}`}
       label={label}
@@ -504,7 +504,17 @@ export default function ColorV3Controls({
       step={1}
       defaultValue={defaultV3Effects()[key]}
       onDragStateChange={onDragStateChange}
-      onChange={(e: any) => update('effects', { ...effects, [key]: Number(e.target.value) })}
+      onChange={(e: any) => {
+        const value = Number(e.target.value);
+        const next: V3Effects = { ...effects, [key]: value };
+        if (key === 'vignette_roundness') {
+          // A vignette saved while Roundness did something else keeps that
+          // until its Roundness is moved.
+          if (value === 0) delete next.vignette_shaped;
+          else next.vignette_shaped = true;
+        }
+        update('effects', next);
+      }}
     />
   );
   const calibration: V3Calibration = { ...defaultV3Calibration(), ...values.calibration };

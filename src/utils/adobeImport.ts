@@ -61,8 +61,6 @@ export const ADOBE_TUNING = {
    * one-to-one: the wheels' strength was fitted to Lightroom's.
    */
   gradingHueOffset: 12,
-  /** The gamma Adobe's tone curve roughly works in. */
-  curveGamma: 2.2,
   /** +1 if Adobe's crop angle turns the same way as ours, −1 if not. */
   angleSign: 1,
 };
@@ -192,21 +190,17 @@ function curveFn(points: [number, number][]) {
 const IDENTITY = [0, 0.25, 0.5, 0.75, 1];
 
 /**
- * An Adobe point curve as the engine's five knots. The knots sit at fixed
- * inputs in log2(1 + 16Y) / log2(17); each is taken to Adobe's encoding,
- * through Adobe's curve, and back. The ends stay 0 and 1, and the knots keep
+ * An Adobe point curve as the engine's five knots, evenly spaced from black
+ * to white as shown, which is how Adobe's own curve is drawn. The ends stay 0 and 1, and the knots keep
  * at least 0.01 apart, as the engine requires. Null for a straight line.
  */
 export function adobeCurveToKnots(points: [number, number][] | undefined): number[] | null {
   if (!points || points.length < 2) return null;
   const f = curveFn(points);
-  const log17 = Math.log2(17);
   const knots = IDENTITY.map((x, i) => {
     if (i === 0) return 0;
     if (i === 4) return 1;
-    const y = (17 ** x - 1) / 16;
-    const out = clamp(f(255 * y ** (1 / T.curveGamma)), 0, 255) / 255;
-    return Math.log2(1 + 16 * out ** T.curveGamma) / log17;
+    return clamp(f(255 * x), 0, 255) / 255;
   });
   for (let i = 1; i < 4; i++) knots[i] = Math.max(knots[i], knots[i - 1] + 0.01);
   for (let i = 3; i > 0; i--) knots[i] = Math.min(knots[i], knots[i + 1] - 0.01);
@@ -388,6 +382,7 @@ export function adobeToAdjustments(d: AdobeDevelop): Record<string, any> {
   ];
 
   v3.curve = adobeCurveToKnots(d.curves.ToneCurvePV2012) ?? [...IDENTITY];
+  v3.curve_on_screen = true;
   v3.channel_curves = ['Red', 'Green', 'Blue'].map(
     (c) => adobeCurveToKnots(d.curves[`ToneCurvePV2012${c}`]) ?? [...IDENTITY],
   );
@@ -413,6 +408,7 @@ export function adobeToAdjustments(d: AdobeDevelop): Record<string, any> {
     ...v3.effects,
     vignette_amount: clamp(n('PostCropVignetteAmount'), -100, 100),
     vignette_midpoint: clamp(n('PostCropVignetteMidpoint', 50), 0, 100),
+    vignette_shaped: true,
     vignette_roundness: clamp(n('PostCropVignetteRoundness'), -100, 100),
     vignette_feather: clamp(n('PostCropVignetteFeather', 50), 0, 100),
     grain_amount: clamp(n('GrainAmount'), 0, 100),

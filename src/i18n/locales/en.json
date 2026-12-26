@@ -2331,7 +2331,7 @@
     "curveChannel": "Curve channel",
     "curveGraph": "Tone curve: input brightness horizontally, output vertically",
     "curveGreen": "Green",
-    "curveHelp": "Adjust brightness without reversing tones. The curve continues above white to preserve highlight headroom.",
+    "curveHelp": "Black to white as shown, left to right. Bends brightness and leaves colour alone.",
     "curveLuminance": "Luminance",
     "curvePoint1": "Lower curve",
     "curvePoint2": "Middle curve",

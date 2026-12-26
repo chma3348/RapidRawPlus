@@ -1213,6 +1213,75 @@ fn pinned_pipeline_contracts(context: &GpuContext) {
 /// The behaviours changed alongside the soft gamut mapper: wheels keyed to the
 /// tone-mapped image, a shadow wheel that can lift black, and out-of-gamut
 /// colours that stay distinguishable.
+/// A curve on the tones on screen bends them exactly as drawn, white stays
+/// white, and a lifted curve darkens nothing, whichever way it is rendered.
+#[test]
+fn a_curve_bends_the_tones_on_screen() {
+    use darkroom_index::color_engine::controls::Controls;
+    let engine = ColorEngine::new(gpu()).unwrap();
+    let line = Controls::IDENTITY_CURVE;
+    for (reference, rendering) in [
+        (ReferenceDomain::Scene, OutputRendering::SceneLuminanceV2),
+        (ReferenceDomain::Display, OutputRendering::DisplayGamutV2),
+    ] {
+        let mut c = config();
+        c.source.transfer = Transfer::DavinciIntermediate;
+        c.source.reference = reference;
+        c.output_rendering = rendering;
+        c.controls.curve_on_screen = true;
+        let ramp = ImageBuffer::from_fn(2049, 1, |x, _| {
+            let v = x as f32 / 2048.;
+            Rgba([v, v, v, 1.])
+        });
+        let shown = |c: &PipelineConfig| {
+            engine
+                .render(&ramp, &RenderPlan::build(c.clone()).unwrap(), false)
+                .unwrap()
+                .encoded_srgb
+        };
+        let base = shown(&c);
+        for curve in [
+            [0., 0.35, 0.62, 0.84, 1.],
+            [0., 0.15, 0.5, 0.85, 1.],
+            [0., 0.12, 0.35, 0.62, 1.],
+        ] {
+            let mut bent = c.clone();
+            bent.controls.curve = curve;
+            let mut red = c.clone();
+            red.controls.channel_curves = [curve, line, line];
+            let mut all = c.clone();
+            all.controls.channel_curves = [curve; 3];
+            let (bent, red, all) = (shown(&bent), shown(&red), shown(&all));
+            let lifts = curve.iter().zip(line).all(|(a, b)| *a >= b);
+            let mut last = 0.;
+            for (x, b) in base.pixels().enumerate() {
+                let (p, q) = (bent.get_pixel(x as u32, 0), all.get_pixel(x as u32, 0));
+                assert!((p[1] - q[1]).abs() < 0.004, "{rendering:?}: {p:?} {q:?}");
+                assert!(p[1] >= last - 1e-4, "tones reversed at {x}");
+                last = p[1];
+                assert!(!lifts || p[1] >= b[1] - 0.002, "{b:?} darkened to {p:?}");
+                for (k, y) in line.iter().zip(curve) {
+                    assert!(
+                        (b[1] - k).abs() > 0.0005 || (p[1] - y).abs() < 0.006,
+                        "{rendering:?} {curve:?}: {} came out {}, not {y}",
+                        b[1],
+                        p[1]
+                    );
+                }
+                let r = red.get_pixel(x as u32, 0);
+                if lifts && (0.1..0.9).contains(&b[1]) {
+                    assert!(r[0] > b[0], "a lifted red curve lowered red");
+                }
+            }
+            assert!(last > 0.996, "white came out {last}");
+        }
+        // Saved without the marker, a curve keeps its earlier reading.
+        let mut old = c.clone();
+        old.controls.curve_on_screen = false;
+        assert_eq!(shown(&old), base);
+    }
+}
+
 /// RGB curves act per channel in DaVinci Intermediate.
 fn channel_curve_contracts(engine: &ColorEngine) {
     let mut c = config();
@@ -2325,6 +2394,71 @@ fn the_strongest_blues_are_still_blue() {
 
 /// Roundness changes where a vignette falls, never how dark the frame gets:
 /// at +100 it used to darken every pixel as much as the corner.
+/// Grain belongs to the photograph, not to what is left of it: cropping
+/// must not make it coarser or stronger. And a mask's lighting sliders act
+/// as the global ones do on a photo whose Exposure has been moved.
+#[test]
+fn cropping_keeps_the_grain_and_exposure_keeps_masks_true() {
+    use darkroom_index::color_engine::application::render_for_output;
+    use serde_json::json;
+    let context = gpu();
+    let directory = tempfile::tempdir().unwrap();
+    let photo = directory.path().join("plain.png");
+    ImageBuffer::from_pixel(1800, 1200, Rgba([120u8, 120, 120, 255]))
+        .save(&photo)
+        .unwrap();
+    let render = |path: &std::path::Path, edits: serde_json::Value| {
+        let state = darkroom_index::AppState::default();
+        render_for_output(&context, &state, path.to_str().unwrap(), &edits, None)
+            .unwrap()
+            .encoded_srgb
+    };
+    let spread = |crop: serde_json::Value| {
+        let v = render(
+            &photo,
+            json!({"processVersion":3,"v3LightFrom":"photo","crop":crop,"masks":[],
+                "v3":{"effects":{"grain_amount":50}}}),
+        );
+        let (w, h) = v.dimensions();
+        let part: Vec<f32> = (0..200 * 200)
+            .map(|i| v.get_pixel(w / 2 - 100 + i % 200, h / 2 - 100 + i / 200)[1])
+            .collect();
+        let mean = part.iter().sum::<f32>() / part.len() as f32;
+        (part.iter().map(|p| (p - mean).powi(2)).sum::<f32>() / part.len() as f32).sqrt()
+    };
+    let whole = spread(json!(null));
+    let part = spread(json!({"x":600,"y":400,"width":450,"height":300}));
+    assert!(
+        whole > 0.005 && (part / whole - 1.).abs() < 0.12,
+        "{whole} {part}"
+    );
+
+    let busy = directory.path().join("busy.png");
+    busy_photo(&busy, 900, 600);
+    for slider in ["highlights", "whites"] {
+        let global = json!({"processVersion":3,"exposure":1.2,slider:-70,"masks":[]});
+        let inside = json!({"processVersion":3,"exposure":1.2,"masks":[{
+            "id":"m","name":"m","visible":true,"invert":false,"opacity":100,
+            "adjustments":{slider:-70},
+            "subMasks":[{"id":"a","type":"all","visible":true,"mode":"additive",
+                "parameters":{"steady":true}}]}]});
+        let neither = json!({"processVersion":3,"exposure":1.2,"masks":[]});
+        let [g, m, n] = [global, inside, neither].map(|e| render(&busy, e));
+        let apart = |a: &ImageBuffer<Rgba<f32>, Vec<f32>>| {
+            a.iter()
+                .zip(g.iter())
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+        };
+        assert!(
+            apart(&m) < 0.35 * apart(&n),
+            "{slider}: {} {}",
+            apart(&m),
+            apart(&n)
+        );
+    }
+}
+
 #[test]
 fn vignette_roundness_is_a_shape() {
     let engine = ColorEngine::new(gpu()).unwrap();
@@ -2333,6 +2467,7 @@ fn vignette_roundness_is_a_shape() {
         let mut c = config();
         c.controls.effects.vignette_amount = -70.0;
         c.controls.effects.vignette_roundness = roundness;
+        c.controls.effects.vignette_shaped = true;
         let mut plan = RenderPlan::build(c).unwrap();
         plan.set_render_scale(1.0);
         engine.render(&grey, &plan, false).unwrap().encoded_srgb
@@ -2563,27 +2698,32 @@ fn an_export_in_bands_is_exactly_the_whole() {
     use darkroom_index::color_engine::application::{render_for_export, render_for_output};
     let context = gpu();
     let directory = tempfile::tempdir().unwrap();
-    let photo = directory.path().join("bands.png");
-    busy_photo(&photo, 4200, 6000);
-    let path = photo.to_str().unwrap();
-    for (name, edits) in wide_reaching_edits() {
-        let state = darkroom_index::AppState::default();
-        let whole = render_for_output(&context, &state, path, &edits, None).unwrap();
-        let export = render_for_export(&context, &state, path, &edits, whole.space).unwrap();
-        assert!(export.region.is_none(), "{name}");
-        assert_eq!(export.full_size, whole.full_size, "{name}");
-        assert_eq!(
-            export.encoded_srgb.dimensions(),
-            whole.encoded_srgb.dimensions()
-        );
-        let worst = export
-            .encoded_srgb
-            .as_raw()
-            .iter()
-            .zip(whole.encoded_srgb.as_raw())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        assert!(worst < 1.0 / 4096.0, "{name}: {worst}");
+    // The wide ones' outer bands, with a margin on one side only, are a
+    // much smaller part of the picture than the bands between them.
+    for (width, height) in [(4200, 6000), (7008, 2336), (6000, 4000)] {
+        let photo = directory.path().join(format!("bands{width}.png"));
+        busy_photo(&photo, width, height);
+        let path = photo.to_str().unwrap();
+        for (name, edits) in wide_reaching_edits() {
+            let state = darkroom_index::AppState::default();
+            let whole = render_for_output(&context, &state, path, &edits, None).unwrap();
+            let export = render_for_export(&context, &state, path, &edits, whole.space)
+                .unwrap_or_else(|e| panic!("{width}x{height}, {name}: {e:#}"));
+            assert!(export.region.is_none(), "{name}");
+            assert_eq!(export.full_size, whole.full_size, "{name}");
+            assert_eq!(
+                export.encoded_srgb.dimensions(),
+                whole.encoded_srgb.dimensions()
+            );
+            let worst = export
+                .encoded_srgb
+                .as_raw()
+                .iter()
+                .zip(whole.encoded_srgb.as_raw())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(worst < 1.0 / 4096.0, "{width}x{height}, {name}: {worst}");
+        }
     }
 }
 

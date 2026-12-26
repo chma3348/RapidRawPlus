@@ -21,13 +21,19 @@ export function ToneCurveControls({ values, update, onDragStateChange }: Section
   const [curveChannel, setCurveChannel] = useState(0);
   const identity = [0, 0.25, 0.5, 0.75, 1];
   const activeCurve = curveChannel === 0 ? values.curve : (values.channel_curves?.[curveChannel - 1] ?? identity);
-  const setActiveCurve = (next: number[]) =>
-    curveChannel === 0
+  const setActiveCurve = (next: number[]) => {
+    // Curves drawn from straight run on the tones as shown; ones saved
+    // before that keep their earlier reading until they are reset.
+    const straight = (c?: number[]) => !c || c.every((v, i) => v === identity[i]);
+    if (!values.curve_on_screen && [values.curve, ...(values.channel_curves ?? [])].every(straight))
+      update('curve_on_screen', true);
+    return curveChannel === 0
       ? update('curve', next)
       : update(
           'channel_curves',
           [0, 1, 2].map((c) => (c === curveChannel - 1 ? next : (values.channel_curves?.[c] ?? identity))),
         );
+  };
   const curveColors = ['currentColor', '#e5484d', '#46a758', '#3e63dd'];
   const curvePath = Array.from(
     { length: 101 },
@@ -55,8 +61,7 @@ export function ToneCurveControls({ values, update, onDragStateChange }: Section
       <p className="mb-2 text-xs text-text-secondary leading-relaxed">
         {curveChannel === 0
           ? t('colorV3.curveHelp', {
-              defaultValue:
-                'Adjust brightness without reversing tones. The curve continues above white to preserve highlight headroom.',
+              defaultValue: 'Black to white as shown, left to right. Bends brightness and leaves colour alone.',
             })
           : t('colorV3.channelCurveHelp', {
               defaultValue: 'Bends one colour channel, so unlike the luminance curve it changes colour.',

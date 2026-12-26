@@ -1812,7 +1812,16 @@ fn region_window(
     let x1 = (rect.0 + rect.2 + margin).min(canvas.0);
     let y1 = (rect.1 + rect.3 + margin).min(canvas.1);
     let area = |w: u32, h: u32| w as u64 * h as u64;
-    if area(x1 - x0, y1 - y0) * 10 > area(canvas.0, canvas.1) * 8 {
+    let covered = if band {
+        // The same answer for every band of a picture: an outer band has a
+        // margin on one side only, and must not be cut out where the ones
+        // between are not.
+        let n = export_bands(canvas);
+        area(canvas.0, canvas.1.div_ceil(n) + margin * (n - 1).min(2))
+    } else {
+        area(x1 - x0, y1 - y0)
+    };
+    if covered * 10 > area(canvas.0, canvas.1) * 8 {
         return Ok(None);
     }
     let ext = (x0, y0, x1 - x0, y1 - y0);
@@ -2311,7 +2320,10 @@ pub fn render_for_export(
             }
             frame = part(i)?;
         }
-        let ((_, y, _, h), _) = frame.region.context("An export band lost its place")?;
+        // Rendered whole after all: that is the export.
+        let Some(((_, y, _, h), _)) = frame.region else {
+            return Ok(frame);
+        };
         whole.as_mut()[y as usize * row..(y + h) as usize * row]
             .copy_from_slice(frame.encoded_srgb.as_raw());
     }
@@ -2867,6 +2879,7 @@ fn render(
     let controls_dehaze = controls.detail.dehaze;
     let initial_blurs = neighbourhood_for(&controls.tone);
     let initial_native = native_p3 && source.color.reference == ReferenceDomain::Scene;
+    let exposed = controls.tone.exposure.exp2();
     let mut initial_plan = plan(
         source.color.clone(),
         controls,
@@ -2874,6 +2887,14 @@ fn render(
         tone_mapper(edits),
     )?;
     initial_plan.set_render_scale(scale);
+    // Edits whose light was measured inside the crop keep its grain too.
+    let photo_edge = if from_crop {
+        1.
+    } else {
+        let short = |(w, h): (u32, u32)| w.min(h) as f32;
+        short(source.pixels.dimensions()) / short(full)
+    };
+    initial_plan.set_photo_edge(photo_edge);
     if let Some(w) = &window {
         initial_plan.set_region(w.ext.0, w.ext.1, canvas.0, canvas.1);
     }
@@ -3029,7 +3050,15 @@ fn render(
         } else {
             let blurs = neighbourhood_for(&local.tone);
             let adds_haze = local.detail.dehaze < 0.;
-            let mut local_plan = plan(working_color.clone(), local, None, None)?;
+            let mut local_plan = plan(
+                working_color.clone(),
+                local,
+                output.clone(),
+                tone_mapper(edits),
+            )?;
+            if mask.is_steady() {
+                local_plan.set_exposed(exposed);
+            }
             if let Some(w) = &window {
                 local_plan.set_region(w.ext.0, w.ext.1, canvas.0, canvas.1);
             }
@@ -3077,6 +3106,7 @@ fn render(
         tone_mapper(edits),
     )?;
     final_plan.set_render_scale(scale);
+    final_plan.set_photo_edge(photo_edge);
     if let Some(w) = &window {
         final_plan.set_region(w.ext.0, w.ext.1, canvas.0, canvas.1);
     }

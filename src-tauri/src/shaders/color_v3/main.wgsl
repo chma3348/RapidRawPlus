@@ -42,6 +42,8 @@ struct Parameters {
     haze_style: vec4<f32>,
     haze_up: vec4<f32>,
     region: vec4<u32>,
+    screen_tones: array<vec4<f32>,65>,
+    screen_white: vec4<f32>,
 }
 @group(0) @binding(0) var<storage, read> source: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> results: array<vec4<f32>>;
@@ -217,7 +219,11 @@ fn vignette(rgb: vec3<f32>, position: vec2<f32>, dims: vec2<f32>) -> vec3<f32> {
     let uv = (position / dims - vec2<f32>(0.5)) * 2.0;
     let aspect = dims.y / dims.x;
     var reach: f32;
-    if v.z < 0.0 {
+    if parameters.effects[2].z == 0.0 {
+        // As saved before Roundness was a shape.
+        let shaped = sign(uv) * pow(abs(uv), vec2<f32>(1.0 - v.z));
+        reach = length(shaped * vec2<f32>(1.0, aspect)) / max(length(vec2<f32>(1.0, aspect)), 1e-4);
+    } else if v.z < 0.0 {
         // Toward the frame's own shape: a rectangle with rounded corners.
         let p = 2.0 - 6.0 * v.z;
         let tall = mix(aspect, 1.0, -v.z);
@@ -363,7 +369,7 @@ fn film_grain(encoded: vec3<f32>, position: vec2<f32>, dims: vec2<f32>) -> vec3<
     let g = parameters.effects[1];
     if g.x <= 0.0 { return encoded; }
     let scale = max(g.w, 1e-4);
-    let short_full = min(dims.x, dims.y) / scale;
+    let short_full = min(dims.x, dims.y) / scale * parameters.effects[2].w;
     // Cell size in full-resolution pixels, and on screen.
     let cell = max(GRAIN_CELL * short_full * pow(max(g.y, 0.0), GRAIN_SIZE_POWER), 0.25);
     let cell_here = cell * scale;

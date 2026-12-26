@@ -249,6 +249,9 @@ export function useEditorActions() {
         }
       }
 
+      // How a LUT is read goes with a LUT, and never without one.
+      delete adjustmentsToApply.lutInputSpace;
+      delete adjustmentsToApply.lutSimExposure;
       adjustmentsToApply = withLutReading(adjustmentsToApply, copiedAdjustments);
 
       // The new engine's settings that the chosen groups cover (Warmth with
@@ -284,11 +287,22 @@ export function useEditorActions() {
       if (selectedImage && pathsToUpdate.includes(selectedImage.path)) {
         const appliedHere: Partial<Adjustments> = { ...adjustmentsToApply };
         fitted.forEach((k) => delete appliedHere[k]);
-        setAdjustments({
-          ...adjustments,
-          ...appliedHere,
-          ...(v3 ? { v3: mergePastedV3(adjustments.v3, v3) } : {}),
-        });
+        const rest = () =>
+          setAdjustments((prev) => ({
+            ...prev,
+            ...appliedHere,
+            ...(v3 ? { v3: mergePastedV3(prev.v3, v3) } : {}),
+          }));
+        // This photo's own masks stay on their subjects through a pasted
+        // Transform or lens correction.
+        const warp = Object.fromEntries(
+          Object.entries(appliedHere).filter(([k]) => /^(transform|lens)[A-Z]/.test(k)),
+        ) as Partial<Adjustments>;
+        if ('masks' in appliedHere || !Object.keys(warp).length) rest();
+        else
+          void applyWarp(warp).then(() => {
+            if (useEditorStore.getState().selectedImage?.path === selectedImage.path) rest();
+          });
       }
 
       invoke(Invokes.ApplyAdjustmentsToPaths, {

@@ -164,6 +164,45 @@ fn channel_curve(v: f32, channel: u32) -> f32 {
     return decode_component(y, 2u);
 }
 
+// Curves on the tones on screen, as Lightroom's: `x` (a grey's DaVinci
+// Intermediate value) is looked up as the tone the rendering shows it at,
+// that tone goes through the curve, and `x` moves to the value shown there.
+// Black and white stay where they are, whatever the rendering.
+fn screen_tone(i: u32) -> f32 {
+    return parameters.screen_tones[i / 4u][i % 4u];
+}
+fn value_shown_at(tone: f32) -> f32 {
+    var low = 0u;
+    var high = 256u;
+    while high - low > 1u {
+        let mid = (low + high) / 2u;
+        if screen_tone(mid) < tone { low = mid; } else { high = mid; }
+    }
+    let a = screen_tone(low);
+    let b = screen_tone(high);
+    return (f32(low) + clamp((tone - a) / max(b - a, 1e-9), 0.0, 1.0)) / 256.0;
+}
+// `which`: 0 the luminance curve, 1 to 3 red, green and blue.
+fn screen_curve(v: f32, which: u32) -> f32 {
+    let x = encode_intermediate(v);
+    // Past white on screen, every value moves as white's edge does, so the
+    // room above it survives and nothing jumps.
+    let at = clamp(x, 0.0, parameters.screen_white.x) * 256.0;
+    let step = min(u32(at), 255u);
+    let tone = mix(screen_tone(step), screen_tone(step + 1u), at - f32(step));
+    let i = min(u32(tone * 4.0), 3u);
+    let t = tone * 4.0 - f32(i);
+    var a = parameters.curve[i];
+    var b = parameters.curve[i + 1u];
+    if which > 0u {
+        a = parameters.channel_curves[(which - 1u) * 5u + i];
+        b = parameters.channel_curves[(which - 1u) * 5u + i + 1u];
+    }
+    let bent = (2.0*t*t*t - 3.0*t*t + 1.0) * a.x + (t*t*t - 2.0*t*t + t) * a.y * 0.25
+        + (-2.0*t*t*t + 3.0*t*t) * b.x + (t*t*t - t*t) * b.y * 0.25;
+    return decode_component(x + value_shown_at(bent) - value_shown_at(tone), 2u);
+}
+
 // The Basic panel, shared with the previous engine and run through its own
 // functions (tone_v2.wgsl) in its order — EV shift, brightness, then
 // contrast, shadows, whites and blacks, then highlights — on linear sRGB, the
@@ -468,6 +507,10 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
     var seen=0.0;
     let amounts=zone_amounts();
     if any(amounts != vec4<f32>(0.0)) {
+        // As the picture was before the exposure it already has, which is
+        // how `key` and the detail base saw it.
+        let before=balanced/parameters.tone.y;
+        toned=before;
         // The regional key, carried along as each zone moves it.
         var regional=key;
         var parts=vec4<f32>(0.0);
@@ -499,12 +542,13 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
             }
             toned=mix(together, each, per_channel);
         }
-        let own_luma=log_luma709(balanced);
+        let own_luma=log_luma709(before);
         toned=shadows_finish(toned, parts.y*parameters.zone_style[3][1], own_luma, detail_base);
         toned=highlights_finish(toned, parts.z*parameters.zone_style[3][2], own_luma, detail_base);
-        let y0=dot(max(balanced,vec3<f32>(0.0)),vec3<f32>(0.2126,0.7152,0.0722));
+        let y0=dot(max(before,vec3<f32>(0.0)),vec3<f32>(0.2126,0.7152,0.0722));
         let y1=dot(max(toned,vec3<f32>(0.0)),vec3<f32>(0.2126,0.7152,0.0722));
         if y0 > 1e-6 && y1 > 1e-6 { seen=log2(clamp(y1/y0, 1e-4, 64.0)); }
+        toned*=parameters.tone.y;
     }
     toned=haze_veil(toned);
     // The previous engine's controls see the picture as the zones left it.
@@ -525,13 +569,17 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
     // scaling.
     if parameters.flags.y == 1u {
         var t=max(lit,floor);
-        t=tone_curve(t);
+        if parameters.curve_flags.y == 1u { t=max(screen_curve(t,0u),0.0); } else { t=tone_curve(t); }
         scale=mix(1.0,t/max(lit,floor),smoothstep(0.0,floor,lit));
     }
     rgb*=scale;
     var graded_y=y*scale;
     if parameters.curve_flags.x == 1u {
-        rgb = vec3<f32>(channel_curve(rgb.r, 0u), channel_curve(rgb.g, 1u), channel_curve(rgb.b, 2u));
+        if parameters.curve_flags.y == 1u {
+            rgb = vec3<f32>(screen_curve(rgb.r, 1u), screen_curve(rgb.g, 2u), screen_curve(rgb.b, 3u));
+        } else {
+            rgb = vec3<f32>(channel_curve(rgb.r, 0u), channel_curve(rgb.g, 1u), channel_curve(rgb.b, 2u));
+        }
         // The wheels read the same image the ranges select from: after the
         // curves, which move luminance too.
         graded_y = work_luminance(rgb);
@@ -611,7 +659,9 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
     let room=colour_room(rgb);
     var band_chroma=exp2(delta.y*MIXER_SATURATE*sat_reach*room);
     if delta.y<0.0 { band_chroma=max(1.0+delta.y*sat_reach,0.0); }
-    let band_lightness=select(MIXER_LIGHTEN,MIXER_DARKEN,delta.z<0.0)*vivid;
+    // Darkening eases off toward white too: there the least tint reads as a
+    // vivid colour, and pale skies came out in solid patches.
+    let band_lightness=select(MIXER_LIGHTEN,MIXER_DARKEN*room,delta.z<0.0)*vivid;
     vibrance=1.0+(vibrance-1.0)*select(1.0,room,vibrance>1.0);
     // The share of a boost made on screen values: a strong blue's, in a
     // finished picture.

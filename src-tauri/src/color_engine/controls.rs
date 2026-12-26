@@ -24,6 +24,9 @@ pub struct Effects {
     pub vignette_midpoint: f32,
     /// -100..100: from rectangular to round.
     pub vignette_roundness: f32,
+    /// Roundness as a shape, from a rounded rectangle to a circle. Off for
+    /// vignettes saved while it also darkened or cleared the whole frame.
+    pub vignette_shaped: bool,
     /// 0..100: how gradual the falloff is.
     pub vignette_feather: f32,
     pub grain_amount: f32,
@@ -51,6 +54,7 @@ impl Default for Effects {
             vignette_amount: 0.,
             vignette_midpoint: 50.,
             vignette_roundness: 0.,
+            vignette_shaped: false,
             vignette_feather: 50.,
             grain_amount: 0.,
             grain_size: 25.,
@@ -232,6 +236,11 @@ pub struct Controls {
     /// channel in DaVinci Intermediate — the encoding Resolve's own curves
     /// act in — so, unlike the luminance curve, they change colour too.
     pub channel_curves: [[f32; 5]; 3],
+    /// Both kinds of curve run from black to white as shown on screen, as
+    /// Lightroom's do. Off for curves saved before that, which keep the scene
+    /// encodings above: their right-hand end sits at the scene's white, well
+    /// short of the brightest tones on screen.
+    pub curve_on_screen: bool,
     pub ranges: Vec<ColorRange>,
     /// Spatial controls, applied as their own stage before the pointwise GPU
     /// pass. Older v3 settings without this load as neutral.
@@ -259,6 +268,7 @@ impl Default for Controls {
             grading: [[0.; 3]; 4],
             curve: Self::IDENTITY_CURVE,
             channel_curves: [Self::IDENTITY_CURVE; 3],
+            curve_on_screen: false,
             ranges: Vec::new(),
             detail: super::detail::Detail::default(),
             effects: Effects::default(),
@@ -365,6 +375,7 @@ impl Controls {
                         pivot: self.tone.pivot,
                         ..Tone::default()
                     },
+                    curve_on_screen: self.curve_on_screen,
                     ranges: self.ranges.clone(),
                     detail: self.detail.clone(),
                     effects: self.effects.clone(),

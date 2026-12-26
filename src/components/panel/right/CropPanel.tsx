@@ -375,15 +375,9 @@ export default function CropPanel() {
 
     setOverlay('thirds');
 
-    setAdjustments((prev: Adjustments) => ({
-      ...prev,
-      // Reset returns to free cropping, the default.
-      aspectRatio: null,
-      crop: INITIAL_ADJUSTMENTS.crop,
-      flipHorizontal: INITIAL_ADJUSTMENTS.flipHorizontal ?? false,
-      flipVertical: INITIAL_ADJUSTMENTS.flipVertical ?? false,
-      orientationSteps: INITIAL_ADJUSTMENTS.orientationSteps ?? 0,
-      rotation: INITIAL_ADJUSTMENTS.rotation ?? 0,
+    // Masks follow Transform and lens correction out first, then the turn,
+    // flip and straightening, which carry them on their own.
+    void applyWarp({
       transformDistortion: INITIAL_ADJUSTMENTS.transformDistortion ?? 0,
       transformVertical: INITIAL_ADJUSTMENTS.transformVertical ?? 0,
       transformHorizontal: INITIAL_ADJUSTMENTS.transformHorizontal ?? 0,
@@ -401,7 +395,19 @@ export default function CropPanel() {
       lensTcaEnabled: INITIAL_ADJUSTMENTS.lensTcaEnabled,
       lensVignetteEnabled: INITIAL_ADJUSTMENTS.lensVignetteEnabled,
       lensDistortionParams: INITIAL_ADJUSTMENTS.lensDistortionParams,
-    }));
+    }).then(() => {
+      if (useEditorStore.getState().selectedImage?.path !== selectedImage?.path) return;
+      setAdjustments((prev: Adjustments) => ({
+        ...prev,
+        // Reset returns to free cropping, the default.
+        aspectRatio: null,
+        crop: INITIAL_ADJUSTMENTS.crop,
+        flipHorizontal: INITIAL_ADJUSTMENTS.flipHorizontal ?? false,
+        flipVertical: INITIAL_ADJUSTMENTS.flipVertical ?? false,
+        orientationSteps: INITIAL_ADJUSTMENTS.orientationSteps ?? 0,
+        rotation: INITIAL_ADJUSTMENTS.rotation ?? 0,
+      }));
+    });
   };
 
   const isPresetActive = (preset: CropPreset) => preset === activePreset;
