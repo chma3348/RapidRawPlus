@@ -2198,6 +2198,42 @@ fn new_things(
     }
     // A balloon is given one too, hanging in the sky below it.
     keep_joined_to(&thing, &mut shade);
+    // Its outline may leave a part of it out for being as dark as the ground,
+    // and grass came through the side of a basket. Such a notch has the thing
+    // on most sides, where a shadow has it on one, and the ground's own
+    // details, still to be seen in a shadow, are not in it.
+    let mut notches = thing.clone();
+    let width = thing.iter().filter(|t| **t).count() as f32;
+    close(&mut notches, w, h, width.sqrt() * 0.12);
+    for (i, n) in notches.iter_mut().enumerate() {
+        *n &= core[i] && !thing[i];
+    }
+    open(&mut notches, w, h, 2.);
+    let (labels, _) = mask_components(&as_mask(w, h, |i| notches[i]), 127);
+    // Of each: pixels, those unlike the ground, its sides, those by the thing.
+    let mut each = vec![[0f32; 4]; labels.len() + 1];
+    for y in 4..h.saturating_sub(4) {
+        for x in 4..w.saturating_sub(4) {
+            let i = y * w + x;
+            if !notches[i] {
+                continue;
+            }
+            let other = same[i] != 0. && same[i] < 0.3 && fresh[i] > much * 0.5;
+            let of = &mut each[labels[i] as usize];
+            of[0] += 1.;
+            of[1] += other as u8 as f32;
+            for next in [i - 4, i + 4, i - 4 * w, i + 4 * w] {
+                if !notches[next] {
+                    of[2] += 1.;
+                    of[3] += thing[next] as u8 as f32;
+                }
+            }
+        }
+    }
+    for i in (0..w * h).filter(|i| notches[*i]) {
+        let [all, other, sides, by_it] = each[labels[i] as usize];
+        thing[i] |= other > all * 0.4 && by_it > sides * 0.6;
+    }
     // Ground seen through it (between twigs, in a wheel) is the photograph's
     // where its own details are still there.
     let mut seen: Vec<bool> = (0..w * h)
@@ -3166,15 +3202,20 @@ fn cover_over(
     Ok(all)
 }
 
-/// The photograph's grain, in two sizes: the detail of its plainest pieces.
-fn grain_of(done: &Filled, stretch: f32) -> [f32; 2] {
+/// The photograph's grain at each tone from black to white, in two sizes: the
+/// detail of its plainest pieces. Film has far more in its middle tones than
+/// in a bright sky, by which a sandcastle was left without any.
+fn grain_of(done: &Filled, stretch: f32) -> Vec<[f32; 2]> {
+    /// Most that the energy of grain rises over a tenth of the way from black
+    /// to white. More of it is texture.
+    const RISE: f32 = 1.82;
     const SIDE: u32 = 96;
     let (w, h) = done.photo.dimensions();
     let step = (w.max(h) / 24).max(SIDE);
     let places: Vec<(u32, u32)> = (0..(h.saturating_sub(SIDE) / step + 1))
         .flat_map(|y| (0..(w.saturating_sub(SIDE) / step + 1)).map(move |x| (x * step, y * step)))
         .collect();
-    let all: Vec<[f32; 2]> = places
+    let all: Vec<(f32, [f32; 2])> = places
         .par_iter()
         .filter_map(|(x, y)| {
             let (x, y) = (*x, *y);
@@ -3196,22 +3237,26 @@ fn grain_of(done: &Filled, stretch: f32) -> [f32; 2] {
             if lost.count() as f32 > n * 0.02 {
                 return None;
             }
-            Some(crate::texture_copy::detail(
-                &piece,
-                area.w as usize,
-                area.h as usize,
-                stretch,
-            ))
+            let tone = piece.iter().sum::<f32>() / (n * 3.);
+            let (w, h) = (area.w as usize, area.h as usize);
+            let detail = crate::texture_copy::detail(&piece, w, h, stretch);
+            Some((tone, detail))
         })
         .collect();
-    if all.is_empty() {
-        return [0.; 2];
-    }
-    std::array::from_fn(|n| {
-        let mut all: Vec<f32> = all.iter().map(|d| d[n]).collect();
-        all.sort_unstable_by(f32::total_cmp);
-        all[all.len() / 20]
-    })
+    let tones = crate::texture_copy::TONES;
+    (0..tones)
+        .map(|t| {
+            let at = t as f32 / (tones - 1) as f32;
+            std::array::from_fn(|n| {
+                let seen = |(tone, detail): &(f32, [f32; 2])| {
+                    detail[n] * RISE.powf((tone - at).abs() * 10.)
+                };
+                let mut some: Vec<f32> = all.iter().map(seen).collect();
+                some.sort_unstable_by(f32::total_cmp);
+                some.get(some.len() / 20).copied().unwrap_or(0.)
+            })
+        })
+        .collect()
 }
 
 /// Gives what was laid the photograph's own fine texture and grain, and a new
@@ -4110,6 +4155,37 @@ mod tests {
     }
 
     #[test]
+    fn grass_does_not_come_through_the_dark_side_of_a_basket() {
+        let basket = |x: u32, y: u32| (100..300).contains(&x) && (100..300).contains(&y);
+        let dark = |x: u32, y: u32| (170..200).contains(&x) && (100..240).contains(&y);
+        let shadow = |x: u32, y: u32| (100..300).contains(&x) && (300..330).contains(&y);
+        let grass = |x: u32, y: u32| 0.4 + 0.2 * rough(x, y, 0, 3);
+        let photo = Picture::from_fn(400, 400, |x, y| Rgb([grass(x, y); 3]));
+        let painted = Picture::from_fn(400, 400, |x, y| {
+            Rgb(if dark(x, y) {
+                [0.2 + 0.2 * rough(x, y, 1, 3); 3]
+            } else if basket(x, y) {
+                [0.9, 0.7, 0.4]
+            } else if shadow(x, y) {
+                [grass(x, y) * 0.5; 3]
+            } else {
+                [grass(x, y); 3]
+            })
+        });
+        let found = new_in(&photo, &painted, &mut |_| {
+            Some(as_mask(400, 400, |i| {
+                let (x, y) = (i as u32 % 400, i as u32 / 400);
+                basket(x, y) && !dark(x, y)
+            }))
+        });
+        let at = |x: usize, y: usize| y * 400 + x;
+        for y in (110..230).step_by(6) {
+            assert!(found.thing[at(185, y)] > 0.9, "grass at {y}");
+        }
+        assert!(found.thing[at(200, 316)] < 0.1 && found.shade[at(200, 316)] > 0.9);
+    }
+
+    #[test]
     fn a_blue_shadow_across_a_road_has_no_holes() {
         let cone = |x: u32, y: u32| (150..250).contains(&x) && (100..240).contains(&y);
         let shadow = |x: u32, y: u32| (150..320).contains(&x) && (240..290).contains(&y);
@@ -4308,6 +4384,29 @@ mod tests {
     }
 
     #[test]
+    fn film_has_more_grain_in_its_middle_tones_than_in_a_bright_sky() {
+        // The sky above, plain sand below, and rough grass as dark as a coat.
+        let photo = Deep::from_fn(900, 900, |x, y| {
+            let (tone, grain) = match y {
+                0..300 => (0.85, 0.02),
+                300..600 => (0.6, 0.06),
+                _ => (0.4, 0.5),
+            };
+            let v = tone + grain * (rough(x, y, 0, 1) - 0.5);
+            Rgb([(v * 65535.) as u16; 3])
+        });
+        let changed = GrayImage::new(900, 900);
+        let grain = grain_of(&Filled { photo, changed }, 1.);
+        let at = |tone: f32| grain[(tone * 31.) as usize][0].sqrt();
+        assert!(at(0.6) > at(0.85) * 1.9, "{} {}", at(0.6), at(0.85));
+        assert!(
+            at(0.4) < at(0.6) * 2.5,
+            "grass is no grain: {}",
+            at(0.4) / at(0.6)
+        );
+    }
+
+    #[test]
     fn new_cloth_gets_the_grain_of_the_photo_and_no_texture() {
         // All about it is rough, as dark as it is.
         let (w, h) = (300usize, 300usize);
@@ -4325,7 +4424,7 @@ mod tests {
                 .map(|i| cloth((i % w) as u32, (i / w) as u32) as u8 as f32)
                 .collect();
             let cover = share.clone();
-            let grain = [grain * grain * 3.; 2];
+            let grain = vec![[grain * grain * 3.; 2]; crate::texture_copy::TONES];
             let fresh = crate::texture_copy::Fresh { share, grain };
             crate::texture_copy::add(&mut picture, w, h, &cover, Some(&fresh), 1.5, 1);
             let inside = (115..185).flat_map(|x| (115..185).map(move |y| (x, y)));

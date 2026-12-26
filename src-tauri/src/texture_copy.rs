@@ -11,6 +11,8 @@ use rayon::prelude::*;
 
 /// Samples each way in a compared patch.
 const SIDE: i32 = 5;
+/// Steps from black to white in which grain is told apart.
+pub const TONES: usize = 32;
 
 fn noise(mut v: u64) -> u64 {
     v = (v ^ (v >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -73,10 +75,11 @@ pub fn detail(picture: &[f32], w: usize, h: usize, stretch: f32) -> [f32; 2] {
 }
 
 /// What is new in a photograph, by share of each pixel, and the photograph's
-/// own grain: a new thing gets that, and none of the texture round about.
+/// own grain at each of the `TONES`: a new thing gets that, and none of the
+/// texture round about.
 pub struct Fresh {
     pub share: Vec<f32>,
-    pub grain: [f32; 2],
+    pub grain: Vec<[f32; 2]>,
 }
 
 /// Adds texture where `cover` is above nothing, as far as it says, to what
@@ -235,7 +238,7 @@ pub fn add(
         let energy = |i: usize| energy[i * 3] + energy[i * 3 + 1] + energy[i * 3 + 2];
         // The photograph's plain grain at each tone, and how much there is to
         // see at each spot: a smooth one gets no more than plain grain.
-        let mut plain: Vec<Vec<f32>> = vec![Vec::new(); 32];
+        let mut plain: Vec<Vec<f32>> = vec![Vec::new(); TONES];
         for (x, y) in sources.iter().step_by(3) {
             let i = *y as usize * w + *x as usize;
             plain[tone(i)].push(energy(i));
@@ -253,7 +256,7 @@ pub fn add(
         // Grain changes little from one tone to the next. More of it at one
         // is texture: all that is so dark is rough stone, and a dark pot
         // would be given its specks. A tone not seen goes by those that are.
-        let plain: Vec<f32> = (0..32usize)
+        let plain: Vec<f32> = (0..TONES)
             .map(|t| {
                 let near = |(o, p): (usize, &f32)| p * (1. + o.abs_diff(t) as f32 * 0.12);
                 let all = plain.iter().enumerate();
@@ -281,7 +284,8 @@ pub fn add(
                 let mut most = plain[tone(*i)] * 2. + seen * 6.;
                 if let Some(f) = fresh {
                     // Cloth was given the grain of the planks behind it.
-                    most = most.min(there) * (1. - f.share[*i]) + f.grain[n] * f.share[*i];
+                    most =
+                        most.min(there) * (1. - f.share[*i]) + f.grain[tone(*i)][n] * f.share[*i];
                 }
                 let missing = (there.min(most) - energy(*i)) / there;
                 let trust = (-d / 0.02).exp() * missing.max(0.).sqrt();
