@@ -703,10 +703,17 @@ fn hold_to(photo: Extremes, painted: &mut Picture, cover: &[f32]) {
     // Haze lies over it as it does over the rest, in its own colour.
     let haze = light(photo.black);
     let lift = (haze.min(0.3) - light(own.black)).max(0.) / haze.max(0.01);
+    // A cream or red one is no white: told that white is the blue of the sky
+    // there, a balloon lost its red. Of that only the brightness is held.
+    let most = own.white.iter().fold(0f32, |m, v| m.max(*v)).max(0.01);
+    let least = own.white.iter().fold(1f32, |m, v| m.min(*v));
+    let plain = 1. - (((most - least) / most - 0.1) / 0.15).clamp(0., 1.);
+    let dim = (white / light(own.white).max(0.01)).min(1.);
     let map: [(f32, f32); 3] = std::array::from_fn(|c| {
         let low = own.black[c] + lift * photo.black[c];
         let high = if white > 0.7 && top > 0. {
-            own.white[c].min(photo.white[c].max(0.75 * top))
+            let as_white = own.white[c].min(photo.white[c].max(0.75 * top));
+            as_white * plain + own.white[c] * dim * (1. - plain)
         } else {
             own.white[c]
         };
@@ -1693,17 +1700,31 @@ struct Laid {
     cover: ImageBuffer<Luma<f32>, Vec<f32>>,
     /// How many of the photograph's pixels one of the picture's covers.
     stretch: f32,
+    /// How far each pixel is of a thing that was asked for, and not of the
+    /// ground, if there is one.
+    thing: Option<ImageBuffer<Luma<f32>, Vec<f32>>>,
 }
 
 impl Laid {
     fn together(all: Vec<Laid>) -> Option<Laid> {
         let area = all.iter().map(|l| l.area).reduce(Area::around)?;
         let mut cover = ImageBuffer::new(area.w, area.h);
+        let mut thing = all
+            .iter()
+            .any(|l| l.thing.is_some())
+            .then(|| ImageBuffer::new(area.w, area.h));
         for l in &all {
             let (dx, dy) = (l.area.x - area.x, l.area.y - area.y);
-            for (x, y, a) in l.cover.enumerate_pixels() {
-                let at: &mut Luma<f32> = cover.get_pixel_mut(x + dx, y + dy);
-                at[0] = at[0].max(a[0]);
+            let put = |from: &ImageBuffer<Luma<f32>, Vec<f32>>,
+                       to: &mut ImageBuffer<Luma<f32>, Vec<f32>>| {
+                for (x, y, a) in from.enumerate_pixels() {
+                    let at = to.get_pixel_mut(x + dx, y + dy);
+                    at[0] = at[0].max(a[0]);
+                }
+            };
+            put(&l.cover, &mut cover);
+            if let (Some(from), Some(to)) = (&l.thing, &mut thing) {
+                put(from, to);
             }
         }
         let stretch = all.iter().fold(0f32, |m, l| m.max(l.stretch));
@@ -1711,6 +1732,7 @@ impl Laid {
             area,
             cover,
             stretch,
+            thing,
         })
     }
 }
@@ -1897,9 +1919,9 @@ fn new_things(
     }
     // Up in the sky whatever hangs on it is of it too, on lines so thin that
     // they hardly differ: a paraglider's, with the pilot under them.
-    let (mut lines, mut hangs) = (vec![0.; w * h], vec![false; w * h]);
+    let mut hangs = vec![false; w * h];
     if sky {
-        lines = fine_lines(&g, &strong, w, h);
+        let lines = fine_lines(&g, &strong, w, h);
         let part: Vec<bool> = (0..w * h).map(|i| strong[i] || lines[i] > 0.5).collect();
         let near = distance(&part, w, h);
         let joined = as_mask(w, h, |i| near[i] <= 3. && far[i] < long * past);
@@ -2109,41 +2131,135 @@ fn new_things(
     open(&mut anew, w, h, 5.);
     let anew: Vec<f32> = anew.iter().map(|a| *a as u8 as f32).collect();
     let thing: Vec<f32> = thing.iter().map(|c| *c as u8 as f32).collect();
-    let thing = blur(&thing, w, h, 1, 1.5);
     New::Thing(Found {
-        thing: (0..w * h)
-            .map(|i| thing[i].max(if hangs[i] { lines[i] } else { 0. }))
-            .collect(),
+        thing: blur(&thing, w, h, 1, 1.5),
         shade: blur(&shade, w, h, 1, 2.5),
         anew: blur(&anew, w, h, 1, 3.),
     })
 }
 
-/// How far each pixel of a painted sky is on a thin line across it, apart
-/// from the `strong` changes: unlike the calm sky round it, by more than that
-/// varies itself.
-fn fine_lines(painted: &[f32], strong: &[bool], w: usize, h: usize) -> Vec<f32> {
+/// How each pixel of a painted sky differs from the calm sky round it, and by
+/// how much that varies itself, apart from the `strong` changes.
+fn off_the_sky(painted: &[f32], strong: &[bool], w: usize, h: usize) -> (Vec<[f32; 3]>, f32) {
     let near = distance(strong, w, h);
     let sky: Vec<f32> = near.iter().map(|d| (*d > 4.) as u8 as f32).collect();
     let seen: Vec<f32> = (0..w * h * 3).map(|i| painted[i] * sky[i / 3]).collect();
     let (sum, share) = (blur(&seen, w, h, 3, 6.), blur(&sky, w, h, 1, 6.));
-    let apart: Vec<f32> = (0..w * h)
+    let apart: Vec<[f32; 3]> = (0..w * h)
         .map(|i| {
             if share[i] < 0.02 {
-                return 0.;
+                return [0.; 3];
             }
-            let off = |c: usize| (painted[i * 3 + c] - sum[i * 3 + c] / share[i]).abs();
-            off(0).max(off(1)).max(off(2))
+            std::array::from_fn(|c| painted[i * 3 + c] - sum[i * 3 + c] / share[i])
         })
         .collect();
     let calm = (0..w * h).filter(|i| near[*i] > 4.);
-    let mut calm: Vec<f32> = calm.map(|i| apart[i]).collect();
+    let mut calm: Vec<f32> = calm.map(|i| most_of(apart[i])).collect();
     calm.sort_unstable_by(f32::total_cmp);
     let usual = calm.get(calm.len() / 2).copied().unwrap_or(0.);
+    (apart, usual)
+}
+
+fn most_of(off: [f32; 3]) -> f32 {
+    off.iter().fold(0., |m, v| m.max(v.abs()))
+}
+
+/// How far each pixel of a painted sky is on a thin line across it that is
+/// plain to see.
+fn fine_lines(painted: &[f32], strong: &[bool], w: usize, h: usize) -> Vec<f32> {
+    let (apart, usual) = off_the_sky(painted, strong, w, h);
     let least = (usual * 4.).max(0.012);
     (apart.iter())
-        .map(|a| ((a - least) / least).clamp(0., 1.))
+        .map(|a| ((most_of(*a) - least) / least).clamp(0., 1.))
         .collect()
+}
+
+/// Which pixels lie between those of `part`: the shape of a band round it.
+fn between(part: &[bool], w: usize, h: usize) -> Vec<bool> {
+    let ends = (0..h).flat_map(|y| {
+        let row = &part[y * w..(y + 1) * w];
+        let first = row.iter().position(|p| *p);
+        let last = row.iter().rposition(|p| *p);
+        [first, last]
+            .into_iter()
+            .flatten()
+            .map(move |x| (x as f32, y as f32))
+    });
+    let ends: Vec<(f32, f32)> = ends.collect();
+    // The leftmost and the rightmost of each row, with no dents.
+    let side = |right: f32| {
+        let mut band: Vec<(f32, f32)> = Vec::new();
+        for p in &ends {
+            while let [.., a, b] = band[..] {
+                let turn = (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0);
+                if turn * right > 0. {
+                    break;
+                }
+                band.pop();
+            }
+            match band.last_mut() {
+                Some(l) if l.1 == p.1 => {
+                    l.0 = if right > 0. {
+                        l.0.max(p.0)
+                    } else {
+                        l.0.min(p.0)
+                    }
+                }
+                _ => band.push(*p),
+            }
+        }
+        move |y: f32| {
+            let n = band.partition_point(|p| p.1 < y);
+            let b = band.get(n)?;
+            let a = band[n.saturating_sub(1)];
+            let t = if b.1 > a.1 {
+                (y - a.1) / (b.1 - a.1)
+            } else {
+                1.
+            };
+            (y >= band[0].1).then_some(a.0 + (b.0 - a.0) * t)
+        }
+    };
+    let (left, right) = (side(-1.), side(1.));
+    (0..h)
+        .flat_map(|y| {
+            let ends = left(y as f32).zip(right(y as f32));
+            (0..w).map(move |x| ends.is_some_and(|(a, b)| x as f32 >= a && x as f32 <= b))
+        })
+        .collect()
+}
+
+/// Lays the lines between the parts of a `thing` up in the sky on `cover`,
+/// as strong as they were painted: a paraglider's are little more than the
+/// grain of the sky they are seen against.
+fn keep_lines(photo: &Picture, painted: &mut Picture, thing: &[f32], cover: &mut [f32]) {
+    const FULL: f32 = 0.08;
+    let (w, h) = (painted.width() as usize, painted.height() as usize);
+    let strong: Vec<bool> = thing.iter().map(|t| *t > 0.05).collect();
+    let (apart, usual) = off_the_sky(painted, &strong, w, h);
+    let least = (usual * 2.).max(0.006);
+    let within = between(&strong, w, h);
+    let seen = as_mask(w, h, |i| {
+        within[i] && !strong[i] && most_of(apart[i]) > least
+    });
+    // Grain is in specks, and a line is not.
+    let (labels, _) = mask_components(&seen, 127);
+    let size = sizes(&labels);
+    let long = (w.max(h) / 25) as f32;
+    let (photo, painted): (&[f32], &mut [f32]) = (photo.as_raw(), &mut *painted);
+    for i in 0..w * h {
+        if labels[i] == 0 || size[labels[i] as usize] < long {
+            continue;
+        }
+        let a = (most_of(apart[i]) / FULL).min(1.) * (1. - cover[i]);
+        let all = a + cover[i];
+        for c in 0..3 {
+            let line = photo[i * 3 + c] + apart[i][c] * (1. - cover[i]) / a.max(1e-6);
+            let at = &mut painted[i * 3 + c];
+            *at = ((line * a + *at * cover[i]) / all.max(1e-6)).clamp(0., 1.);
+        }
+        cover[i] = all;
+    }
 }
 
 /// How many pixels each of the labels has.
@@ -2452,6 +2568,7 @@ fn lay_seen(
         area,
         cover,
         stretch: fw as f32 / w as f32,
+        thing: None,
     }
 }
 
@@ -2727,10 +2844,18 @@ fn add(
     relight(done, area, turn, &seen.photo, &painted, &found, tones);
     hold_to(tones, &mut painted, &found.thing);
     let inside = from_the_end(w, h, sides);
-    let cover = (found.thing.iter().zip(&found.anew).enumerate())
+    let mut cover: Vec<f32> = (found.thing.iter().zip(&found.anew).enumerate())
         .map(|(i, (t, a))| (if cut_off { t * inside(i) } else { *t }).max(a * inside(i)))
         .collect();
-    let laid = lay_seen(done, area, turn, &seen, &painted, cover);
+    if sky {
+        keep_lines(&seen.photo, &mut painted, &found.thing, &mut cover);
+    }
+    let mut laid = lay_seen(done, area, turn, &seen, &painted, cover);
+    let (w, h) = painted.dimensions();
+    let thing = ImageBuffer::<Luma<f32>, _>::from_raw(w, h, found.thing).expect("same size");
+    let (fw, fh) = seen.full;
+    let triangle = imageops::FilterType::Triangle;
+    laid.thing = Some(turn.store(imageops::resize(&thing, fw, fh, triangle)));
     log::info!(
         "[replace] added to {}x{} (stretched {:.1}x) in {:.1}s",
         selected.w,
@@ -2900,6 +3025,7 @@ fn cover_over(
             area,
             cover,
             stretch,
+            thing: None,
         };
         if texture {
             add_texture(done, &laid, seed);
@@ -2916,7 +3042,56 @@ fn cover_over(
     Ok(all)
 }
 
-/// Gives what was laid the photograph's own fine texture and grain. (Having
+/// The photograph's grain, in two sizes: the detail of its plainest pieces.
+fn grain_of(done: &Filled, stretch: f32) -> [f32; 2] {
+    const SIDE: u32 = 96;
+    let (w, h) = done.photo.dimensions();
+    let step = (w.max(h) / 24).max(SIDE);
+    let places: Vec<(u32, u32)> = (0..(h.saturating_sub(SIDE) / step + 1))
+        .flat_map(|y| (0..(w.saturating_sub(SIDE) / step + 1)).map(move |x| (x * step, y * step)))
+        .collect();
+    let all: Vec<[f32; 2]> = places
+        .par_iter()
+        .filter_map(|(x, y)| {
+            let (x, y) = (*x, *y);
+            let area = Area {
+                x,
+                y,
+                w: SIDE.min(w),
+                h: SIDE.min(h),
+            };
+            let new = |(x, y)| done.changed.get_pixel(x, y)[0] > 0;
+            let mut at = (y..y + area.h).flat_map(|y| (x..x + area.w).map(move |x| (x, y)));
+            if at.any(new) {
+                return None;
+            }
+            let piece = to_picture(&cut(&done.photo, area));
+            // Burnt out or black, it has none left to show.
+            let n = (area.w * area.h) as f32;
+            let lost = (piece.pixels()).filter(|p| p.0.iter().any(|v| *v < 0.02 || *v > 0.98));
+            if lost.count() as f32 > n * 0.02 {
+                return None;
+            }
+            Some(crate::texture_copy::detail(
+                &piece,
+                area.w as usize,
+                area.h as usize,
+                stretch,
+            ))
+        })
+        .collect();
+    if all.is_empty() {
+        return [0.; 2];
+    }
+    std::array::from_fn(|n| {
+        let mut all: Vec<f32> = all.iter().map(|d| d[n]).collect();
+        all.sort_unstable_by(f32::total_cmp);
+        all[all.len() / 20]
+    })
+}
+
+/// Gives what was laid the photograph's own fine texture and grain, and a new
+/// thing only the grain. (Having
 /// the model paint it again piece by piece was tried: it took twice as long
 /// and turned gravel to beads and grass to specks.)
 fn add_texture(done: &mut Filled, laid: &Laid, seed: u64) {
@@ -2959,7 +3134,20 @@ fn add_texture(done: &mut Filled, laid: &Laid, seed: u64) {
         .collect();
     let before = picture.clone();
     let (w, h) = (area.w as usize, area.h as usize);
-    crate::texture_copy::add(&mut picture, w, h, &cover, laid.stretch, seed);
+    let fresh = laid.thing.as_ref().map(|thing| {
+        let share = (0..area.h)
+            .flat_map(|y| (0..area.w).map(move |x| (area.x + x, area.y + y)))
+            .map(|(x, y)| {
+                let at = x.checked_sub(laid.area.x).zip(y.checked_sub(laid.area.y));
+                at.and_then(|(x, y)| thing.get_pixel_checked(x, y))
+                    .map_or(0., |t| t[0].clamp(0., 1.))
+            })
+            .collect();
+        let grain = grain_of(done, laid.stretch);
+        crate::texture_copy::Fresh { share, grain }
+    });
+    let fresh = fresh.as_ref();
+    crate::texture_copy::add(&mut picture, w, h, &cover, fresh, laid.stretch, seed);
     for ((x, y, p), old) in picture.enumerate_pixels().zip(before.pixels()) {
         if p != old {
             let to = p.0.map(|v| (v.clamp(0., 1.) * 65535.).round() as u16);
@@ -3903,9 +4091,22 @@ mod tests {
         };
         let at = |x: usize, y: usize| found.thing[y * 400 + x];
         assert!(at(200, 110) > 0.9 && at(198, 275) > 0.9, "wing and pilot");
-        assert!(at(192, 200) > 0.5 && at(203, 200) > 0.5, "the lines");
-        assert!(at(198, 200) < 0.1, "the sky between them stays");
         assert!(at(326, 306) < 0.1, "a stray one is dropped");
+        let (mut laid, mut cover) = (painted.clone(), found.thing.clone());
+        keep_lines(&photo, &mut laid, &found.thing, &mut cover);
+        let shown = |x: usize, y: usize| {
+            let a = cover[y * 400 + x];
+            laid.get_pixel(x as u32, y as u32)[0] * a + 0.7 * (1. - a)
+        };
+        for x in [192, 203] {
+            assert!(
+                (shown(x, 200) - 0.55).abs() < 0.04,
+                "a line: {}",
+                shown(x, 200)
+            );
+        }
+        assert!((shown(198, 200) - 0.7).abs() < 0.02, "the sky between them");
+        assert!(cover[200 * 400 + 100] == 0., "the sky beside them");
     }
 
     #[test]
@@ -3936,13 +4137,63 @@ mod tests {
         let cover: Vec<f32> = (0..w * h)
             .map(|i| pot((i % w) as u32, (i / w) as u32) as u8 as f32)
             .collect();
-        crate::texture_copy::add(&mut picture, w, h, &cover, 1.5, 1);
+        crate::texture_copy::add(&mut picture, w, h, &cover, None, 1.5, 1);
         let mut uneven = 0f32;
         for (x, y) in (120..180).flat_map(|x| (190..260).map(move |y| (x, y))) {
             uneven += (picture.get_pixel(x, y)[0] - 0.2).powi(2);
         }
         let uneven = (uneven / (60. * 70.)).sqrt();
         assert!(uneven < 0.02, "specks of {uneven}");
+    }
+
+    #[test]
+    fn new_cloth_gets_the_grain_of_the_photo_and_no_texture() {
+        // All about it is rough, as dark as it is.
+        let (w, h) = (300usize, 300usize);
+        let cloth = |x: u32, y: u32| (100..200).contains(&x) && (100..200).contains(&y);
+        let uneven = |grain: f32| {
+            let mut picture = Picture::from_fn(300, 300, |x, y| {
+                Rgb([0.3
+                    + if cloth(x, y) {
+                        0.
+                    } else {
+                        0.3 * rough(x, y, 0, 2)
+                    }; 3])
+            });
+            let share: Vec<f32> = (0..w * h)
+                .map(|i| cloth((i % w) as u32, (i / w) as u32) as u8 as f32)
+                .collect();
+            let cover = share.clone();
+            let grain = [grain * grain * 3.; 2];
+            let fresh = crate::texture_copy::Fresh { share, grain };
+            crate::texture_copy::add(&mut picture, w, h, &cover, Some(&fresh), 1.5, 1);
+            let inside = (115..185).flat_map(|x| (115..185).map(move |y| (x, y)));
+            let sum: f32 = inside
+                .map(|(x, y)| (picture.get_pixel(x, y)[0] - 0.3).powi(2))
+                .sum();
+            (sum / (70. * 70.)).sqrt()
+        };
+        assert!(uneven(0.) < 0.001, "a clean photo leaves it clean");
+        let film = uneven(0.02);
+        assert!((0.01..0.045).contains(&film), "film grain: {film}");
+    }
+
+    #[test]
+    fn a_cream_balloon_keeps_its_colour_and_a_white_sail_takes_the_light() {
+        let sky = Extremes {
+            black: [0.05; 3],
+            white: [0.67, 0.73, 0.82],
+        };
+        let held = |colour: [f32; 3]| {
+            let mut picture =
+                Picture::from_fn(100, 100, |x, _| Rgb(if x < 50 { colour } else { [0.1; 3] }));
+            hold_to(sky, &mut picture, &vec![1.; 100 * 100]);
+            picture.get_pixel(10, 10).0
+        };
+        let cream = held([0.8, 0.66, 0.47]);
+        assert!(cream[0] > 0.78 && cream[2] < 0.5, "{cream:?}");
+        let sail = held([0.97; 3]);
+        assert!(sail[0] < 0.75 && sail[2] > sail[0] + 0.05, "{sail:?}");
     }
 
     #[test]

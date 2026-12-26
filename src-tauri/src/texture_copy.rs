@@ -50,12 +50,48 @@ fn soften(data: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     pass(&pass(data, true), false)
 }
 
+/// How much softening a picture painted `stretch` times smaller stands for.
+/// Grain is finer than anything painted, even at full size.
+fn softness(stretch: f32) -> f32 {
+    (0.45 * stretch).max(1.1)
+}
+
+/// How much there is of the two sizes of fine detail in `picture`, on average.
+pub fn detail(picture: &[f32], w: usize, h: usize, stretch: f32) -> [f32; 2] {
+    let sigma = softness(stretch);
+    let soft = soften(picture, w, h, sigma);
+    let softer = soften(&soft, w, h, sigma * 2.);
+    let all = |fine: &[f32], coarse: &[f32]| {
+        let sum: f32 = fine
+            .iter()
+            .zip(coarse)
+            .map(|(f, c)| (f - c) * (f - c))
+            .sum();
+        sum / (w * h) as f32
+    };
+    [all(picture, &soft), all(&soft, &softer)]
+}
+
+/// What is new in a photograph, by share of each pixel, and the photograph's
+/// own grain: a new thing gets that, and none of the texture round about.
+pub struct Fresh {
+    pub share: Vec<f32>,
+    pub grain: [f32; 2],
+}
+
 /// Adds texture where `cover` is above nothing, as far as it says, to what
 /// was painted `stretch` times smaller than it lies in `picture` (RGB in display
 /// codes, 0 to 1).
-pub fn add(picture: &mut [f32], w: usize, h: usize, cover: &[f32], stretch: f32, seed: u64) {
-    // Grain is finer than anything painted, even at full size.
-    let sigma = (0.45 * stretch).max(1.1);
+pub fn add(
+    picture: &mut [f32],
+    w: usize,
+    h: usize,
+    cover: &[f32],
+    fresh: Option<&Fresh>,
+    stretch: f32,
+    seed: u64,
+) {
+    let sigma = softness(stretch);
     let soft = soften(picture, w, h, sigma);
     let step = (stretch * 0.8).round().max(1.) as i32;
     let reach = SIDE / 2 * step;
@@ -186,10 +222,11 @@ pub fn add(picture: &mut [f32], w: usize, h: usize, cover: &[f32], stretch: f32,
     };
     let mut all = vec![0f32; picture.len()];
     let softest = soften(&soft, w, h, sigma * 4.);
-    for ((band, coarse), sigma) in bands
+    for (n, ((band, coarse), sigma)) in bands
         .iter()
         .zip([(&soft, &softer), (&softer, &softest)])
         .zip([sigma, sigma * 2.])
+        .enumerate()
     {
         // How much of it there is about each spot. What was painted has some
         // of its own: only what is missing is lent.
@@ -241,7 +278,11 @@ pub fn add(picture: &mut [f32], w: usize, h: usize, cover: &[f32], stretch: f32,
                 let s = y as usize * w + x as usize;
                 let there = energy(s).max(1e-9);
                 let seen = seen[i * 3] + seen[i * 3 + 1] + seen[i * 3 + 2];
-                let most = plain[tone(*i)] * 2. + seen * 6.;
+                let mut most = plain[tone(*i)] * 2. + seen * 6.;
+                if let Some(f) = fresh {
+                    // Cloth was given the grain of the planks behind it.
+                    most = most.min(there) * (1. - f.share[*i]) + f.grain[n] * f.share[*i];
+                }
                 let missing = (there.min(most) - energy(*i)) / there;
                 let trust = (-d / 0.02).exp() * missing.max(0.).sqrt();
                 std::array::from_fn(|c| band[s * 3 + c] * trust)

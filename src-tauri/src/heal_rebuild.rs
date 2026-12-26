@@ -347,7 +347,7 @@ pub fn rebuild(
         } else {
             piece.paint(paint)?;
         }
-        crate::texture_copy::add(&mut piece.codes, w, h, &cover, scale, 7);
+        crate::texture_copy::add(&mut piece.codes, w, h, &cover, None, scale, 7);
         remember(key, &piece.codes);
     }
     for i in 0..w * h {

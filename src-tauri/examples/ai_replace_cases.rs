@@ -25,9 +25,15 @@ fn main() -> anyhow::Result<()> {
     );
     let jobs: Vec<Value> = serde_json::from_slice(&std::fs::read(&args[0])?)?;
     let private = std::path::absolute(&args[1])?;
-    let engine = args.get(2).map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var("HOME").unwrap()).join("Documents/Darkroom Index/Models/Engine")
-    });
+    let engine = std::env::var_os("RAPIDRAW_ENGINE_DIR").map_or_else(
+        || {
+            args.get(2).map(PathBuf::from).unwrap_or_else(|| {
+                PathBuf::from(std::env::var("HOME").unwrap())
+                    .join("Documents/Darkroom Index/Models/Engine")
+            })
+        },
+        std::path::PathBuf::from,
+    );
     std::fs::create_dir_all(private.join("home"))?;
     // SAFETY: still single-threaded; nothing has read the environment.
     unsafe {
