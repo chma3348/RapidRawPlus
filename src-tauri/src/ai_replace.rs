@@ -45,6 +45,14 @@ const MODEL_FILES: [&str; 4] = [
 ];
 /// Reads prompts: needed to put something in, not to take something away.
 const READER_FILE: &str = "text_encoders/qwen_3_4b.safetensors";
+/// FLUX.2 [klein] 9B and its own prompt reader. It builds things better and
+/// follows words about light, but takes twice the memory and time, and Black
+/// Forest Labs' licence for it is non-commercial. Used where it is found, on
+/// a Mac with room for it; the removal add-on fits the 4B model only.
+const LARGE_FILES: [&str; 2] = ["unet/flux-2-klein-9b-Q8_0.gguf", "clip/Qwen3-8B-Q8_0.gguf"];
+/// Memory it is used from, and from which both models are kept ready.
+const LARGE_FROM: u64 = 30 << 30;
+const BOTH_FROM: u64 = 40 << 30;
 /// The version the worker was written and checked against.
 pub(crate) const MLX: &str = "mlx==0.32.5";
 
@@ -73,6 +81,8 @@ pub struct Ask {
     references: Vec<(RgbImage, f32)>,
     steps: Vec<f32>,
     seed: u64,
+    /// For the larger model, which `Painter::large` says is there.
+    large: bool,
 }
 
 /// What paints: the worker, or a stand-in in tests.
@@ -81,6 +91,11 @@ pub trait Painter {
 
     /// Whether it can be told in words what to do.
     fn reads(&self) -> bool {
+        false
+    }
+
+    /// Whether the larger model is there for putting things in.
+    fn large(&self) -> bool {
         false
     }
 
@@ -134,8 +149,8 @@ fn one_of(wish: &str) -> String {
 }
 
 /// For an outline `long` times as long as it is wide, in the open `sky` or
-/// with something to stand on.
-fn add_prompt(wish: &str, long: f32, sky: bool) -> String {
+/// with something to stand on, in words for the `large` model or the other.
+fn add_prompt(wish: &str, long: f32, sky: bool, large: bool) -> String {
     let wish = one_of(wish);
     // One thing asked to be "large in it" came out at two thirds of the
     // outline or less; this way it fills it. In a strip it would run out at
@@ -145,6 +160,24 @@ fn add_prompt(wish: &str, long: f32, sky: bool) -> String {
     } else {
         "inside the red outline, large in it"
     };
+    // The larger model does as it is told about size, light and what a thing
+    // rests on; in the sky it would put ground there. The other paints it
+    // paler. Told of water, it painted a puddle under a scooter; of weight, a
+    // horse lying down; of a contact shadow, a hard one under a soft sky.
+    if large && !sky {
+        let size = if size.starts_with("so large") {
+            "entirely inside the red outline and nearly as large as it"
+        } else {
+            size
+        };
+        return format!(
+            "Add {wish} {size}, and remove the red outline. \
+             Photorealistic, whole and uncropped, natural size for the scene. It touches \
+             what is already under it there and is lit only by the light of this photo, with the \
+             same softness, colours and shadows as the things around it. Keep everything else \
+             exactly the same."
+        );
+    }
     // A balloon was given a shadow on the sky, or on ground that is not there.
     let shadow = if sky {
         "complete in every part, up in the air, without any shadow"
@@ -1416,10 +1449,15 @@ pub fn fill(job: Job, painter: &mut dyn Painter, progress: &mut dyn FnMut(f32)) 
     // Empty sky stays the photograph's own: painted anew it comes out with
     // other clouds, and a balloon put before those was made of glass.
     let mut taken = GrayImage::new(size.0, size.1);
-    for part in parts.iter().filter(|p| holds_something(&done.photo, p)) {
+    for part in &parts {
+        let Some(kept) = holds_something(&done.photo, part) else {
+            continue;
+        };
         let mask = part.mask(size);
-        for ((t, m), s) in taken.iter_mut().zip(mask.iter()).zip(job.selection.iter()) {
-            *t = if *m > 0 { *s } else { *t };
+        for (i, t) in taken.iter_mut().enumerate() {
+            if mask.as_raw()[i] > 0 && kept.as_raw()[i] == 0 {
+                *t = job.selection.as_raw()[i];
+            }
         }
     }
     let cleaned = if taken.iter().any(|t| *t > 0) {
@@ -1575,8 +1613,10 @@ fn in_the_sky(photo: &Deep, selected: &GrayImage, turn: Turn) -> bool {
 
 /// Whether there is something in `part` of the selection that its surroundings
 /// do not have, and that must go before something else is put there. Sky, sand,
-/// water or a wall runs on round it.
-fn holds_something(photo: &Deep, part: &Selected) -> bool {
+/// water or a wall runs on round it. If so, with white on what the edge of the
+/// selection only cuts off, which stays: of a leg whose shoe was brushed over,
+/// the model made an arm.
+fn holds_something(photo: &Deep, part: &Selected) -> Option<GrayImage> {
     /// Over 44 selections, 0.03 or less of every empty one was this strange to
     /// its surroundings, and 0.13 or more of every one with something in it.
     const STRANGE: f32 = 0.05;
@@ -1622,21 +1662,76 @@ fn holds_something(photo: &Deep, part: &Selected) -> bool {
         .filter(|i| mask.as_raw()[*i] > 127)
         .map(spot)
         .collect();
+    let none = || GrayImage::new(size.0, size.1);
     if outside.is_empty() || inside.is_empty() {
-        return true;
+        return Some(none());
     }
-    let strange = inside
-        .par_iter()
-        .filter(|a| {
-            !outside.iter().any(|b| {
+    let strange: Vec<bool> = (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let a = spot(i);
+            let like = |b: &[f32; 7]| {
                 let off: f32 = a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum();
                 off < STRANGE * STRANGE
-            })
+            };
+            mask.as_raw()[i] > 127 && !outside.iter().any(like)
         })
-        .count() as f32
-        / inside.len() as f32;
-    log::info!("[replace] {strange:.2} of the selection is unlike what is round it");
-    strange > SHARE
+        .collect();
+    let chosen: Vec<bool> = mask.iter().map(|m| *m > 127).collect();
+    let cut = cut_off(&strange, &chosen, w, h);
+    let of = |which: &dyn Fn(usize) -> bool| {
+        (0..w * h).filter(|i| strange[*i] && which(*i)).count() as f32 / inside.len() as f32
+    };
+    let share = of(&|i| !cut[i]);
+    log::info!(
+        "[replace] {share:.2} of the selection is unlike what is round it, {:.2} cut off by its edge",
+        of(&|i| cut[i])
+    );
+    if share <= SHARE {
+        return None;
+    }
+    let mut kept = none();
+    if cut.contains(&true) {
+        // With a little round it: its own edge is not strange.
+        let near = distance(&cut, w, h);
+        let small = as_mask(w, h, |i| near[i] <= 3.);
+        let full = imageops::resize(&small, area.w, area.h, triangle);
+        for (x, y, p) in full.enumerate_pixels() {
+            kept.put_pixel(area.x + x, area.y + y, Luma([(p[0] > 127) as u8 * 255]));
+        }
+    }
+    Some(kept)
+}
+
+/// Which of the `strange` spots in the selection are a small thing of their
+/// own that its edge runs through, and not a piece of something larger there.
+fn cut_off(strange: &[bool], chosen: &[bool], w: usize, h: usize) -> Vec<bool> {
+    /// A shoe across the grass was 13 from the rest, a strip between two
+    /// people who were to go 3: left there, it became a third.
+    const APART: f32 = 8.;
+    let not: Vec<bool> = chosen.iter().map(|c| !c).collect();
+    let (edge, near) = (distance(&not, w, h), distance(strange, w, h));
+    let (labels, found) = mask_components(&as_mask(w, h, |i| near[i] <= 1.5 && chosen[i]), 127);
+    let all = chosen.iter().filter(|c| **c).count().max(1) as f32;
+    let share = |area: u32| area as f32 / all;
+    let is = |id: u32| labels.iter().map(|l| *l == id).collect::<Vec<bool>>();
+    let large: Vec<bool> = (labels.iter())
+        .map(|l| found.iter().any(|c| c.id == *l && share(c.area) > 0.06))
+        .collect();
+    let from_large = distance(&large, w, h);
+    let mut cut = vec![false; w * h];
+    for c in found
+        .iter()
+        .filter(|c| (0.015..0.06).contains(&share(c.area)))
+    {
+        let own = is(c.id);
+        let spots = || (0..w * h).filter(|i| own[*i]);
+        let at_edge = spots().filter(|i| edge[*i] <= 2.).count() as f32;
+        if at_edge > (c.area as f32).sqrt() * 2. && spots().all(|i| from_large[i] > APART) {
+            spots().for_each(|i| cut[i] = true);
+        }
+    }
+    cut
 }
 
 /// How many removed things' shadows are looked for: each takes as long as
@@ -2463,6 +2558,16 @@ struct Seen {
     long: f32,
 }
 
+/// How the model is asked about an outlined part of the photograph.
+#[derive(Clone, Copy)]
+struct How<'a> {
+    pixels: f64,
+    steps: &'a [f32],
+    large: bool,
+    /// The outline's sides as a share of the selection's.
+    outline: f32,
+}
+
 /// Asks about the selection `own` in `area`; `prompt` is given how many times
 /// as long as wide its outline is. `None` if the outline was left in.
 #[allow(clippy::too_many_arguments)]
@@ -2471,7 +2576,7 @@ fn ask_about(
     area: Area,
     own: &GrayImage,
     prompt: &dyn Fn(f32) -> String,
-    (pixels, steps): (f64, &[f32]),
+    how: How,
     seed: u64,
     turn: Turn,
     painter: &mut dyn Painter,
@@ -2480,7 +2585,7 @@ fn ask_about(
     const RED: Rgb<u8> = Rgb([255, 0, 0]);
     let shown = turn.show(cut(&done.photo, area));
     let full = shown.dimensions();
-    let (w, h) = canvas_of(full.0, full.1, pixels);
+    let (w, h) = canvas_of(full.0, full.1, how.pixels);
     let photo = sized(&to_picture(&shown), (w, h));
     let small = imageops::resize(
         &turn.show(cut(own, area)),
@@ -2501,10 +2606,13 @@ fn ask_about(
     }
     let sides = ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32);
     let long = sides.0.max(sides.1) / sides.0.min(sides.1);
-    let thick = (5. * (pixels / CANVAS).sqrt()).round() as u32;
+    let thick = (5. * (how.pixels / CANVAS).sqrt()).round() as u32;
+    let less = |side: f32| (side * (1. - how.outline) / 2.) as u32;
+    let (left, right) = (x0 + less(sides.0), x1 - less(sides.0));
+    let (top, bottom) = (y0 + less(sides.1), y1 - less(sides.1));
     let on_line = |x: u32, y: u32| {
-        let near = x < x0 + thick || x + thick > x1 || y < y0 + thick || y + thick > y1;
-        x >= x0 && x <= x1 && y >= y0 && y <= y1 && near
+        let near = x < left + thick || x + thick > right || y < top + thick || y + thick > bottom;
+        x >= left && x <= right && y >= top && y <= bottom && near
     };
     let mut outlined = to_eight(&photo);
     for (x, y, p) in outlined.enumerate_pixels_mut() {
@@ -2516,8 +2624,9 @@ fn ask_about(
         size: (w, h),
         prompt: Some(prompt(long)),
         references: vec![(outlined, 1.)],
-        steps: steps.to_vec(),
+        steps: how.steps.to_vec(),
         seed,
+        large: how.large,
     };
     let painted = painter.paint(&ask, &mut |s, of| progress(s as f32 / of.max(1) as f32))?;
     if painted.dimensions() != (w, h) {
@@ -2599,8 +2708,14 @@ fn remove_traces(
         size,
     );
     let prompt = |_| TRACE_PROMPT.to_string();
-    let mut look = |how: (f64, &[f32]), least: f32, from: f32, to: f32| {
+    let mut look = |(pixels, steps): (f64, &[f32]), least: f32, from: f32, to: f32| {
         let mut told = |at: f32| progress(from + (to - from) * at);
+        let how = How {
+            pixels,
+            steps,
+            large: false,
+            outline: 1.,
+        };
         let seen = ask_about(
             done, area, own, &prompt, how, seed, turn, painter, &mut told,
         )?;
@@ -2779,8 +2894,16 @@ fn add(
         near_view(selected, size)
     };
     let sky = in_the_sky(&done.photo, own, turn);
-    let prompt = |long| add_prompt(wish, long, sky);
-    let how = (CANVAS, &REPLACE_STEPS[..]);
+    let large = painter.large();
+    let prompt = |long| add_prompt(wish, long, sky, large);
+    let how = How {
+        pixels: CANVAS,
+        steps: &REPLACE_STEPS,
+        large,
+        // What ran out of the view was larger than its outline, and the larger
+        // model makes it so again: a cone came out over a metre tall.
+        outline: if large && wide { 0.75 } else { 1. },
+    };
     let seen = ask_about(done, area, own, &prompt, how, seed, turn, painter, progress)?;
     let Some(mut seen) = seen else {
         return Ok(New::Nothing);
@@ -2944,6 +3067,7 @@ fn cover_over(
                 REPLACE_STEPS.to_vec()
             },
             seed: seed + n as u64 * 1000,
+            large: false,
         };
         // Room is left for painting it once more.
         let from_to = [(0., 0.8), (0.8, 1.)][again];
@@ -3181,18 +3305,23 @@ struct Worker {
     lines: Receiver<String>,
     folder: tempfile::TempDir,
     bits: u32,
+    /// Whether there is room for one model at a time only.
+    alone: bool,
     asked: u64,
+}
+
+fn memory() -> u64 {
+    static TOTAL: OnceLock<u64> = OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        let mut system = sysinfo::System::new();
+        system.refresh_memory();
+        system.total_memory()
+    })
 }
 
 /// Bits a weight: a Mac with 16 GB holds the model only at half size.
 fn bits() -> u32 {
-    let mut system = sysinfo::System::new();
-    system.refresh_memory();
-    if system.total_memory() > 20 << 30 {
-        8
-    } else {
-        4
-    }
+    if memory() > 20 << 30 { 8 } else { 4 }
 }
 
 fn models(engine: &Path) -> PathBuf {
@@ -3245,6 +3374,7 @@ impl Worker {
             lines,
             folder,
             bits: bits(),
+            alone: memory() < BOTH_FROM,
             asked: 0,
         })
     }
@@ -3290,6 +3420,8 @@ impl Painter for Worker {
             "remove": ask.steps,
             "out": out,
             "bits": self.bits,
+            "large": ask.large,
+            "alone": self.alone,
         });
         if let Some(prompt) = &ask.prompt {
             request["prompt"] = json!(prompt);
@@ -3306,9 +3438,14 @@ impl Painter for Worker {
             }
             if said["done"] == json!(true) {
                 log::info!(
-                    "[replace] painted {}x{} in {}s, {:.1} GB at most",
+                    "[replace] painted {}x{}{} in {}s, {:.1} GB at most",
                     ask.size.0,
                     ask.size.1,
+                    if ask.large {
+                        " with the larger model"
+                    } else {
+                        ""
+                    },
                     said["seconds"],
                     said["peak"].as_f64().unwrap_or(0.) / (1u64 << 30) as f64
                 );
@@ -3342,6 +3479,10 @@ impl Painter for Hand<'_> {
 
     fn reads(&self) -> bool {
         reads_prompts(self.app)
+    }
+
+    fn large(&self) -> bool {
+        paints_large(self.app)
     }
 
     fn outline(&mut self, picture: &RgbImage, within: Area) -> Option<GrayImage> {
@@ -3382,6 +3523,15 @@ pub fn reads_prompts(app: &tauri::AppHandle) -> bool {
     ready(app)
         && crate::comfy_engine::engine_dir(app)
             .is_ok_and(|d| models(&d).join(READER_FILE).is_file())
+}
+
+/// Whether the larger model is here and this Mac has room for it.
+fn paints_large(app: &tauri::AppHandle) -> bool {
+    // Dev override, to compare the two.
+    std::env::var_os("RAPIDRAW_SMALL_FILL").is_none()
+        && memory() >= LARGE_FROM
+        && crate::comfy_engine::engine_dir(app)
+            .is_ok_and(|d| LARGE_FILES.iter().all(|f| models(&d).join(f).is_file()))
 }
 
 /// Adds Apple's MLX to the engine's Python where an engine installed before
@@ -3533,6 +3683,7 @@ mod tests {
                 references: ask.references.clone(),
                 steps: ask.steps.clone(),
                 seed: ask.seed,
+                large: ask.large,
             });
             Ok(picture)
         }
@@ -3642,6 +3793,15 @@ mod tests {
     }
 
     #[test]
+    fn the_larger_model_is_told_of_the_ground_but_not_in_the_sky() {
+        let told = |sky| add_prompt("a balloon", 1., sky, true);
+        assert!(told(false).contains("touches what is already under it"));
+        assert!(!told(true).contains("touches") && told(true).contains("without any shadow"));
+        assert!(told(false).contains("only one, entirely inside the red outline"));
+        assert!(!add_prompt("a balloon", 1., false, false).contains("touches"));
+    }
+
+    #[test]
     fn one_thing_is_asked_for_as_one() {
         assert_eq!(one_of(" A black dog. "), "one single black dog, only one,");
         assert_eq!(one_of("an old boat"), "one single old boat, only one,");
@@ -3655,7 +3815,8 @@ mod tests {
         ] {
             assert_eq!(one_of(as_typed), as_typed);
         }
-        let fills = |wish, long| add_prompt(wish, long, false).contains("fills the red outline");
+        let fills =
+            |wish, long| add_prompt(wish, long, false, false).contains("fills the red outline");
         assert!(fills("a gull", 1.5) && !fills("a gull", 5.) && !fills("two gulls", 1.5));
     }
 
@@ -4179,6 +4340,27 @@ mod tests {
     }
 
     #[test]
+    fn a_shoe_the_selection_cuts_off_stays_and_the_rest_goes() {
+        let (w, h) = (100, 100);
+        let spots = |of: &dyn Fn(usize, usize) -> bool| -> Vec<bool> {
+            (0..w * h).map(|i| of(i % w, i / w)).collect()
+        };
+        let chosen = spots(&|x, y| (20..80).contains(&x) && (20..80).contains(&y));
+        let shoe = |x: usize, y: usize| (20..28).contains(&x) && (60..72).contains(&y);
+        let man = |x: usize, y: usize| (45..60).contains(&x) && (20..70).contains(&y);
+        let cut = cut_off(&spots(&|x, y| shoe(x, y) || man(x, y)), &chosen, w, h);
+        assert!(cut[65 * w + 23] && !cut[40 * w + 50]);
+        // An arm of someone who goes: next to the rest of them.
+        let arm = |x: usize, y: usize| (62..70).contains(&x) && (20..34).contains(&y);
+        let near = |x: usize, y: usize| arm(x + 1, y) || man(x, y);
+        let cut = cut_off(&spots(&near), &chosen, w, h);
+        assert!(!cut.contains(&true));
+        // And a thing in the middle is what was meant.
+        let ball = |x: usize, y: usize| (45..55).contains(&x) && (45..55).contains(&y);
+        assert!(!cut_off(&spots(&ball), &chosen, w, h).contains(&true));
+    }
+
+    #[test]
     fn a_cream_balloon_keeps_its_colour_and_a_white_sail_takes_the_light() {
         let sky = Extremes {
             black: [0.05; 3],
@@ -4283,8 +4465,8 @@ mod tests {
         }
         let selection = boxed(1000, 800, spot);
         let parts = Selected::of(&selection);
-        assert!(!holds_something(&sky, &parts[0]));
-        assert!(holds_something(&car, &parts[0]));
+        assert!(holds_something(&sky, &parts[0]).is_none());
+        assert!(holds_something(&car, &parts[0]).is_some());
     }
 
     /// Removes what is green, and in words the dark strip that was left.

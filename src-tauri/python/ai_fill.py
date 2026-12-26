@@ -6,13 +6,14 @@ hole in it, and where the hole is). Run by the app as
 on stdin and answers in JSON lines on stdout:
 
   {"id", "width", "height", "seed", "prompt", "refs": [{"path", "step"}],
-   "remove": [1, 1, 0, 0], "out", "bits"}
+   "remove": [1, 1, 0, 0], "out", "bits", "large", "alone"}
 
 Without a `prompt` it takes the selection away, on the words the removal
 add-on was made for.
 
 `remove` is the strength of the removal add-on at each step, and so also the
-number of steps. `step` is how many of the picture's pixels one reference
+number of steps. `large` paints with klein 9B, which the add-on does not fit;
+`alone` keeps only one painter in memory. `step` is how many of the picture's pixels one reference
 pixel stands for.
 
 The network follows Black Forest Labs' FLUX.2 [klein] and Alibaba's Qwen3
@@ -24,6 +25,7 @@ import math
 import os
 import re
 import select
+import struct
 import sys
 import time
 
@@ -36,8 +38,83 @@ TRANSFORMER = "diffusion_models/flux-2-klein-4b.safetensors"
 REMOVAL = "loras/flux2-klein-4b-erase-v1.safetensors"
 READER = "text_encoders/qwen_3_4b.safetensors"
 PICTURES = "vae/flux2-vae.safetensors"
+LARGE = "unet/flux-2-klein-9b-Q8_0.gguf"
+LARGE_READER = "clip/Qwen3-8B-Q8_0.gguf"
 REMOVAL_WORDS = "loras/erase-v1-embeds/prompt_embeds.safetensors"
 PATCH = 16  # one token covers this many pixels each way
+
+
+# ---------- Weights kept in GGUF files ----------
+
+
+def gguf(path, name):
+    """The arrays of a GGUF file, called what `name` makes of their names (or
+    left out), and which of them are in 8 bits. GGUF's Q8_0 is MLX's 8-bit form
+    in groups of 32 written another way, so nothing is lost or unpacked."""
+    kinds = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+    with open(path, "rb") as f:
+
+        def one(kind):
+            return struct.unpack("<" + kind, f.read(struct.calcsize("<" + kind)))[0]
+
+        def text():
+            return f.read(one("Q")).decode("utf-8", "replace")
+
+        def value(kind):
+            if kind == 8:
+                return text()
+            if kind == 9:
+                each, count = one("I"), one("Q")
+                return [value(each) for _ in range(count)]
+            return one(kinds[kind])
+
+        if f.read(4) != b"GGUF":
+            raise ValueError(f"{os.path.basename(path)} is not a GGUF file")
+        one("I")
+        arrays, notes = one("Q"), one("Q")
+        about = {}
+        for _ in range(notes):
+            key = text()
+            about[key] = value(one("I"))
+        listed = []
+        for _ in range(arrays):
+            key = text()
+            shape = [one("Q") for _ in range(one("I"))][::-1]
+            listed.append((name(key), shape, one("I"), one("Q")))
+        align = about.get("general.alignment", 32)
+        start = (f.tell() + align - 1) // align * align
+    raw, out, packed = np.memmap(path, np.uint8, "r"), {}, set()
+    for key, shape, kind, at in listed:
+        if not key:
+            continue
+        at, count, stem = at + start, math.prod(shape), key.removesuffix(".weight")
+        if kind == 0:
+            new = {key: mx.array(raw[at : at + count * 4].view("<f4").reshape(shape)).astype(mx.bfloat16)}
+        elif kind == 30:
+            new = {key: mx.array(raw[at : at + count * 2].view("<u2").reshape(shape)).view(mx.bfloat16)}
+        elif kind == 8:
+            # Thirty-two weights: their scale, then a signed byte for each.
+            b = raw[at : at + count // 32 * 34].reshape(shape[0], shape[1] // 32, 34)
+            scale = b[..., :2].copy().view("<f2")[..., 0].astype(np.float32)
+            codes = (b[..., 2:] ^ 0x80).reshape(shape)
+            new = {
+                stem + ".weight": mx.array(np.ascontiguousarray(codes).view("<u4")),
+                stem + ".scales": mx.array(scale),
+                stem + ".biases": mx.array(scale * -128),
+            }
+            packed.add(stem)
+        else:
+            raise ValueError(f"{key} is stored in a form not known here ({kind})")
+        mx.eval(list(new.values()))
+        out.update(new)
+    return out, packed
+
+
+def fill_in(m, w, packed):
+    """Gives a network its weights, those in `packed` in 8 bits."""
+    if packed:
+        nn.quantize(m, 32, 8, class_predicate=lambda p, x: p in packed)
+    m.load_weights(list(w.items()))
 
 
 # ---------- Pictures to and from the space the model paints in ----------
@@ -338,7 +415,11 @@ def our_name(k):
 
 
 def load_painter(path, bits):
-    w = {our_name(k): v for k, v in mx.load(path).items()}
+    if path.endswith(".gguf"):
+        w, packed = gguf(path, our_name)
+        bits = 16  # as it is in the file
+    else:
+        w, packed = {our_name(k): v for k, v in mx.load(path).items()}, set()
     count = lambda kind: 1 + max(int(k.split(".")[1]) for k in w if k.startswith(kind))
     m = Painter(
         w["img_in.weight"].shape[0],
@@ -346,7 +427,7 @@ def load_painter(path, bits):
         count("double_blocks"),
         count("single_blocks"),
     )
-    m.load_weights(list(w.items()))
+    fill_in(m, w, packed)
     if bits < 16:
         blocks = lambda p, x: isinstance(x, nn.Linear) and "blocks" in p
         nn.quantize(m, 64, bits, class_predicate=blocks)
@@ -452,22 +533,57 @@ class ReaderLayer(nn.Module):
         return x + self.mlp(self.post_attention_layernorm(x))
 
 
+def needed(k):
+    return k.startswith("embed_tokens") or (k.startswith("layers.") and int(k.split(".")[1]) < LAYERS)
+
+
+READER_NAMES = {
+    "attn_q": "self_attn.q_proj",
+    "attn_k": "self_attn.k_proj",
+    "attn_v": "self_attn.v_proj",
+    "attn_output": "self_attn.o_proj",
+    "attn_q_norm": "self_attn.q_norm",
+    "attn_k_norm": "self_attn.k_norm",
+    "attn_norm": "input_layernorm",
+    "ffn_norm": "post_attention_layernorm",
+    "ffn_gate": "mlp.gate_proj",
+    "ffn_up": "mlp.up_proj",
+    "ffn_down": "mlp.down_proj",
+}
+
+
+def reader_name(k):
+    """What GGUF calls a weight of the reader, in our names."""
+    if k == "token_embd.weight":
+        return "embed_tokens.weight"
+    m = re.match(r"blk\.(\d+)\.(\w+)\.weight$", k)
+    ours = m and f"layers.{m[1]}.{READER_NAMES[m[2]]}.weight"
+    return ours if ours and needed(ours) else None
+
+
 class Reader(nn.Module):
     def __init__(self, path):
         super().__init__()
-        used = lambda k: k.startswith("embed_tokens") or (
-            k.startswith("layers.") and int(k.split(".")[1]) < LAYERS
-        )
-        w = {k[6:]: v for k, v in mx.load(path).items() if k.startswith("model.") and used(k[6:])}
-        size = lambda k: w[k + ".weight"].shape
+        if path.endswith(".gguf"):
+            w, packed = gguf(path, reader_name)
+        else:
+            w, packed = mx.load(path), set()
+            w = {k[6:]: v for k, v in w.items() if k.startswith("model.") and needed(k[6:])}
+
+        def size(k):
+            # Four of the packed codes lie in one number.
+            rows, columns = w[k + ".weight"].shape
+            return rows, columns * (4 if k in packed else 1)
+
         words, d = size("embed_tokens")
         heads = size("layers.0.self_attn.q_proj")[0] // 128
         shared = size("layers.0.self_attn.k_proj")[0] // 128
         f = size("layers.0.mlp.up_proj")[0]
         self.embed_tokens = nn.Embedding(words, d)
         self.layers = [ReaderLayer(d, f, heads, shared) for _ in range(LAYERS)]
-        self.load_weights(list(w.items()))
-        nn.quantize(self, 64, 8, class_predicate=lambda p, x: isinstance(x, nn.Linear))
+        fill_in(self, w, packed)
+        if not packed:
+            nn.quantize(self, 64, 8, class_predicate=lambda p, x: isinstance(x, nn.Linear))
 
     def __call__(self, ids):
         n = min(len(ids), WORDS)
@@ -520,15 +636,15 @@ def say(**message):
 class Engine:
     def __init__(self, models, words):
         self.models, self.words, self.bits, self.painter = models, words, None, None
-        self.pictures, self.strength, self.read = None, None, {}
+        self.pictures, self.strength, self.read, self.large = None, None, {}, None
 
     def path(self, name):
         return os.path.join(self.models, name)
 
-    def text(self, prompt):
+    def text(self, prompt, large=False):
         if prompt is None:
             return mx.load(self.path(REMOVAL_WORDS))["prompt_embeds"].astype(mx.bfloat16)
-        if prompt not in self.read:
+        if (prompt, large) not in self.read:
             from transformers import Qwen2TokenizerFast
 
             words = Qwen2TokenizerFast.from_pretrained(self.words)
@@ -538,17 +654,26 @@ class Engine:
             ids = words(asked, add_special_tokens=False)["input_ids"]
             # The reader is half the memory and is needed for a moment: it is
             # let go before painting, and what it read is kept.
-            reader = Reader(self.path(READER))
+            reader = Reader(self.path(LARGE_READER if large else READER))
             if len(self.read) > 15:
                 self.read.pop(next(iter(self.read)))
-            self.read[prompt] = reader(ids)
+            self.read[prompt, large] = reader(ids)
             del reader
             mx.clear_cache()
-        return self.read[prompt]
+        return self.read[prompt, large]
 
-    def load(self, bits):
+    def load(self, bits, large=False, alone=False):
         if self.pictures is None:
             self.pictures = Pictures(self.path(PICTURES))
+        if large:
+            if alone:
+                self.painter = self.strength = None
+            if self.large is None:
+                mx.clear_cache()
+                self.large = load_painter(self.path(LARGE), bits)
+            return
+        if alone:
+            self.large = None
         if self.painter is None or self.bits != bits:
             self.painter = self.strength = None
             mx.clear_cache()
@@ -561,8 +686,14 @@ class Engine:
         w, h = r["width"], r["height"]
         if w % PATCH or h % PATCH:
             raise ValueError(f"a picture's sides must be multiples of {PATCH}, not {w} x {h}")
-        text = self.text(r.get("prompt"))
-        self.load(r.get("bits", 8))
+        large, alone, plan = r.get("large", False), r.get("alone", False), r["remove"]
+        if large and (any(plan) or r.get("prompt") is None):
+            raise ValueError("the removal add-on does not fit the large painter")
+        if alone and large:
+            self.painter = self.strength = None  # makes room for the reader
+        text = self.text(r.get("prompt"), large)
+        self.load(r.get("bits", 8), large, alone)
+        painter = self.large if large else self.painter
         gw, gh = w // PATCH, h // PATCH
         ids = [mx.concatenate([mx.zeros((WORDS, 3)), mx.arange(WORDS)[:, None]], 1), grid(0, gh, gw)]
         seen = []
@@ -571,15 +702,15 @@ class Engine:
             seen.append(z.reshape(1, -1, 128).astype(mx.bfloat16))
             ids.append(grid(10 * (n + 1), *z.shape[:2], ref.get("step", 1)))
         where = places(mx.concatenate(ids))
-        plan = r["remove"]
         levels = noise_levels(len(plan), gw * gh)
         mx.random.seed(r["seed"] % 2**63)
         x = mx.random.normal((1, gw * gh, 128))
         for i, (a, b) in enumerate(zip(levels, levels[1:])):
             say(id=r["id"], step=i, steps=len(plan))
-            self.strength[0] = float(plan[i])
+            if not large:
+                self.strength[0] = float(plan[i])
             tokens = mx.concatenate([x.astype(mx.bfloat16)] + seen, 1)
-            v = self.painter(tokens, a, text, where, gw * gh).astype(mx.float32)
+            v = painter(tokens, a, text, where, gw * gh).astype(mx.float32)
             x = x + v * (b - a)
             mx.eval(x)
         out = self.pictures.decode(x.reshape(gh, gw, 128))
