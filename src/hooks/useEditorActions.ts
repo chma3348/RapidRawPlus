@@ -22,7 +22,7 @@ import {
 import { Invokes } from '../components/ui/AppProperties';
 import { globalImageCache } from '../utils/ImageLRUCache';
 import { syncFillAdjustmentMasks } from '../utils/fillAdjustmentMasks';
-import { applyToPhotos } from '../utils/applyToPhotos';
+import { applyToPhotos, layOnOpenPhoto } from '../utils/applyToPhotos';
 import { carryCrop, carryShapes, carryThroughWarp, isTurned, turnPhoto, warpOf } from '../utils/orientation';
 
 /** Records an undo step once changes settle. A slider held still is not settled: one drag is one step, recorded when it is let go. */
@@ -312,9 +312,16 @@ export function useEditorActions() {
           });
       }
 
-      applyToPhotos(pathsToUpdate, adjustmentsToApply, copiedFromPath, selectedImage?.path)
+      const pasteFailed = (err: unknown) => toast.error(`Failed to paste adjustments: ${err}`);
+      const others = pathsToUpdate.filter((path) => path !== selectedImage?.path);
+      if (others.length > 0) applyToPhotos(others, adjustmentsToApply, copiedFromPath).catch(pasteFailed);
+      if (!selectedImage || others.length === pathsToUpdate.length) {
+        setProcess({ isPasted: true });
+        return;
+      }
+
+      layOnOpenPhoto(selectedImage.path, adjustmentsToApply, copiedFromPath)
         .then(async () => {
-          if (!selectedImage || !pathsToUpdate.includes(selectedImage.path)) return;
           const meta: any = await invoke(Invokes.LoadMetadata, { path: selectedImage.path });
           await moved;
           if (!meta?.adjustments || !isOpen()) return;
@@ -328,7 +335,7 @@ export function useEditorActions() {
               ...Object.fromEntries(fitted.map((k) => [k, meta.adjustments[k] ?? INITIAL_ADJUSTMENTS[k]])),
             }));
         })
-        .catch((err) => toast.error(`Failed to paste adjustments: ${err}`));
+        .catch(pasteFailed);
 
       setProcess({ isPasted: true });
     },

@@ -79,8 +79,13 @@ own size (until 25 December), its dark channel found noise instead of haze at
 full size: Dehaze 60 darkened a portrait by 6.6 levels in the preview and 2.4
 in the export (now 6.6 and 5.8). The map's size and windows were chosen to
 give the strength fitted to Lightroom, which was measured on 3000 px renders.
-A mask's Dehaze reads the same map, and no pixel is taken to hold more haze
-than its own darkest channel, which used to leave black patches on skylines.
+The dark channel is an opening (the least within 80 px, then the most of
+that), so a sky's haze reaches a building's edge; with the least alone every
+tower got a glowing outline and smooth, noisy backgrounds dark speckle. No
+channel is taken to hold more haze than it has light, which used to leave
+black patches on skylines. A mask's Dehaze reads the same map, and takes the
+haze's colour from how the edit moved each part of the photo (`HazeColour`):
+one colour for all of it went wrong once Exposure was raised.
 
 | | dL* at L* 10 / 50 / 90 | chroma at L* 50 | detail fine / broad |
 |---|---|---|---|

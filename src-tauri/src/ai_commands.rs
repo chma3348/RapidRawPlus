@@ -4582,26 +4582,39 @@ pub(crate) fn auto_clone_offset_avoiding(
 /// a larger one — plus the rect it was cut from when it is a tile.
 type FillUnit = (MaskComponent, Option<(u32, u32, u32, u32)>);
 
-/// Copies the masked pixels from `offset` away, exactly as they are.
+/// Copies the pixels under one stroke's `mask` from `offset` away, exactly as
+/// they are, over the strokes copied before it: `patch` holds their pixels
+/// and `covered` how much of the photo each covers there, and both take the
+/// new one in, its soft edge fading into whatever is beneath it.
 pub(crate) fn clone_offset_copy(
-    image: &crate::heal_engine::Deep,
+    patch: &mut crate::heal_engine::Deep,
+    covered: &mut GrayImage,
+    photo: &crate::heal_engine::Deep,
     mask: &GrayImage,
     offset_x: i32,
     offset_y: i32,
-) -> crate::heal_engine::Deep {
-    let (w, h) = image.dimensions();
-    let mut out = image.clone();
-    for (x, y, p) in out.enumerate_pixels_mut() {
-        if mask.get_pixel(x, y)[0] == 0 {
-            continue;
-        }
+) {
+    let (w, h) = photo.dimensions();
+    let share = |v: u8| v as f32 / 255.0;
+    // As the picture stands before this stroke.
+    let (before, under) = (patch.clone(), covered.clone());
+    for (x, y, m) in mask.enumerate_pixels().filter(|(_, _, m)| m[0] > 0) {
         // Clamp so a source point outside the frame reuses the edge
         // rather than leaving a hole.
         let sx = (x as i32 + offset_x).clamp(0, w as i32 - 1) as u32;
         let sy = (y as i32 + offset_y).clamp(0, h as i32 - 1) as u32;
-        *p = *image.get_pixel(sx, sy);
+        let there = share(under.get_pixel(sx, sy)[0]);
+        let (own, copied) = (photo.get_pixel(sx, sy), before.get_pixel(sx, sy));
+        let (new, beneath) = (share(m[0]), share(under.get_pixel(x, y)[0]));
+        let all = new + beneath * (1.0 - new);
+        let old = before.get_pixel(x, y);
+        let blend = |a: u16, b: u16, of_b: f32| a as f32 + (b as f32 - a as f32) * of_b;
+        patch.get_pixel_mut(x, y).0 = std::array::from_fn(|c| {
+            let source = blend(own[c], copied[c], there).round() as u16;
+            blend(old[c], source, new / all).round() as u16
+        });
+        covered.get_pixel_mut(x, y)[0] = (all * 255.0).round() as u8;
     }
-    out
 }
 
 /// Clone/heal stamp: builds a patch by copying from a source offset, as it
@@ -4833,10 +4846,14 @@ pub async fn apply_clone_patch(
                 }
             }
         } else {
-            working = clone_offset_copy(&working, &spot_mask, ox, oy);
-            for (u, s) in union_mask.pixels_mut().zip(spot_mask.pixels()) {
-                u[0] = u[0].max(s[0]);
-            }
+            clone_offset_copy(
+                &mut working,
+                &mut union_mask,
+                &encoded_full,
+                &spot_mask,
+                ox,
+                oy,
+            );
         }
         ms_heal += t_heal.elapsed().as_millis();
         healed_spots += 1;
@@ -7875,6 +7892,42 @@ mod clone_stamp_tests {
         img
     }
 
+    fn copied(img: &Deep, mask: &GrayImage, x: i32, y: i32) -> Deep {
+        let mut out = img.clone();
+        clone_offset_copy(
+            &mut out,
+            &mut GrayImage::new(mask.width(), mask.height()),
+            img,
+            mask,
+            x,
+            y,
+        );
+        out
+    }
+
+    /// A stroke over an earlier one fades into it at its soft edge, as it
+    /// does into the photo beside it.
+    #[test]
+    fn a_stroke_over_another_keeps_its_soft_edge() {
+        let photo = Deep::from_fn(
+            64,
+            64,
+            |_, y| Rgb([if y < 32 { 60_000 } else { 10_000 }; 3]),
+        );
+        let (mut patch, mut covered) = (photo.clone(), GrayImage::new(64, 64));
+        let whole = GrayImage::from_fn(64, 64, |_, y| Luma([if y < 16 { 255 } else { 0 }]));
+        clone_offset_copy(&mut patch, &mut covered, &photo, &whole, 0, 40);
+        let soft = GrayImage::from_fn(64, 64, |x, y| {
+            Luma([if y < 16 { (x * 4) as u8 } else { 0 }])
+        });
+        clone_offset_copy(&mut patch, &mut covered, &photo, &soft, 0, 20);
+        for x in 1..64 {
+            assert_eq!(covered.get_pixel(x, 5)[0], 255);
+            let (a, b) = (patch.get_pixel(x - 1, 5)[0], patch.get_pixel(x, 5)[0]);
+            assert!(b > a && b - a < 1_000, "{x}: {a} to {b}");
+        }
+    }
+
     /// Masked pixels take their colour from the source offset; everything
     /// outside the mask is untouched.
     #[test]
@@ -7886,7 +7939,7 @@ mod clone_stamp_tests {
                 mask.put_pixel(x, y, Luma([255]));
             }
         }
-        let out = clone_offset_copy(&img, &mask, 10, 5);
+        let out = copied(&img, &mask, 10, 5);
         assert_eq!(out.get_pixel(25, 25).0[..3], img.get_pixel(35, 30).0[..3]);
         assert_eq!(out.get_pixel(5, 5), img.get_pixel(5, 5));
         assert_eq!(out.get_pixel(40, 40), img.get_pixel(40, 40));
@@ -7903,7 +7956,7 @@ mod clone_stamp_tests {
                 mask.put_pixel(x, y, Luma([255]));
             }
         }
-        let out = clone_offset_copy(&img, &mask, -20, -20);
+        let out = copied(&img, &mask, -20, -20);
         assert_eq!(out.get_pixel(0, 0).0[..3], img.get_pixel(0, 0).0[..3]);
         assert_eq!(out.get_pixel(3, 3).0[..3], img.get_pixel(0, 0).0[..3]);
     }
@@ -7941,7 +7994,7 @@ mod clone_stamp_tests {
     fn empty_mask_is_a_no_op() {
         let img = gradient(16, 16);
         let mask = GrayImage::new(16, 16);
-        let out = clone_offset_copy(&img, &mask, 4, 4);
+        let out = copied(&img, &mask, 4, 4);
         assert_eq!(out.as_raw(), img.as_raw());
     }
 }

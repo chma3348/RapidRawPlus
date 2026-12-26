@@ -3137,12 +3137,25 @@ fn render(
                         from,
                     )
                 });
+            let done = (controls_dehaze / 100.).clamp(0., 1.);
+            let colour = hazy.as_ref().zip(light).map(|(plane, light)| {
+                super::detail::HazeColour::of(
+                    float_pixels(&unedited).as_raw(),
+                    copy.as_raw(),
+                    copy.width() as usize,
+                    plane,
+                    light.airlight,
+                    done,
+                    scale,
+                )
+            });
             let whole = super::detail::Whole {
                 noise,
                 airlight: haze,
-                haze: hazy.as_ref().map(|plane| {
-                    super::detail::Haze::Read(plane, (controls_dehaze / 100.).clamp(0., 1.))
-                }),
+                haze: hazy
+                    .as_ref()
+                    .zip(colour.as_ref())
+                    .map(|(plane, colour)| super::detail::Haze::Read(plane, done, colour, 0)),
             };
             let luminance = if own {
                 own_luminance

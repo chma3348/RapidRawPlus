@@ -201,6 +201,7 @@ fn gpu_color_pipeline_contracts() {
         display: Arc::new(Mutex::new(None)),
     };
     let engine = ColorEngine::new(context.clone()).unwrap();
+    a_pale_sky_exposed_on_screen_values_keeps_its_colour(&engine);
     // Every development sidecar version must reach the same v3 application path.
     let directory = tempfile::tempdir().unwrap();
     let photo = directory.path().join("migration.png");
@@ -2769,6 +2770,58 @@ fn a_zoomed_region_is_exactly_that_part_of_the_whole() {
                     "{name} at {size:?}, region {roi:?}: differs from the whole by {worst}"
                 );
             }
+        }
+    }
+}
+
+/// A finished picture's Exposure works on screen values, where each channel
+/// runs into white on its own. A pale sky must go to white through paler
+/// skies, not through cyan, and warm sand not through yellow.
+fn a_pale_sky_exposed_on_screen_values_keeps_its_colour(engine: &ColorEngine) {
+    use darkroom_index::color_engine::cube::CubeLut;
+    // A rendering that rolls off toward white, and its inverse, as steep by
+    // white as Resolve's.
+    let shown = |tone: f32| 1. - (1. - tone).max(0.).powf(2.2);
+    let tone = |shown: f32| 1. - (1. - shown).powf(1. / 2.2);
+    let cube = |f: &dyn Fn(f32) -> f32| {
+        let mut text = String::from("LUT_3D_SIZE 33\n");
+        for i in 0..33 * 33 * 33 {
+            let at = [i % 33, i / 33 % 33, i / 1089].map(|v| f(v as f32 / 32.));
+            text += &format!("{} {} {}\n", at[0], at[1], at[2]);
+        }
+        CubeLut::parse(&text).unwrap()
+    };
+    let (input, output) = (cube(&tone), cube(&shown));
+    let codes = [[0.61, 0.72, 0.757], [0.84, 0.828, 0.78], [0.9, 0.8, 0.63]];
+    let picture = ImageBuffer::from_fn(3, 1, |x, _| {
+        let [r, g, b] = codes[x as usize]
+            .map(|v| spaces::decode(tone(v) as f64, Transfer::DavinciIntermediate) as f32);
+        Rgba([r, g, b, 1.])
+    });
+    // How far apart the channels are shown.
+    let spread = |stops: f32| -> Vec<f32> {
+        let mut c = config();
+        c.source.primaries = Primaries::DavinciWideGamut;
+        c.source.transfer = Transfer::Linear;
+        c.controls.tone.exposure = stops;
+        let mut plan = RenderPlan::build(c).unwrap();
+        plan.set_display_domain(&input, &output);
+        let stages = engine.render(&picture, &plan, true).unwrap().stages;
+        let graded = stages.unwrap().graded;
+        graded
+            .pixels()
+            .map(|p| {
+                let v = [p[0], p[1], p[2]]
+                    .map(|v| shown(spaces::encode_intermediate(v as f64).min(1.) as f32));
+                v.iter().fold(0f32, |a, b| a.max(*b)) - v.iter().fold(1f32, |a, b| a.min(*b))
+            })
+            .collect()
+    };
+    let before = spread(0.);
+    for stops in [0.25, 0.5, 0.75, 1., 1.5] {
+        let now = spread(stops);
+        for (now, before) in now.iter().zip(&before) {
+            assert!(*now < before + 0.1, "at +{stops}: {now} from {before}");
         }
     }
 }

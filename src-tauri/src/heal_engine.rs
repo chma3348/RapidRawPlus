@@ -536,6 +536,24 @@ pub fn heal_in_place(
             }
         }
     }
+    // What the surroundings run from and to. Where the source's own light and
+    // dark lie differently from the spot's (healing over a roof's edge), the
+    // source and its correction add up to less than nothing: a black patch,
+    // or a red one when a single channel ran out.
+    let range: [(f32, f32); 3] = std::array::from_fn(|c| {
+        let mut round: Vec<f32> = (0..bw * bh)
+            .filter(|i| !inside[*i])
+            .map(|i| tgt[i][c])
+            .collect();
+        if round.is_empty() {
+            return (0., 255.);
+        }
+        let mut nth = |share: f32| {
+            let n = ((round.len() - 1) as f32 * share) as usize;
+            *round.select_nth_unstable_by(n, f32::total_cmp).1
+        };
+        (0.9 * nth(0.01), 1.1 * nth(0.99) + 2.)
+    });
     let corr: Vec<Vec<f32>> = planes
         .iter()
         .map(|p| crate::heal_blend::solve_membrane(p, &inside, bw, bh))
@@ -547,8 +565,24 @@ pub fn heal_in_place(
             if a <= 0.0 {
                 continue;
             }
-            let healed =
-                std::array::from_fn(|c| tgt[i][c] * (1.0 - a) + (src[i][c] + corr[c][i]) * a);
+            // As much of the correction as every channel has room for, so that
+            // the colour holds where one would run out.
+            let room = (0..3).fold(1.0f32, |room, c| {
+                let (from, by) = (src[i][c], corr[c][i]);
+                let end = if by < 0.0 {
+                    range[c].0.min(from)
+                } else {
+                    range[c].1.max(from)
+                };
+                if by.abs() < 1e-3 {
+                    room
+                } else {
+                    room.min((end - from) / by)
+                }
+            });
+            let healed = std::array::from_fn(|c| {
+                tgt[i][c] * (1.0 - a) + (src[i][c] + corr[c][i] * room) * a
+            });
             image.set_code((x0 + x as i32) as u32, (y0 + y as i32) as u32, healed);
         }
     }
@@ -743,6 +777,34 @@ mod tests {
             let want = if (y / 6) % 2 == 0 { 170 } else { 120 };
             let got = img.get_pixel(80, y)[0] as i32;
             assert!((got - want).abs() <= 6, "row {y}: {got} vs {want}");
+        }
+    }
+
+    /// Healing over a roof's edge from one that sits elsewhere: the source and
+    /// its correction disagree about where the sky is, which used to leave a
+    /// black patch with a red fringe. What it puts there stays a colour of
+    /// this place.
+    #[test]
+    fn a_heal_across_an_edge_leaves_no_colour_of_its_own() {
+        let mut img = RgbaImage::from_fn(300, 160, |x, y| {
+            let sky = if x < 150 { x < 70 } else { x < 236 };
+            let v = 2 * (y % 3) as u8;
+            if sky {
+                Rgba([250 - v, 246 - v, 240 - v, 255])
+            } else {
+                Rgba([120 + v, 62 + v, 14 + v, 255])
+            }
+        });
+        let mask = GrayImage::from_fn(300, 160, |x, y| {
+            let (dx, dy) = (x as f32 - 70., y as f32 - 80.);
+            Luma([if dx.hypot(dy) < 25. { 255 } else { 0 }])
+        });
+        let spot = Spot::from_mask(&mask).unwrap();
+        heal_in_place(&mut img, &spot, (150, 0), Some(&mask));
+        for p in img.pixels() {
+            // Between the roof's colour and the sky's, or a darker roof.
+            let [r, g, b] = [p[0], p[1], p[2]].map(i32::from);
+            assert!(r >= 90 && r - g < 80 && g - b < 70, "{p:?}");
         }
     }
 

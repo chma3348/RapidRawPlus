@@ -638,8 +638,9 @@ pub enum Haze<'a> {
     Map(&'a HazeMap, (u32, u32)),
     /// Read already, one value a pixel, and how much of it an earlier
     /// Dehaze (0..1) took off: a mask's Dehaze reads the haze of the
-    /// photo, and adds to the whole photo's Dehaze.
-    Read(&'a [f32], f32),
+    /// photo, and adds to the whole photo's Dehaze. With the haze's colour
+    /// in the picture as it now is, and the row of it the image starts at.
+    Read(&'a [f32], f32, &'a HazeColour, u32),
 }
 
 /// How far, in pixels at `scale`, any output pixel of `detail` can see: a
@@ -740,7 +741,9 @@ fn apply_in_strips(
     let haze_from = |top: usize| {
         haze.map(|haze| match haze {
             Haze::Map(map, (x, y)) => Haze::Map(map, (x, y + top as u32)),
-            Haze::Read(plane, done) => Haze::Read(&plane[top * width..], done),
+            Haze::Read(plane, done, colour, row) => {
+                Haze::Read(&plane[top * width..], done, colour, row + top as u32)
+            }
         })
     };
     // So is its colour noise, which colour noise reduction adapts to. It is
@@ -1176,7 +1179,10 @@ pub(crate) fn airlight_of(pixels: usize, at: impl Fn(usize) -> [f32; 3]) -> [f32
 /// the strength fitted to Lightroom on 3000-pixel renders.
 const HAZE_SCALE: f32 = 0.2;
 /// The dark channel's window and the guided filter's, in full-size pixels.
-const HAZE_RADII: [f32; 2] = [25., 30.];
+/// The dark channel is grown back by its window (an opening), so the haze of
+/// a sky reaches a building's edge: read low beside it, it left the building
+/// a glowing outline.
+const HAZE_RADII: [f32; 2] = [80., 30.];
 
 /// How hazy each part of a picture is: how bright its darkest channel is
 /// locally, against the haze colour (He, Sun and Tang's dark channel), made
@@ -1190,7 +1196,6 @@ pub struct HazeMap {
     line: Vec<[f32; 2]>,
     /// The map's pixels per pixel of the picture, each way.
     step: [f32; 2],
-    airlight: [f32; 3],
     weights: [f32; 3],
 }
 
@@ -1211,14 +1216,17 @@ impl HazeMap {
         let dark: Vec<f32> = picture.iter().map(|p| darkest(p, airlight)).collect();
         let guide: Vec<f32> = picture.iter().map(|p| brightness(p, weights).0).collect();
         let [reach, radius] = HAZE_RADII.map(|r| ((r * scale * by).round() as usize).max(1));
-        let dark = min_filter(&dark, w, h, reach);
+        let mut dark = min_filter(&dark, w, h, reach);
+        // The most round each point, by way of the least of the negatives.
+        dark.iter_mut().for_each(|v| *v = -*v);
+        let mut dark = min_filter(&dark, w, h, reach);
+        dark.iter_mut().for_each(|v| *v = -*v);
         let (slope, offset) = guided_line(&guide, &dark, w, h, radius, 1e-3);
         Self {
             width: w,
             height: h,
             line: slope.into_iter().zip(offset).map(|(a, b)| [a, b]).collect(),
             step: [w as f32 / width as f32, h as f32 / height as f32],
-            airlight,
             weights,
         }
     }
@@ -1226,15 +1234,6 @@ impl HazeMap {
     /// The haze of each pixel of an image starting at `from` in the picture.
     pub fn read(&self, rgba: &[f32], width: usize, from: (u32, u32)) -> Vec<f32> {
         let mut out = vec![0f32; rgba.len() / 4];
-        let taps = |n: usize, from: u32, step: f32, last: usize| -> Vec<(usize, usize, f32)> {
-            (0..n)
-                .map(|i| {
-                    let at = ((i as f32 + from as f32 + 0.5) * step - 0.5).clamp(0., last as f32);
-                    let low = at as usize;
-                    (low, (low + 1).min(last), at - low as f32)
-                })
-                .collect()
-        };
         let columns = taps(width, from.0, self.step[0], self.width - 1);
         let rows = taps(out.len() / width, from.1, self.step[1], self.height - 1);
         out.par_chunks_mut(width)
@@ -1249,11 +1248,94 @@ impl HazeMap {
                         top + (bottom - top) * fy
                     };
                     let haze = mix(0) * brightness(&p[..3], self.weights).0 + mix(1);
-                    *out = haze.min(darkest(&p[..3], self.airlight)).clamp(0., 1.);
+                    *out = haze.clamp(0., 1.);
                 }
             });
         out
     }
+}
+
+/// Where `n` pixels from `from` fall in a picture made small by `step`: the
+/// two of its pixels each lies between, and how far along.
+fn taps(n: usize, from: u32, step: f32, last: usize) -> Vec<(usize, usize, f32)> {
+    (0..n)
+        .map(|i| {
+            let at = ((i as f32 + from as f32 + 0.5) * step - 0.5).clamp(0., last as f32);
+            let low = at as usize;
+            (low, (low + 1).min(last), at - low as f32)
+        })
+        .collect()
+}
+
+/// The haze colour of a picture that has been edited since its haze was
+/// read: moved, part by part, as the edit moved the photo there. One colour
+/// for all of it went by how the brightest parts moved, which Exposure
+/// brings up less than the rest: a mask's Dehaze then turned sand yellow.
+pub struct HazeColour {
+    width: usize,
+    height: usize,
+    at: Vec<[f32; 3]>,
+    step: [f32; 2],
+}
+
+impl HazeColour {
+    /// `edited` is what became of `photo` (both RGBA, `width` wide), whose
+    /// haze is `haze` in the colour `airlight` and lost `done` of it on the
+    /// way.
+    pub fn of(
+        photo: &[f32],
+        edited: &[f32],
+        width: usize,
+        haze: &[f32],
+        airlight: [f32; 3],
+        done: f32,
+        scale: f32,
+    ) -> Self {
+        let by = (HAZE_SCALE / scale).min(1.);
+        let size = (width, haze.len() / width);
+        let small = |n: usize| ((n as f32 * by).round() as usize).clamp(1, n);
+        let to = (small(size.0), small(size.1));
+        let was = shrink(size, to, |i| {
+            clear(
+                [photo[i * 4], photo[i * 4 + 1], photo[i * 4 + 2]],
+                haze[i],
+                airlight,
+                0.,
+                done,
+            )
+        });
+        let is = shrink(size, to, |i| {
+            [edited[i * 4], edited[i * 4 + 1], edited[i * 4 + 2]]
+        });
+        // Below this, noise decides what moved.
+        const LEAST: f32 = 1e-3;
+        Self {
+            width: to.0,
+            height: to.1,
+            at: was
+                .iter()
+                .zip(&is)
+                .map(|(was, is)| {
+                    std::array::from_fn(|c| airlight[c] * (is[c] + LEAST) / (was[c] + LEAST))
+                })
+                .collect(),
+            step: [to.0 as f32 / size.0 as f32, to.1 as f32 / size.1 as f32],
+        }
+    }
+}
+
+/// Takes from `p`, which has lost `before` of its `haze`, as much more as
+/// brings that to `after`. No channel is taken to hold more haze than there
+/// is light in it: taking a bright sky's off a dark roof left it black.
+fn clear(p: [f32; 3], haze: f32, airlight: [f32; 3], before: f32, after: f32) -> [f32; 3] {
+    let left = |amount: f32, haze: f32| (1. - 0.95 * amount.min(1.) * haze).clamp(0.1, 1.);
+    let t = left(after, haze) / left(before, haze);
+    std::array::from_fn(|c| {
+        let (p, a) = (p[c], airlight[c]);
+        let most = (p / a).clamp(0., 1.);
+        let least = left(after, most) / left(before, most);
+        ((p - a) / t + a).max((p - a) / least + a)
+    })
 }
 
 /// A pixel's darkest channel against the haze colour: the most haze there
@@ -1310,10 +1392,6 @@ fn shrink(
 /// `t` from how hazy each part is (`HazeMap`), the clear scene `J` can be
 /// solved for. Only removes haze: adding it (negative Dehaze) is the grading
 /// pass's veil (`haze_veil` in the shader), as Lightroom's is.
-///
-/// No pixel is taken to hold more haze than its own darkest channel: beside
-/// a bright sky the map runs a little over the edge, and taking that much
-/// off a dark roof left it black.
 fn dehaze(
     rgba: &[f32],
     width: usize,
@@ -1322,26 +1400,42 @@ fn dehaze(
     haze: Haze,
     weights: [f32; 3],
 ) -> Vec<f32> {
-    let taken = |amount: f32, haze: f32| (1. - 0.95 * amount.min(1.) * haze).clamp(0.1, 1.);
-    let read;
-    let (haze, before) = match haze {
+    let mut out = rgba.to_vec();
+    match haze {
         Haze::Map(map, from) => {
             debug_assert_eq!(map.weights, weights);
-            read = map.read(rgba, width, from);
-            (&read[..], 0.)
+            let haze = map.read(rgba, width, from);
+            out.par_chunks_mut(4).zip(&haze).for_each(|(p, haze)| {
+                let clear = clear([p[0], p[1], p[2]], *haze, a, 0., amount);
+                p[..3].copy_from_slice(&clear);
+            });
         }
-        Haze::Read(plane, before) => (plane, before),
-    };
-    let mut out = rgba.to_vec();
-    out.par_chunks_mut(4)
-        .zip(haze.par_iter())
-        .for_each(|(p, haze)| {
-            let haze = haze.min(darkest(&p[..3], a));
-            let t = taken(before + amount, haze) / taken(before, haze);
-            for c in 0..3 {
-                p[c] = (p[c] - a[c]) / t + a[c];
-            }
-        });
+        Haze::Read(haze, done, colour, row) => {
+            let columns = taps(width, 0, colour.step[0], colour.width - 1);
+            let rows = taps(
+                out.len() / 4 / width,
+                row,
+                colour.step[1],
+                colour.height - 1,
+            );
+            out.par_chunks_mut(width * 4)
+                .zip(haze.par_chunks(width))
+                .zip(&rows)
+                .for_each(|((out, haze), &(y0, y1, fy))| {
+                    let above = &colour.at[y0 * colour.width..];
+                    let below = &colour.at[y1 * colour.width..];
+                    for ((p, haze), &(x0, x1, fx)) in out.chunks_mut(4).zip(haze).zip(&columns) {
+                        let a = std::array::from_fn(|c| {
+                            let top = above[x0][c] + (above[x1][c] - above[x0][c]) * fx;
+                            let bottom = below[x0][c] + (below[x1][c] - below[x0][c]) * fx;
+                            (top + (bottom - top) * fy).max(1e-6)
+                        });
+                        let clear = clear([p[0], p[1], p[2]], *haze, a, done, done + amount);
+                        p[..3].copy_from_slice(&clear);
+                    }
+                });
+        }
+    }
     out
 }
 
@@ -2256,6 +2350,64 @@ mod tests {
         });
         assert!(kept[0] < 0.95, "dehaze did nothing: {kept:?}");
         assert!((kept[0] - kept[1]).abs() < 0.03, "by size: {kept:?}");
+    }
+
+    /// A mask's Dehaze on a brightened photo does what the whole photo's
+    /// Dehaze before the brightening does, also where the brightening eased
+    /// off toward white.
+    #[test]
+    fn a_masks_dehaze_follows_the_edit_beneath_it() {
+        let photo = image(400, 300, |x, y| {
+            let v = 0.2 + 0.7 * x as f32 / 400.;
+            let v = v * (1. - 0.3 * ((y / 40) % 2) as f32);
+            [v, v * 0.95, v * 0.85]
+        });
+        let brighten = |mut picture: image::Rgba32FImage| {
+            for p in picture.pixels_mut() {
+                for v in &mut p.0[..3] {
+                    *v = 2. * *v / (1. + 0.6 * *v);
+                }
+            }
+            picture
+        };
+        let detail = Detail {
+            dehaze: 50.,
+            ..Detail::default()
+        };
+        let light = airlight(photo.as_raw());
+        let map = HazeMap::of((400, 300), 1., light, SRGB_Y, |i| {
+            let p = &photo.as_raw()[i * 4..];
+            [p[0], p[1], p[2]]
+        });
+        let mut whole = photo.clone();
+        let its = Whole {
+            airlight: Some(light),
+            haze: Some(Haze::Map(&map, (0, 0))),
+            ..Whole::default()
+        };
+        apply(&mut whole, &detail, SRGB_Y, 1., its);
+        let whole = brighten(whole);
+        let mut masked = brighten(photo.clone());
+        let haze = map.read(photo.as_raw(), 400, (0, 0));
+        let edited = masked.clone();
+        let colour = HazeColour::of(photo.as_raw(), edited.as_raw(), 400, &haze, light, 0., 1.);
+        let its = Whole {
+            airlight: Some(light),
+            haze: Some(Haze::Read(&haze, 0., &colour, 0)),
+            ..Whole::default()
+        };
+        apply(&mut masked, &detail, SRGB_Y, 1., its);
+        let apart = |a: &image::Rgba32FImage, b: &image::Rgba32FImage| {
+            let sum: f32 = a
+                .as_raw()
+                .iter()
+                .zip(b.as_raw())
+                .map(|(a, b)| (a - b).abs())
+                .sum();
+            sum / (400. * 300. * 3.)
+        };
+        let (off, did) = (apart(&whole, &masked), apart(&edited, &masked));
+        assert!(off < 0.25 * did, "off by {off}, having done {did}");
     }
 
     /// The tiling contract: a strip boundary must never change a pixel.

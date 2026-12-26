@@ -37,7 +37,11 @@ Lightroom export, in Oklab, for colour (a, b) and for smoothness (see
   2.5 stops. Then Lightroom's colour: saturation −0.25 for the first stop
   brightening, +0.10 darkening, held beyond (`EXPOSURE_COLOUR` in plan.rs;
   ours gained chroma as it brightened where Lightroom's holds steady, and
-  Lightroom's colour change levels off past a stop).
+  Lightroom's colour change levels off past a stop). Brightening a JPEG near
+  white, a pixel keeps its own colour rather than the plain gain's, which
+  runs each channel into white on its own: pale skies went cyan or yellow
+  from +0.5. Against Lightroom on nine JPEGs, the colour difference in the
+  brights fell from 1.79 to 0.58 at +1 and 1.40 to 0.51 at +2.5.
 
 ## Choosing how each slider renders
 
@@ -99,7 +103,7 @@ from the unedited picture's tonal key, computed with the zones' regional key.
 
 ## Measured on the whole photo
 
-Highlights, Whites, Shadows and Dehaze adapt to the photo. They used to measure what the crop left of it, so cropping changed the light (up to 12 levels on Highlights -80). They now measure the whole decoded photo once (`photo_light`). Edits cropped before this carry `v3LightFrom: "crop"` and render as they did. Dehaze inside a mask still measures the crop.
+Highlights, Whites, Shadows and Dehaze adapt to the photo. They used to measure what the crop left of it, so cropping changed the light (up to 12 levels on Highlights -80). They now measure the whole decoded photo once (`photo_light`). Edits cropped before this carry `v3LightFrom: "crop"` and render as they did. Dehaze inside a mask reads the photo's haze too.
 
 ## Fit (16 photos: 7 RAWs, 8 JPEGs, the chart)
 

@@ -201,6 +201,8 @@ export function carryCrop(prev: Adjustments, next: Adjustments, photo: Size | nu
   const height = swapped ? crop.width : crop.height;
   return {
     ...next,
+    // Its shape turns with it, or the crop tool would fit it to the old one.
+    aspectRatio: swapped && prev.aspectRatio ? 1 / prev.aspectRatio : next.aspectRatio,
     crop: {
       ...crop,
       x: Math.max(0, Math.round(centre.x - width / 2)),

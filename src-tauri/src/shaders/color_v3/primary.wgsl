@@ -314,7 +314,17 @@ fn apply_exposure_shape(rgb: vec3<f32>, unexposed: vec3<f32>) -> vec3<f32> {
     if a <= 1.0 { d = a * one; } else { d = mix(one, more, min((a - 1.0) / 1.5, 1.0)); }
     var aim = max(decode_intermediate_soft(k + d), 0.0);
     if a > 2.5 { aim = aim * exp2(sign(stops) * (a - 2.5)); }
-    let exposed = rgb * (aim / y);
+    var exposed = rgb * (aim / y);
+    if parameters.domain.x == 1u && stops > 0.0 {
+        // A finished picture is exposed on screen values, where each channel
+        // runs into white on its own: a pale sky went cyan or yellow on its
+        // way there. Near white the pixel keeps its own colour instead,
+        // which the rendering then fades to white, as a RAW's does.
+        let before = max(unexposed, vec3<f32>(0.0));
+        let own = before * (aim / max(dot(before, weights), 1e-6));
+        let peak = channel_key(max(own.r, max(own.g, own.b)));
+        exposed = mix(exposed, own, smoothstep(0.54, 0.66, peak));
+    }
     var per_stop = parameters.exposure_colour.x;
     if stops < 0.0 { per_stop = parameters.exposure_colour.y; }
     if per_stop == 0.0 { return exposed; }
