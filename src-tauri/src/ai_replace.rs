@@ -4384,6 +4384,38 @@ mod tests {
     }
 
     #[test]
+    fn a_road_painted_smooth_is_given_its_stones_and_a_flat_sky_none() {
+        let (w, h) = (400usize, 400usize);
+        let filled = |x: u32, y: u32| (140..260).contains(&x) && (140..260).contains(&y);
+        // How uneven the fill is, by how much of the road's stones it has.
+        let uneven = |painted: f32| {
+            let mut picture = Picture::from_fn(400, 400, |x, y| {
+                // The paint of a car stands on it, as smooth as can be.
+                if y >= 300 {
+                    return Rgb([0.5; 3]);
+                }
+                let much = if filled(x, y) { painted } else { 1. };
+                Rgb([0.3 + 0.08 * much * (rough(x, y, 0, 3) - 0.5); 3])
+            });
+            let cover: Vec<f32> = (0..w * h)
+                .map(|i| filled((i % w) as u32, (i / w) as u32) as u8 as f32)
+                .collect();
+            crate::texture_copy::add(&mut picture, w, h, &cover, None, 1.5, 1);
+            let of = |from: u32, to: u32| {
+                let all: Vec<f32> = (from..to)
+                    .flat_map(|x| (from..to).map(move |y| (x, y)))
+                    .map(|(x, y)| picture.get_pixel(x, y)[0])
+                    .collect();
+                let mean = all.iter().sum::<f32>() / all.len() as f32;
+                (all.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / all.len() as f32).sqrt()
+            };
+            of(160, 240) / of(20, 100)
+        };
+        assert!(uneven(0.2) > 0.6, "the road: {}", uneven(0.2));
+        assert!(uneven(0.) < 0.05, "the sky: {}", uneven(0.));
+    }
+
+    #[test]
     fn film_has_more_grain_in_its_middle_tones_than_in_a_bright_sky() {
         // The sky above, plain sand below, and rough grass as dark as a coat.
         let photo = Deep::from_fn(900, 900, |x, y| {

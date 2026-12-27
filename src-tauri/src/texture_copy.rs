@@ -9,6 +9,8 @@
 
 use rayon::prelude::*;
 
+/// How much less alike a place may be that goes along with a neighbour's.
+const WHOLE: f32 = 0.0003;
 /// Samples each way in a compared patch.
 const SIDE: i32 = 5;
 /// Steps from black to white in which grain is told apart.
@@ -82,6 +84,102 @@ pub struct Fresh {
     pub grain: Vec<[f32; 2]>,
 }
 
+/// How much detail the photograph has near each filled square in what has its
+/// colour. A road is often painted smoother than it lies, and what is painted
+/// can't tell of that. By squares of `side` pixels, and `None` where nothing
+/// round about is like it.
+fn around(
+    soft: &[f32],
+    energy: &[Vec<f32>; 3],
+    cover: &[f32],
+    (w, h, side): (usize, usize, usize),
+) -> Vec<Option<[f32; 3]>> {
+    /// Most that a colour may differ, in display codes.
+    const ALIKE: f32 = 0.05;
+    /// Fewest squares that tell enough, those near by counting in full.
+    const FEWEST: f32 = 6.;
+    let (cols, rows) = (w.div_ceil(side), h.div_ceil(side));
+    struct Cell {
+        colour: [f32; 3],
+        detail: [f32; 3],
+        filled: usize,
+    }
+    let cells: Vec<Cell> = (0..cols * rows)
+        .into_par_iter()
+        .map(|c| {
+            let (x0, y0) = (c % cols * side, c / cols * side);
+            let mut cell = Cell {
+                colour: [0.; 3],
+                detail: [0.; 3],
+                filled: 0,
+            };
+            let mut n = 0.;
+            for y in y0..(y0 + side).min(h) {
+                for i in y * w + x0..y * w + (x0 + side).min(w) {
+                    n += 1.;
+                    cell.filled += (cover[i] > 0.) as usize;
+                    for c in 0..3 {
+                        cell.colour[c] += soft[i * 3 + c];
+                        for (d, e) in cell.detail.iter_mut().zip(energy) {
+                            *d += e[i * 3 + c];
+                        }
+                    }
+                }
+            }
+            cell.colour = cell.colour.map(|v| v / n);
+            cell.detail = cell.detail.map(|v| v / n);
+            cell
+        })
+        .collect();
+    let reach = {
+        let filled = cells.iter().filter(|c| c.filled > 0).count() as f32;
+        (filled.sqrt() * 0.5).max(4.)
+    };
+    cells
+        .par_iter()
+        .enumerate()
+        .map(|(at, cell)| {
+            if cell.filled == 0 {
+                return None;
+            }
+            let mut near: Vec<(f32, [f32; 3])> = cells
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o.filled == 0)
+                .filter(|(_, o)| (0..3).all(|c| (o.colour[c] - cell.colour[c]).abs() < ALIKE))
+                .filter_map(|(o, other)| {
+                    let across = (o % cols).abs_diff(at % cols) as f32;
+                    // Ground further off is higher up, and finer.
+                    let up = (o / cols).abs_diff(at / cols) as f32 * 2.;
+                    let weight = (-across.hypot(up) / reach).exp();
+                    (weight > 0.01).then_some((weight, other.detail))
+                })
+                .collect();
+            let all: f32 = near.iter().map(|n| n.0).sum();
+            if all < FEWEST {
+                return None;
+            }
+            let mut rough = [0.; 3];
+            for (band, rough) in rough.iter_mut().enumerate() {
+                near.sort_unstable_by(|a, b| a.1[band].total_cmp(&b.1[band]));
+                let mut sum = 0.;
+                let middle = near.iter().find(|n| {
+                    sum += n.0;
+                    sum > all * 0.4
+                });
+                *rough = middle.map_or(0., |n| n.1[band]);
+            }
+            // A road painted smooth still has a little to see. What has none
+            // is smooth itself: a pale sky was given the grit of the few
+            // specks of it between the leaves of a palm.
+            if cell.detail[1] < rough[1] * 0.015 {
+                return None;
+            }
+            Some(rough)
+        })
+        .collect()
+}
+
 /// Adds texture where `cover` is above nothing, as far as it says, to what
 /// was painted `stretch` times smaller than it lies in `picture` (RGB in display
 /// codes, 0 to 1).
@@ -127,6 +225,33 @@ pub fn add(
         let (x, y) = (x.clamp(0, w as i32 - 1), y.clamp(0, h as i32 - 1));
         soft[(y as usize * w + x as usize) * 3 + c]
     };
+    // What softening took from each match, in two sizes: film grain is
+    // coarser than a pixel. A poor match lends less. The stones of a road are
+    // coarser still, and painted, unless it was painted smooth.
+    let softer = soften(&soft, w, h, sigma * 2.);
+    let softest = soften(&soft, w, h, sigma * 4.);
+    let less = |fine: &[f32], coarse: &[f32]| -> Vec<f32> {
+        fine.iter().zip(coarse).map(|(f, c)| f - c).collect()
+    };
+    let bands = [
+        less(picture, &soft),
+        less(&soft, &softer),
+        less(&softer, &softest),
+    ];
+    // How much of it there is about each spot.
+    let about = |band: &[f32], sigma: f32| {
+        let energy: Vec<f32> = band.iter().map(|d| d * d).collect();
+        soften(&energy, w, h, sigma * 3.)
+    };
+    let energies = [
+        about(&bands[0], sigma),
+        about(&bands[1], sigma * 2.),
+        about(&bands[2], sigma * 3.),
+    ];
+    let side = (w.max(h) / 96).max(16);
+    let expected = around(&soft, &energies, cover, (w, h, side));
+    let expected = |i: usize| expected[i / w / side * w.div_ceil(side) + i % w / side];
+    let energy = |n: usize, i: usize| energies[n][i * 3..i * 3 + 3].iter().sum::<f32>();
     // How unlike two patches are: shape first, tone a little.
     let unlike = |t: (i32, i32), s: (i32, i32), cap: f32| {
         let (mut sum, mut square) = ([0f32; 3], 0f32);
@@ -145,7 +270,13 @@ pub fn add(
         }
         let n = (SIDE * SIDE) as f32;
         let mean = sum.iter().map(|s| s * s).sum::<f32>() / n;
-        (square - mean * 0.9) / n
+        // A road painted smooth is most like the paint of a car.
+        let at = |(x, y): (i32, i32)| y as usize * w + x as usize;
+        let smooth = expected(at(t)).map_or(0., |e| {
+            let less = (e[0] / energy(0, at(s)).max(1e-9)).ln().clamp(0., 3.);
+            less * less * 0.001
+        });
+        (square - mean * 0.9) / n + smooth
     };
     let targets: Vec<usize> = (0..w * h).filter(|i| cover[*i] > 1. / 512.).collect();
     type Match = (i32, i32, f32);
@@ -186,9 +317,11 @@ pub fn add(
                             continue;
                         }
                         // Going along with a neighbour copies whole pieces.
-                        let d = unlike(t, s, best.2) * 0.9;
+                        // What is painted smooth is as like one place as
+                        // another, and would be given noise for stones.
+                        let d = unlike(t, s, best.2 + WHOLE) * 0.9 - WHOLE;
                         if d < best.2 {
-                            best = (s.0, s.1, d / 0.9);
+                            best = (s.0, s.1, (d + WHOLE) / 0.9);
                         }
                     }
                     if jump == 1 {
@@ -214,28 +347,24 @@ pub fn add(
             targets.iter().zip(next).for_each(|(i, m)| field[*i] = m);
         }
     }
-    // What softening took from each match, in two sizes: film grain is
-    // coarser than a pixel. A poor match lends less.
-    let softer = soften(&soft, w, h, sigma * 2.);
-    let bands: [Vec<f32>; 2] = [(&*picture, &soft[..]), (&soft[..], &softer[..])]
-        .map(|(fine, coarse)| fine.iter().zip(coarse).map(|(f, c)| f - c).collect());
     let tone = |i: usize| {
         let light = (soft[i * 3] + soft[i * 3 + 1] + soft[i * 3 + 2]) / 3.;
         (light * 31.).clamp(0., 31.) as usize
     };
     let mut all = vec![0f32; picture.len()];
-    let softest = soften(&soft, w, h, sigma * 4.);
     for (n, ((band, coarse), sigma)) in bands
         .iter()
-        .zip([(&soft, &softer), (&softer, &softest)])
-        .zip([sigma, sigma * 2.])
+        .zip([
+            Some((&soft, &softer)),
+            Some((&softer, &softest)),
+            // The painting has that size itself.
+            None,
+        ])
+        .zip([sigma, sigma * 2., sigma * 3.])
         .enumerate()
     {
-        // How much of it there is about each spot. What was painted has some
-        // of its own: only what is missing is lent.
-        let energy: Vec<f32> = band.iter().map(|d| d * d).collect();
-        let energy = soften(&energy, w, h, sigma * 3.);
-        let energy = |i: usize| energy[i * 3] + energy[i * 3 + 1] + energy[i * 3 + 2];
+        // What was painted has some of its own: only what is missing is lent.
+        let energy = |i: usize| energy(n, i);
         // The photograph's plain grain at each tone, and how much there is to
         // see at each spot: a smooth one gets no more than plain grain.
         let mut plain: Vec<Vec<f32>> = vec![Vec::new(); TONES];
@@ -263,13 +392,10 @@ pub fn add(
                 all.map(near).fold(f32::MAX, f32::min)
             })
             .collect();
-        let seen: Vec<f32> = coarse
-            .0
-            .iter()
-            .zip(coarse.1)
-            .map(|(a, b)| (a - b) * (a - b))
-            .collect();
-        let seen = soften(&seen, w, h, sigma * 3.);
+        let seen = coarse.map(|(a, b)| {
+            let seen: Vec<f32> = a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).collect();
+            soften(&seen, w, h, sigma * 3.)
+        });
         let mut lent = vec![0f32; picture.len()];
         let found: Vec<[f32; 3]> = targets
             .par_iter()
@@ -280,12 +406,16 @@ pub fn add(
                 }
                 let s = y as usize * w + x as usize;
                 let there = energy(s).max(1e-9);
-                let seen = seen[i * 3] + seen[i * 3 + 1] + seen[i * 3 + 2];
-                let mut most = plain[tone(*i)] * 2. + seen * 6.;
+                let mut most = seen.as_ref().map_or(0., |s| {
+                    plain[tone(*i)] * 2. + s[i * 3..i * 3 + 3].iter().sum::<f32>() * 6.
+                });
+                if let Some(e) = expected(*i) {
+                    most = most.max(e[n]);
+                }
                 if let Some(f) = fresh {
                     // Cloth was given the grain of the planks behind it.
-                    most =
-                        most.min(there) * (1. - f.share[*i]) + f.grain[tone(*i)][n] * f.share[*i];
+                    let grain = f.grain[tone(*i)].get(n).copied().unwrap_or(0.);
+                    most = most.min(there) * (1. - f.share[*i]) + grain * f.share[*i];
                 }
                 let missing = (there.min(most) - energy(*i)) / there;
                 let trust = (-d / 0.02).exp() * missing.max(0.).sqrt();
