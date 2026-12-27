@@ -133,6 +133,9 @@ pub fn decode_raw(
         .unwrap_or(raw.orientation);
     let dng = decoder.format_hint() == rawler::decoders::FormatHint::DNG;
     let mut frame = develop(raw, orientation, dng, fast, check_cancel)?;
+    if let Some(calibration) = frame.provenance.calibration.as_mut() {
+        calibration["creative_look"] = super::camera_look::sony_look(bytes).into();
+    }
     frame.provenance.source_hash = blake3::hash(bytes).to_hex().to_string();
     Ok(frame)
 }

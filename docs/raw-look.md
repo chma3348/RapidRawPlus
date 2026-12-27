@@ -180,6 +180,22 @@ camera's own JPEGs, and on the seven RAWs with Lightroom exports:
   drew dark rings round lamps, where the strongest blues are handled apart.
 - Classic edits and JPEGs render exactly as before.
 
-Open: with Highlights at -100 a blown lamp goes grey with a teal rim, and
-some violet haze is bluer in the camera's JPEG. Both need Lightroom exports
-of such photos to settle.
+- With Highlights at -100 the rim of a blown blue lamp is light blue; held to
+  green (`with_headroom`) it was teal. Its core goes grey, as in Lightroom's
+  own exports at -100.
+
+### The camera's FL look (camera_look.rs)
+
+Violet haze was 20 degrees purpler here than in the camera's JPEGs. That is
+not the profile: those photos were shot in Sony's FL creative look. Six
+photos by an A7 III on Standard agree with Adobe Color within a few degrees.
+(The two looks were on different bodies; no violet light was shot on Standard
+with the A7C II.)
+
+So Adobe Color takes over FL's violets, pinks and magentas when the maker
+note says the RAW was shot in FL. The table (hue turn and chroma kept, by hue
+and chroma) was fitted to 31 photos, two concerts and a portrait session.
+Mean Oklab error x100 in that range 2.89 before; 1.90 on photos left out of
+the fit; 1.94 as the app renders. Greens, skies, daylight skin and tone stay
+Adobe's. "Adobe Color" without it is in the profile menu for such photos
+(`adobe-color-plain`). Photos shot in any other look do not change.

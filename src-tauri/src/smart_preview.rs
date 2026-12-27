@@ -313,11 +313,14 @@ pub fn is_current(photo: &Path) -> bool {
     })
 }
 
-/// Whether `photo`'s preview lacks how its sensor was read: made before
-/// camera profiles, it shows the classic look where the photo itself does
-/// not.
+/// Whether `photo`'s preview lacks how its sensor was read, or the look its
+/// camera was set to: made before either was kept, it shows other colours
+/// than the photo itself.
 pub fn lacks_calibration(photo: &Path) -> bool {
-    read_header(&path_for(photo)).is_some_and(|(h, _)| h.calibration.is_none())
+    read_header(&path_for(photo)).is_some_and(|(h, _)| {
+        h.calibration
+            .is_none_or(|c| c.get("creative_look").is_none())
+    })
 }
 
 fn read_header(path: &Path) -> Option<(Header, u64)> {

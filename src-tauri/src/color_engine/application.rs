@@ -3580,7 +3580,10 @@ pub async fn raw_profiles(
         // The editor has it decoded: this only reads which camera it is.
         let frame = source_with_edits(&state, &path, &edits).map_err(|e| format!("{e:#}"))?;
         Ok(super::camera_profile::camera_of(&frame)
-            .map(|(make, model)| super::camera_profile::choices(&make, &model))
+            .map(|(make, model)| {
+                let film = super::camera_profile::is_film(&frame);
+                super::camera_profile::choices(&make, &model, film)
+            })
             .unwrap_or_default())
     })
     .await

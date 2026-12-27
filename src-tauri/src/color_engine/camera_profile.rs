@@ -39,11 +39,14 @@ use std::{
 pub const KEY: &str = "v3RawProfile";
 const CLASSIC: &str = "classic";
 const DEFAULT: &str = "adobe-color";
+/// Adobe Color as Adobe has it, for a photo whose camera look it takes over.
+const PLAIN: &str = "adobe-color-plain";
 const STANDARD: &str = "adobe-standard";
 const CAMERA_PREFIX: &str = "camera:";
 /// Adobe's own looks: id, and the name of its file and in the menu.
-const LOOKS: [(&str, &str); 3] = [
+const LOOKS: [(&str, &str); 4] = [
     (DEFAULT, "Adobe Color"),
+    (PLAIN, "Adobe Color"),
     ("adobe-portrait", "Adobe Portrait"),
     ("adobe-neutral", "Adobe Neutral"),
 ];
@@ -848,15 +851,20 @@ pub struct Choice {
 
 /// The profiles there are for this camera, in the order to offer them; empty
 /// when it has none (no Lightroom here, or a camera Adobe has no profile
-/// for).
-pub fn choices(make: &str, model: &str) -> Vec<Choice> {
+/// for). `film`: it was shot in the camera's FL look, which Adobe Color then
+/// has, and there is one without.
+pub fn choices(make: &str, model: &str, film: bool) -> Vec<Choice> {
     let camera = camera_name(make, model);
     if !plain(&camera) {
         return Vec::new();
     }
     let mut found: Vec<Choice> = LOOKS
         .iter()
-        .map(|(id, name)| (id.to_string(), name.to_string()))
+        .filter(|(id, _)| film || *id != PLAIN)
+        .map(|(id, name)| match *id {
+            DEFAULT if film => (id.to_string(), format!("{name} + camera FL")),
+            _ => (id.to_string(), name.to_string()),
+        })
         .chain([(STANDARD.to_string(), "Adobe Standard".to_string())])
         .filter(|(id, _)| load(&ProfileId(id.clone()), &camera).is_ok())
         .map(|(id, name)| Choice { id, name })
@@ -927,6 +935,8 @@ struct Development {
     looks: Vec<Table>,
     gain: f32,
     tone: Box<dyn Fn(f32) -> f32 + Send + Sync>,
+    /// With the colours of the camera's FL look.
+    film: bool,
 }
 
 impl Development {
@@ -968,6 +978,7 @@ impl Development {
             looks,
             gain: BASE_EV.exp2(),
             tone,
+            film: false,
         })
     }
 
@@ -988,7 +999,15 @@ impl Development {
         } else {
             [top; 3]
         };
-        ease_into_srgb(mul(&self.to_srgb, c))
+        let mut c = mul(&self.to_srgb, c);
+        if self.film {
+            // The look was measured on what is shown; what lies past sRGB's
+            // edge moves along with it.
+            let shown = ease_into_srgb(c);
+            let film = super::camera_look::film(shown);
+            c = std::array::from_fn(|k| c[k] + film[k] - shown[k]);
+        }
+        ease_into_srgb(c)
     }
 }
 
@@ -1025,6 +1044,12 @@ pub fn camera_of(frame: &DecodedFrame) -> Option<(String, String)> {
         c["camera_make"].as_str()?.to_string(),
         c["camera_model"].as_str()?.to_string(),
     ))
+}
+
+/// Whether `frame` was shot in the camera's FL look.
+pub fn is_film(frame: &DecodedFrame) -> bool {
+    let calibration = frame.provenance.calibration.as_ref();
+    calibration.and_then(|c| c["creative_look"].as_u64()) == Some(u64::from(super::camera_look::FL))
 }
 
 /// How bright a white-balanced camera colour is, green counting as twice.
@@ -1165,6 +1190,8 @@ fn with_headroom(
     const CORE: f32 = 1.0;
     /// How far red may lead green in the gold beside a clipped light.
     const GOLD: f32 = 0.6;
+    /// How far blue may lead green beside a clipped blue light.
+    const AZURE: f32 = 0.9;
     let picture = development.pixel(camera);
     let light = shown(picture);
     let ease = |v: f32, from: f32, to: f32| {
@@ -1184,7 +1211,11 @@ fn with_headroom(
         let green = camera[1].min(ceiling);
         let lead = 1.0 + GOLD * (1.0 - camera[2] / green.max(1e-6)).clamp(0.0, 1.0);
         within[0] += (camera[0].min(green * lead) - camera[0]) * held;
-        within[2] += (camera[2].min(green) - camera[2]) * held;
+        // A blue light the other way round: blue may lead while red is low,
+        // and joins green as red fills up. Held to green outright, the rim
+        // of every blown blue lamp turned teal once Highlights showed it.
+        let blue_lead = 1.0 + AZURE * (1.0 - camera[0] / green.max(1e-6)).clamp(0.0, 1.0);
+        within[2] += (camera[2].min(green * blue_lead) - camera[2]) * held;
         core = ease(
             camera[0].min(camera[1]).min(camera[2]),
             0.8 * ceiling,
@@ -1238,7 +1269,8 @@ pub fn apply(frame: &mut DecodedFrame, id: &ProfileId, input: &CapturedInput) ->
     // The base curve holds Adobe Color's; without that look at hand the
     // curve is used as it is.
     let colour = read_colour_look();
-    let development = Development::new(&loaded, colour.as_deref(), gains)?;
+    let mut development = Development::new(&loaded, colour.as_deref(), gains)?;
+    development.film = id.as_str() == DEFAULT && is_film(frame);
     let undo = rows(DMat3::from_diagonal(gains) * DMat3::from_cols_array(&decoded).inverse());
     // What the sensor saw: the profile has its own way with clipped light.
     if let Some(original) = &frame.unrecovered {
@@ -1443,6 +1475,19 @@ mod tests {
         assert!((green_ceiling(&frame(1.066), &same) - 1.066).abs() < 0.005);
         assert_eq!(green_ceiling(&frame(0.5), &same), 1.0);
         assert_eq!(green_ceiling(&frame(6.0), &same), f32::INFINITY);
+    }
+
+    #[test]
+    fn the_rim_of_a_clipped_blue_lamp_is_blue_not_teal() {
+        let d = development();
+        let shown = |c: [f32; 3]| c;
+        for red in [0.2, 0.4, 0.6] {
+            let c = with_headroom(&d, &shown, [red, 1.0, 1.9], 1.0);
+            assert!(c[2] > 1.05 * c[1], "{red}: {c:?}");
+        }
+        // Once red has filled up too it is white.
+        let c = with_headroom(&d, &shown, [1.0, 1.0, 1.9], 1.0);
+        assert!((c[2] / c[1] - 1.0).abs() < 0.05, "{c:?}");
     }
 
     #[test]
@@ -1658,7 +1703,7 @@ mod tests {
     #[test]
     #[ignore = "needs Adobe Lightroom"]
     fn the_installed_profiles_are_read() {
-        let names: Vec<String> = choices("Sony", "ILCE-7CM2")
+        let names: Vec<String> = choices("Sony", "ILCE-7CM2", false)
             .into_iter()
             .map(|c| c.name)
             .collect();
@@ -1667,7 +1712,7 @@ mod tests {
             "{names:?}"
         );
         assert!(names.contains(&"Camera ST".to_string()), "{names:?}");
-        assert!(choices("Nobody", "Camera 1").is_empty());
+        assert!(choices("Nobody", "Camera 1", true).is_empty());
     }
 
     #[test]
