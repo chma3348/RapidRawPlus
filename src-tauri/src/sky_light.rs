@@ -312,6 +312,11 @@ impl RawLight {
     }
 }
 
+/// How strongly a colour's light keeps to its neighbours', and how many times
+/// they are settled between each other.
+const KEEP_NEAR: f32 = 0.08;
+const SETTLE: usize = 12;
+
 /// For every colour, the light (through the storing curve) that comes out
 /// nearest to it. A vivid colour as bright as white cannot be had from most
 /// profiles, which pale what is bright: it keeps its colour and gives up a
@@ -323,49 +328,85 @@ fn invert(shows: &Grid) -> Grid {
             (v, shows.sample([v; 3])[1])
         })
         .collect();
-    let at = Grid::points(LIGHT_GRID)
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .map(|wanted| {
-            let off = |v: Rgb3| -> f32 {
-                let s = shows.sample(v);
-                let d: Rgb3 = std::array::from_fn(|c| s[c] - wanted[c]);
-                let l = 0.3 * d[0] + 0.59 * d[1] + 0.11 * d[2];
-                let colour: f32 = d.iter().map(|d| (d - l).powi(2)).sum();
-                // The least light that looks so: near white, much more
-                // light looks nearly the same.
-                2.0 * colour + l * l + 1e-5 * v.iter().sum::<f32>()
-            };
-            let mut v: Rgb3 = wanted.map(|w| {
+    // `near`: what the colours round it come from, to keep to where the
+    // colour itself does not say.
+    let search = |wanted: Rgb3, from: Rgb3, near: Option<Rgb3>| -> Rgb3 {
+        let off = |v: Rgb3| -> f32 {
+            let s = shows.sample(v);
+            let d: Rgb3 = std::array::from_fn(|c| s[c] - wanted[c]);
+            let l = 0.3 * d[0] + 0.59 * d[1] + 0.11 * d[2];
+            let colour: f32 = d.iter().map(|d| (d - l).powi(2)).sum();
+            let away: f32 = near.map_or(0.0, |n| (0..3).map(|c| (v[c] - n[c]).powi(2)).sum());
+            // The least light that looks so: near white, much more
+            // light looks nearly the same.
+            2.0 * colour + l * l + 1e-5 * v.iter().sum::<f32>() + KEEP_NEAR * away
+        };
+        let mut v = from;
+        let mut best = off(v);
+        if let Some(n) = near
+            && off(n) < best
+        {
+            (best, v) = (off(n), n);
+        }
+        let mut step = 0.06f32;
+        while step > 0.0008 {
+            let mut better = false;
+            // Every way each channel can go: up, down or not at all. One
+            // must be able to give way to another, or near white it
+            // stops with one channel far too bright.
+            for way in 0..27usize {
+                let to: Rgb3 = std::array::from_fn(|c| {
+                    let turn = (way / [1, 3, 9][c] % 3) as f32 - 1.0;
+                    (v[c] + turn * step).clamp(0.0, 1.0)
+                });
+                let now = off(to);
+                if now < best {
+                    (best, v, better) = (now, to, true);
+                }
+            }
+            if !better {
+                step *= 0.5;
+            }
+        }
+        v
+    };
+    let wanted: Vec<Rgb3> = Grid::points(LIGHT_GRID).collect();
+    let mut at: Vec<Rgb3> = wanted
+        .par_iter()
+        .map(|&wanted| {
+            let grey = wanted.map(|w| {
                 greys
                     .iter()
                     .find(|(_, s)| *s >= w.min(0.98))
                     .map_or(1.0, |(v, _)| *v)
             });
-            let mut best = off(v);
-            let mut step = 0.06f32;
-            while step > 0.0008 {
-                let mut better = false;
-                // Every way each channel can go: up, down or not at all. One
-                // must be able to give way to another, or near white it
-                // stops with one channel far too bright.
-                for way in 0..27usize {
-                    let to: Rgb3 = std::array::from_fn(|c| {
-                        let turn = (way / [1, 3, 9][c] % 3) as f32 - 1.0;
-                        (v[c] + turn * step).clamp(0.0, 1.0)
-                    });
-                    let now = off(to);
-                    if now < best {
-                        (best, v, better) = (now, to, true);
-                    }
-                }
-                if !better {
-                    step *= 0.5;
-                }
-            }
-            v.map(chart_level)
+            search(wanted, grey, None)
         })
         .collect();
+    // Vivid colours the rendering cannot reach have several answers about as
+    // good, and two next to each other could take different ones: a coral sky
+    // broke up into speckle. So each is found again between its neighbours.
+    for _ in 0..SETTLE {
+        at = (0..at.len())
+            .into_par_iter()
+            .map(|i| {
+                let mut sum = [0.0f32; 3];
+                let mut n = 0.0;
+                for step in [1, LIGHT_GRID, LIGHT_GRID * LIGHT_GRID] {
+                    // Both sides or neither, or an edge would pull inwards.
+                    if (1..LIGHT_GRID - 1).contains(&(i / step % LIGHT_GRID)) {
+                        (0..3).for_each(|c| sum[c] += at[i - step][c] + at[i + step][c]);
+                        n += 2.0;
+                    }
+                }
+                if n == 0.0 {
+                    return at[i];
+                }
+                search(wanted[i], at[i], Some(sum.map(|v| v / n)))
+            })
+            .collect();
+    }
+    let at = at.into_iter().map(|v| v.map(chart_level)).collect();
     Grid::new(LIGHT_GRID, at)
 }
 
@@ -504,6 +545,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Colours next to each other must come out next to each other, those
+    /// the rendering cannot reach included: where they did not, a coral sky
+    /// broke up into two-tone speckle.
+    #[test]
+    fn a_raws_look_has_no_jumps() {
+        let photo = (600, 400);
+        let chart = chart(photo).to_rgb16();
+        let rendered = RgbImage::from_fn(chart.width(), chart.height(), |x, y| {
+            let light = chart
+                .get_pixel(x, y)
+                .0
+                .map(|v| (v as f32 / 65535.0).powf(STORED_GAMMA) * CHART_SCALE);
+            Rgb(render(light).map(|v| (v * 255.0).round() as u8))
+        });
+        let raw = RawLight::read(&rendered, photo);
+        let out = |c: Rgb3| raw.shown(raw.look.light(c).map(|v| v * CHART_SCALE));
+        let mut worst = (0.0f32, [0.0; 3], 0);
+        // Skies are at least half bright, and not neon.
+        for i in 0..14 * 14 * 14 {
+            let at = [i % 14, i / 14 % 14, i / 196].map(|v| 0.35 + v as f32 * 0.047);
+            for c in 0..3 {
+                let mut to = at;
+                to[c] += 0.01;
+                let (a, b) = (out(at), out(to));
+                let jump = (0..3).map(|k| (a[k] - b[k]).abs()).fold(0.0, f32::max);
+                if jump > worst.0 {
+                    worst = (jump, at, c);
+                }
+            }
+        }
+        assert!(worst.0 < 0.03, "a hundredth more gave {worst:?}");
     }
 
     #[test]
