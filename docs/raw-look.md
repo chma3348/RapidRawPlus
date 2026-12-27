@@ -165,3 +165,21 @@ and the sensor's crops are unchanged.
   - **Blue only:** on red stage light the camera keeps faces a saturated red, and compressing reds made them pale and pink (09903), so reds are untouched.
 
 **Effect on ordinary photos:** the two test RAWs (DSC03520, DSC03548) render within 54-58 dB PSNR of before, with a slightly softer sun core. They have not been re-measured against the Lightroom pairs.
+
+## Vivid lights through a camera profile (2026-12-27)
+
+Checked on 18 real concert RAWs (blue, green, red and violet LEDs) beside the
+camera's own JPEGs, and on the seven RAWs with Lightroom exports:
+
+- Past sRGB's edge a channel now ends at zero along a short curve
+  (`ease_into_srgb`), as Lightroom's export does. The longer curve before it
+  left blue lights some red: 5 to 7 degrees violet of both the camera and
+  Lightroom's clipping. No noisier at full size.
+- Colour noise reduction (on by default for RAWs) keeps channels below zero
+  (`detail::full_colour`). Cut off, they moved a blue light's brightness and
+  drew dark rings round lamps, where the strongest blues are handled apart.
+- Classic edits and JPEGs render exactly as before.
+
+Open: with Highlights at -100 a blown lamp goes grey with a teal rim, and
+some violet haze is bluer in the camera's JPEG. Both need Lightroom exports
+of such photos to settle.

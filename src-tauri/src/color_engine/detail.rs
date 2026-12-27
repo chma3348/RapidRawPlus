@@ -629,6 +629,18 @@ pub struct Whole<'a> {
     pub noise: Option<f32>,
     pub airlight: Option<[f32; 3]>,
     pub haze: Option<Haze<'a>>,
+    /// Channels below zero are part of the colour (`full_colour`).
+    pub full_colour: bool,
+}
+
+/// Whether colour noise reduction keeps channels below zero: in a RAW shown
+/// through a camera profile they are how a colour past sRGB's edge is
+/// written, and a blue stage light is far below zero in red. The classic
+/// look's edits were made with them cut off, and stay so (its red and green
+/// lights would turn harsh), and in wide-gamut primaries, whose luminance
+/// does not grow with blue, they are only noise.
+pub fn full_colour(frame: &super::input::DecodedFrame) -> bool {
+    frame.classic_patch_scale.is_some() && frame.color.primaries == super::config::Primaries::Srgb
 }
 
 /// How hazy each pixel of an image is (0 none, 1 nothing but haze).
@@ -677,7 +689,7 @@ pub fn apply(
 /// The photograph's colour noise at full resolution: `chroma_noise` over a
 /// grid of samples (a whole frame's statistic, and stable from a few
 /// hundred thousand pixels), measured once per photo.
-pub fn photo_colour_noise(image: &image::Rgba32FImage) -> f32 {
+pub fn photo_colour_noise(image: &image::Rgba32FImage, full_colour: bool) -> f32 {
     const SIDE: u32 = 384;
     let (w, h) = image.dimensions();
     if w <= SIDE * 2 || h <= SIDE * 2 {
@@ -687,6 +699,7 @@ pub fn photo_colour_noise(image: &image::Rgba32FImage) -> f32 {
             h as usize,
             1.0,
             NOISE_RADIUS as usize,
+            full_colour,
         );
     }
     let mut samples = Vec::new();
@@ -701,6 +714,7 @@ pub fn photo_colour_noise(image: &image::Rgba32FImage) -> f32 {
                 SIDE as usize,
                 1.0,
                 NOISE_RADIUS as usize,
+                full_colour,
             ));
         }
     }
@@ -763,6 +777,7 @@ fn apply_in_strips(
                 height,
                 nr.guide_sigma,
                 nr.noise_radius,
+                whole.full_colour,
             ),
         };
         (here, here / s)
@@ -778,6 +793,7 @@ fn apply_in_strips(
             weights,
             airlight.zip(haze_from(0)),
             noise,
+            whole.full_colour,
         );
         image.as_mut().copy_from_slice(&processed);
         return;
@@ -804,6 +820,7 @@ fn apply_in_strips(
             weights,
             airlight.zip(haze_from(top)),
             noise,
+            whole.full_colour,
         );
         drop(region);
         let next_top = end.saturating_sub(halo);
@@ -833,6 +850,7 @@ fn process(
     weights: [f32; 3],
     haze: Option<([f32; 3], Haze)>,
     noise: Option<(f32, f32)>,
+    full_colour: bool,
 ) -> Vec<f32> {
     let pixels = width * height;
     // Negative Dehaze scatters light: a share mixed toward a fine and a broad
@@ -1023,11 +1041,12 @@ fn process(
     // rebuilt at its own luminance, so colour noise reduction cannot change
     // brightness at all.
     let lit = |i: usize| luminance[i] > 1e-6;
+    let root = root_for(full_colour);
     let opponent: Option<[Vec<f32>; 2]> = plan.colour.as_ref().map(|nr| {
         let channel = |c: usize| -> Vec<f32> {
             (0..pixels)
                 .into_par_iter()
-                .map(|i| rgba[i * 4 + c].max(0.0).cbrt() - rgba[i * 4 + 1].max(0.0).cbrt())
+                .map(|i| root(rgba[i * 4 + c]) - root(rgba[i * 4 + 1]))
                 .collect()
         };
         // The fine stage, steered by luminance (its statistics shared by both
@@ -1068,6 +1087,15 @@ fn process(
             return;
         }
         let y = (graded[i].exp2() - LOG_FLOOR).max(0.0);
+        // Every colour rebuilt the same way, the strongest blues included: to
+        // its real luminance, which an eased one only stands in for.
+        if full_colour && let Some([o1, o2]) = &opponent {
+            let ratio = y / luminance[i];
+            let own = weights[0] * px[0] + weights[1] * px[1] + weights[2] * px[2];
+            let start = px[1].cbrt();
+            px[..3].copy_from_slice(&rebuild_signed(o1[i], o2[i], own * ratio, start, weights));
+            return;
+        }
         match &opponent {
             Some([o1, o2]) if !brightness(px, weights).1 => {
                 match rebuild(o1[i], o2[i], y, weights) {
@@ -1106,6 +1134,55 @@ fn brightness(p: &[f32], weights: [f32; 3]) -> (f32, bool) {
     }
     let eased = FLOOR + (KNEE - FLOOR) * ((y / grey - KNEE) / (KNEE - FLOOR)).exp();
     (grey * eased, true)
+}
+
+/// The cube root colour noise reduction compares channels in.
+fn root_for(full_colour: bool) -> fn(f32) -> f32 {
+    if full_colour {
+        f32::cbrt
+    } else {
+        |v| v.max(0.0).cbrt()
+    }
+}
+
+/// `rebuild` for `full_colour`: in sRGB primaries luminance only ever grows
+/// with the green root, so there is one answer, for any colour and any `y`. Cutting the
+/// channels at zero instead moved the brightness of a blue light into its
+/// blue, and drew dark rings round it.
+fn rebuild_signed(o1: f32, o2: f32, y: f32, start: f32, weights: [f32; 3]) -> [f32; 3] {
+    let cube = |v: f32| v * v * v;
+    let luminance =
+        |g: f32| weights[0] * cube(g + o1) + weights[1] * cube(g) + weights[2] * cube(g + o2);
+    let close = 1e-5 * y.abs() + 1e-9;
+    let mut g = start;
+    let mut miss = luminance(g) - y;
+    for _ in 0..12 {
+        if miss.abs() <= close {
+            break;
+        }
+        let (r, b) = (g + o1, g + o2);
+        let slope = 3.0 * (weights[0] * r * r + weights[1] * g * g + weights[2] * b * b);
+        g -= miss / (slope + 1e-9);
+        miss = luminance(g) - y;
+    }
+    // Newton can circle where the curve is nearly level; halving cannot.
+    if !miss.is_finite() || miss.abs() > 1e-3 * y.abs() + 1e-6 {
+        let r = y.abs().cbrt() + 1e-3;
+        let (mut low, mut high) = (
+            0f32.min(-o1).min(-o2) - 2.0 * r,
+            0f32.max(-o1).max(-o2) + 2.0 * r,
+        );
+        for _ in 0..40 {
+            let mid = 0.5 * (low + high);
+            if luminance(mid) < y {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        g = 0.5 * (low + high);
+    }
+    [cube(g + o1), cube(g), cube(g + o2)]
 }
 
 /// Light with opponent colour (`o1` = red less green, `o2` = blue less
@@ -1528,11 +1605,17 @@ fn guided_line(
 /// Opponent colour in cube-root light (roughly as Lab sees it, so shadow
 /// noise is not exaggerated), blurred by `sigma`: what colour noise
 /// reduction judges colour edges by.
-fn chroma_guide(rgba: &[f32], w: usize, h: usize, sigma: f32) -> [Vec<f32>; 2] {
+fn chroma_guide(
+    rgba: &[f32],
+    w: usize,
+    h: usize,
+    sigma: f32,
+    root: fn(f32) -> f32,
+) -> [Vec<f32>; 2] {
     let opponent = |c: usize| -> Vec<f32> {
         (0..w * h)
             .into_par_iter()
-            .map(|i| rgba[i * 4 + c].max(0.0).cbrt() - rgba[i * 4 + 1].max(0.0).cbrt())
+            .map(|i| root(rgba[i * 4 + c]) - root(rgba[i * 4 + 1]))
             .collect()
     };
     [0, 2].map(|c| exact_gaussian(&opponent(c), w, h, sigma))
@@ -1541,9 +1624,16 @@ fn chroma_guide(rgba: &[f32], w: usize, h: usize, sigma: f32) -> [Vec<f32>; 2] {
 /// The photo's colour noise: a robust spread (1.4826 x the median absolute
 /// residual from a local mean of `radius`) of the colour guide, over the
 /// whole frame.
-fn chroma_noise(rgba: &[f32], w: usize, h: usize, sigma: f32, radius: usize) -> f32 {
+fn chroma_noise(
+    rgba: &[f32],
+    w: usize,
+    h: usize,
+    sigma: f32,
+    radius: usize,
+    full_colour: bool,
+) -> f32 {
     let mut residuals = Vec::new();
-    for g in chroma_guide(rgba, w, h, sigma) {
+    for g in chroma_guide(rgba, w, h, sigma, root_for(full_colour)) {
         let mean = box_mean(&g, w, h, radius);
         residuals.extend(
             (0..h)
@@ -2192,6 +2282,64 @@ mod tests {
             "{:?}",
             img.get_pixel(32, 64)
         );
+    }
+
+    #[test]
+    fn a_blue_stage_light_gets_no_rings_from_colour_noise_reduction() {
+        // A blue light as a camera profile hands it over: red (and at its
+        // deepest green) far below zero, luminance easing in partway along.
+        // Cut at zero, brightness went into blue and stopped where the easing
+        // began: a dark ring round every lamp.
+        let mut img = image(200, 48, |x, _| {
+            let t = x as f32 / 200.0;
+            [-0.14 + 0.22 * t, -0.01 + 0.09 * t, 0.35 + 0.5 * t]
+        });
+        let before = img.clone();
+        let mut crossed = [false; 2];
+        for p in before.pixels() {
+            crossed[brightness(&p.0, SRGB_Y).1 as usize] = true;
+        }
+        assert_eq!(crossed, [true; 2], "the ramp must cross into the easing");
+        apply(
+            &mut img,
+            &Detail {
+                color_noise: 25.,
+                ..Detail::default()
+            },
+            SRGB_Y,
+            1.0,
+            Whole {
+                noise: Some(0.01),
+                full_colour: true,
+                ..Whole::default()
+            },
+        );
+        for x in 12..188 {
+            let (a, b) = (before.get_pixel(x, 24), img.get_pixel(x, 24));
+            for c in 0..3 {
+                assert!((a[c] - b[c]).abs() < 0.02, "at {x}: {a:?} became {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_signed_rebuild_finds_every_colour() {
+        for r in -4..8 {
+            for g in -4..8 {
+                for b in -4..8 {
+                    let c = [r, g, b].map(|v| v as f32 * 0.11);
+                    let y: f32 = (0..3).map(|k| SRGB_Y[k] * c[k]).sum();
+                    let root = c.map(f32::cbrt);
+                    let (o1, o2) = (root[0] - root[1], root[2] - root[1]);
+                    for start in [root[1], 0.0, 0.7] {
+                        let back = rebuild_signed(o1, o2, y, start, SRGB_Y);
+                        for k in 0..3 {
+                            assert!((back[k] - c[k]).abs() < 0.01, "{c:?} became {back:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

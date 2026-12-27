@@ -994,28 +994,27 @@ impl Development {
 
 /// Colours past sRGB's edge brought inside it: too bright a channel stops at
 /// the top, as Lightroom's export does, so a red light stays red rather than
-/// paling; one below zero is eased to just above it, where the display's
-/// steep start would turn its noise into speckle. A blue light, all blue
-/// with nothing in the other two, starts easing sooner: it speckles worst,
-/// and a camera's own JPEG shows it a lighter blue.
+/// paling; one below zero ends at nothing, also as Lightroom's does, but
+/// gets there along a curve: the display's steep start turned noise about a
+/// hard stop into speckle.
+///
+/// The curve has to be short. One that left a blue light some red (more of
+/// it the further past the edge it was) turned every blue lamp violet, 5 to
+/// 7 degrees off both the camera's own picture and Lightroom's.
 fn ease_into_srgb(c: [f32; 3]) -> [f32; 3] {
     const EDGE: f32 = 0.97;
-    const BLUE_EDGE: f32 = 0.9;
     let c = c.map(|v| v.min(1.0));
     let peak = c[0].max(c[1]).max(c[2]);
     if peak <= 0.0 {
         return [0.0; 3];
     }
-    let blue_lead = ((c[2] - c[0].max(c[1])) / peak).clamp(0.0, 1.0);
-    let edge = EDGE + (BLUE_EDGE - EDGE) * blue_lead;
     c.map(|v| {
         // How far this channel falls short of the brightest, 1 at zero.
         let short = (peak - v) / peak;
-        if short <= edge {
+        if short <= EDGE {
             return v;
         }
-        let u = (short - edge) / (1.0 - edge);
-        peak * (1.0 - (edge + (1.0 - edge) * u / (1.0 + u)))
+        peak * (1.0 - EDGE) * (-(short - EDGE) / (1.0 - EDGE)).exp()
     })
 }
 
@@ -1521,8 +1520,12 @@ mod tests {
     fn vivid_lights_keep_their_colour_without_speckle() {
         let [r, g, b] = ease_into_srgb([1.6, -0.1, 0.02]);
         assert!(r == 1.0 && g < 0.03 && b < 0.03 && g > 0.0, "{r} {g} {b}");
+        // Noise about zero moves it less than a hard stop would (measured on
+        // real blue lights at full size: no noisier than the longer curve).
         let red = |noise: f32| encode(ease_into_srgb([noise, 0.1, 0.95])[0]) * 255.0;
-        assert!(red(0.03) - red(-0.03) < 0.5 * 255.0 * encode(0.03));
+        assert!(red(0.03) - red(-0.03) < 0.8 * 255.0 * encode(0.03));
+        // A blue light far past the edge keeps no red to turn it violet.
+        assert!(red(-0.07) < 6.0, "{}", red(-0.07));
         // Ordinary colours, and a deep sky, are not touched.
         for c in [
             [0.6, 0.35, 0.25],

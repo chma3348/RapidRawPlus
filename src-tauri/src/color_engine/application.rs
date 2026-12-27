@@ -1387,6 +1387,7 @@ fn spatial(
             let (x, y) = held.map_or((0, 0), |r| (r.0, r.1));
             super::detail::Haze::Map(map, (x, y))
         }),
+        full_colour: super::detail::full_colour(source),
     };
     let mut pixels = image.to_rgba32f();
     drop(image);
@@ -1426,7 +1427,8 @@ fn photo_noise(caches: &V3Caches, source: &Arc<DecodedFrame>) -> f32 {
     {
         return *noise;
     }
-    let noise = super::detail::photo_colour_noise(&source.pixels);
+    let full_colour = super::detail::full_colour(source);
+    let noise = super::detail::photo_colour_noise(&source.pixels, full_colour);
     if let Ok(mut cache) = caches.noise.lock() {
         *cache = Some((Arc::downgrade(source), noise));
     }
@@ -3156,6 +3158,8 @@ fn render(
                     .as_ref()
                     .zip(colour.as_ref())
                     .map(|(plane, colour)| super::detail::Haze::Read(plane, done, colour, 0)),
+                // In the photo's own channels only, as above.
+                full_colour: own && super::detail::full_colour(&source),
             };
             let luminance = if own {
                 own_luminance
