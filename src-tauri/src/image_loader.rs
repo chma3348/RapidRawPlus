@@ -561,6 +561,45 @@ pub fn composite_patches_on_image(
             color_image.to_rgb32f()
         };
 
+        // A replaced sky's light on the rest of the picture.
+        if let Some(relight) = crate::sky_light::Relight::of_patch(patch_data) {
+            use crate::sky_light::{linear_to_srgb, srgb_to_linear};
+            let haze = relight.haze.map(|v| {
+                if gamma_encoded {
+                    v.powf(crate::ai_processing::LAMA_GAMMA) * gain
+                } else {
+                    srgb_to_linear(v)
+                }
+            });
+            composited_rgba
+                .par_chunks_mut((base_w * 4) as usize)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    let fy = (y as f32 + 0.5) / base_h as f32;
+                    for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                        let (by, mist) = relight.at((x as f32 + 0.5) / base_w as f32, fy);
+                        let at = (by * patch_opacity, mist * patch_opacity);
+                        let own = [p[0], p[1], p[2]];
+                        let lit = if gamma_encoded {
+                            relight.on(own, haze, at)
+                        } else {
+                            relight
+                                .on(own.map(srgb_to_linear), haze, at)
+                                .map(linear_to_srgb)
+                        };
+                        p[..3].copy_from_slice(&lit);
+                    }
+                });
+        }
+
+        let mut color_image_f32 = color_image_f32;
+        if let Some(look) = crate::sky_light::Look::of_patch(patch_data) {
+            color_image_f32.par_chunks_mut(3).for_each(|p| {
+                let light = look.stored([p[0], p[1], p[2]]);
+                p.copy_from_slice(&light);
+            });
+        }
+
         composited_rgba
             .par_chunks_mut((base_w * 4) as usize)
             .enumerate()

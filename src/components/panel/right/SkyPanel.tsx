@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import { v4 as uuidv4 } from 'uuid';
@@ -20,6 +20,7 @@ import Slider from '../../ui/Slider';
 import { Invokes } from '../../ui/AppProperties';
 import { useEditorStore } from '../../../store/useEditorStore';
 import { useEditorActions } from '../../../hooks/useEditorActions';
+import { blankSentData } from '../../../utils/backendPayload';
 
 /**
  * Sky Replace.
@@ -93,8 +94,6 @@ const AUTO: SkyOptions = {
   haze: 0.1,
   whiteBalanceMatch: 0.5,
   horizonFade: 0.1,
-  edgeFeather: 0.0015,
-  edgeShift: -0.0008,
 };
 
 /** A stroke of the sky brush; mirrors `SkyStroke` in `sky_commands.rs`. */
@@ -119,6 +118,19 @@ const sameOptions = (a: SkyOptions | undefined, b: SkyOptions) => !!a && JSON.st
 
 const LOOKS = ['blue-clear', 'blue-clouds', 'mixed', 'overcast', 'stormy', 'sunset', 'twilight'];
 let plateCache: Plate[] | null = null;
+
+interface Prepared {
+  coverage: number;
+  mask: string;
+}
+/** The edit's other repairs: the sky is laid on the photo with them on it. */
+const repairs = (patches: any[] | undefined) =>
+  (patches || []).filter((p) => p.patchType !== 'sky' && !p.isLoading && p.patchData);
+const sameRepairs = (a: any[], b: any[]) =>
+  a.length === b.length &&
+  a.every((p, i) =>
+    ['id', 'patchData', 'visible', 'opacity', 'feather', 'invert', 'subMasks'].every((k) => p[k] === b[i][k]),
+  );
 
 export default function SkyPanel() {
   const { t } = useTranslation();
@@ -168,6 +180,8 @@ export default function SkyPanel() {
   // Painted, undone or cleared here since the photo was opened: the strokes
   // saved with the sky are not brought back over that.
   const strokesTouched = useRef(false);
+  // The sky this panel has just put into the edit itself.
+  const appliedId = useRef<string | null>(null);
   const refineSeq = useRef(0);
   const [refining, setRefining] = useState(false);
   // Bumped when the mask changes, so the sky on the photo is made again.
@@ -183,11 +197,30 @@ export default function SkyPanel() {
       .catch((e) => setMessage(String(e)));
   }, []);
 
+  const path = selectedImage?.path;
+  const ready = !!selectedImage?.isReady && !selectedImage.isVideo;
+  const laidOn = useRef<any[]>([]);
+  /** Have the photo and its sky ready, the way up and with the repairs the
+   * edit has now. `cachedOnly`: nothing if the sky has not been found yet. */
+  const prepare = (cachedOnly: boolean) => {
+    const { adjustments: a, patchesSentToBackend } = useEditorStore.getState();
+    laidOn.current = repairs(a.aiPatches);
+    const edits = blankSentData({ ...a, masks: [], aiPatches: laidOn.current }, patchesSentToBackend).payload;
+    return invoke<Prepared | null>(Invokes.PrepareSkyReplacement, {
+      path,
+      orientationSteps: a.orientationSteps ?? 0,
+      flipHorizontal: a.flipHorizontal ?? false,
+      flipVertical: a.flipVertical ?? false,
+      cachedOnly,
+      edits: { aiPatches: edits.aiPatches },
+    });
+  };
+
   /** The detected sky with these strokes on it becomes the sky to replace. */
   const refine = (list: SkyStroke[]) => {
     const seq = ++refineSeq.current;
     setRefining(true);
-    invoke<{ coverage: number; mask: string } | null>(Invokes.RefineSkyMask, { strokes: list, seq })
+    return invoke<Prepared | null>(Invokes.RefineSkyMask, { strokes: list, seq })
       .then((r) => {
         if (!r || seq !== refineSeq.current) return;
         setCoverage(r.coverage);
@@ -203,7 +236,7 @@ export default function SkyPanel() {
       });
   };
   /** A sky has been found: put the strokes back on it. */
-  const found = (r: { coverage: number; mask: string }) => {
+  const found = (r: Prepared) => {
     setCoverage(r.coverage);
     setSkyMask(r.mask);
     setStatus('ready');
@@ -220,7 +253,7 @@ export default function SkyPanel() {
   // panel: it takes a few seconds and a photograph may have none. A new
   // photograph or a new way up starts over.
   const detection = useRef(0);
-  const pathRef = useRef(selectedImage?.path);
+  const pathRef = useRef(path);
   useEffect(() => {
     const id = ++detection.current;
     setStatus('idle');
@@ -229,44 +262,81 @@ export default function SkyPanel() {
     setPhotoPatch(null);
     setSkyMask(null);
     setBrush('off');
-    if (pathRef.current !== selectedImage?.path) {
-      pathRef.current = selectedImage?.path;
+    request.current += 1;
+    refineSeq.current += 1;
+    setRefining(false);
+    if (pathRef.current !== path) {
+      pathRef.current = path;
       setStrokes([]);
       strokesRef.current = [];
       strokesTouched.current = false;
     }
-    if (!selectedImage?.path || selectedImage.isVideo) return;
+    if (!path || !ready) return;
     // Coming back to the panel: a sky already found for this photo is picked
     // up at once (nothing is looked for until Detect sky is pressed).
-    invoke<{ coverage: number; mask: string } | null>(Invokes.PrepareSkyReplacement, {
-      path: selectedImage.path,
-      orientationSteps: adjustments.orientationSteps ?? 0,
-      flipHorizontal: adjustments.flipHorizontal ?? false,
-      flipVertical: adjustments.flipVertical ?? false,
-      cachedOnly: true,
-    })
+    prepare(true)
       .then((r) => {
         if (id !== detection.current || !r || r.coverage < 0.005) return;
         found(r);
       })
       .catch(() => {});
-  }, [selectedImage?.path, adjustments.orientationSteps, adjustments.flipHorizontal, adjustments.flipVertical]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [path, ready, adjustments.orientationSteps, adjustments.flipHorizontal, adjustments.flipVertical]);
+
+  // The panel follows the edit's own sky: another photo's, or this one's
+  // after an undo, a redo or a delete. Without one nothing is chosen, or the
+  // sky just undone would come straight back as a preview.
+  const existingId = ready ? ((existing as any)?.id ?? null) : null;
+  const followed = useRef<string | null>(null);
+  useEffect(() => {
+    const key = `${path}|${ready}|${existingId}`;
+    const first = followed.current === null;
+    if (followed.current === key) return;
+    followed.current = key;
+    // Just applied from here: the panel already shows it. Only this once, as a
+    // redo may bring it back later.
+    const mine = !!existingId && existingId === appliedId.current;
+    appliedId.current = null;
+    if (mine) return;
+    const saved = ready ? (existingRef.current as any)?.sky : undefined;
+    if (first && !ready) return;
+    setPlate(saved?.plate ?? null);
+    setOptions(saved?.options ?? AUTO);
+    const list: SkyStroke[] = saved?.strokes ?? [];
+    if (JSON.stringify(list) !== JSON.stringify(strokesRef.current) && (list.length || !strokesTouched.current)) {
+      setStrokes(list);
+      strokesRef.current = list;
+      strokesTouched.current = false;
+      if (status === 'ready') refine(list);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [path, ready, existingId]);
+
+  // Repaired, or a repair undone, while the sky is being chosen: the same
+  // sky on the photo as it is now.
+  useEffect(() => {
+    if (status !== 'ready' || sameRepairs(repairs(adjustments.aiPatches), laidOn.current)) return;
+    const timer = window.setTimeout(() => {
+      const id = detection.current;
+      prepare(true)
+        .then((r) => {
+          if (r && id === detection.current) setMaskVersion((n) => n + 1);
+        })
+        .catch((e) => console.error(`[sky] could not take in the repairs: ${e}`));
+    }, 300);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status, adjustments.aiPatches]);
 
   const detect = () => {
-    if (!selectedImage?.path || selectedImage.isVideo) return;
+    if (!path || !ready) return;
     const id = ++detection.current;
     setStatus('finding');
     setMessage('');
     setPreview(null);
     setPhotoPatch(null);
     setSkyMask(null);
-    invoke<{ coverage: number; mask: string } | null>(Invokes.PrepareSkyReplacement, {
-      path: selectedImage.path,
-      orientationSteps: adjustments.orientationSteps ?? 0,
-      flipHorizontal: adjustments.flipHorizontal ?? false,
-      flipVertical: adjustments.flipVertical ?? false,
-      cachedOnly: false,
-    })
+    prepare(false)
       .then((r) => {
         if (id !== detection.current || !r) return;
         console.warn(`[sky] detected: ${Math.round(r.coverage * 100)}% sky`);
@@ -312,9 +382,10 @@ export default function SkyPanel() {
       // A new id each time: the editor sends a patch's pixels once per id.
       const patchId = uuidv4();
       photoBusy.current = true;
-      invoke(Invokes.PreviewSkyOnPhoto, { plate, options, id: patchId, quick: dragging })
+      invoke(Invokes.PreviewSkyOnPhoto, { path, plate, options, id: patchId, quick: dragging })
         .then((patchData) => {
           if (id !== photoRequest.current) return;
+          setMessage('');
           setPhotoPatch({
             id: patchId,
             name: 'Sky (preview)',
@@ -361,13 +432,20 @@ export default function SkyPanel() {
   // down moves it against the horizon (Horizon).
   const optionsRef = useRef(options);
   optionsRef.current = options;
+  const slideRef = useRef(1);
+  slideRef.current =
+    photoPatch?.patchData?.slide ?? (existing as any)?.patchData?.slide ?? 0.9 / Math.max(0.2, options.scale);
   const skyShown = status === 'ready' && !!plate && onPhoto;
+  const skyShownRef = useRef(skyShown);
+  skyShownRef.current = skyShown;
+  // One function for good: a slider says where it stands again whenever it is
+  // given a new one, and the ones at rest would end the drag of the other.
+  const onSliderDrag = useCallback((state: boolean) => setDragging(state && skyShownRef.current), []);
   useEffect(() => {
     if (!skyShown) {
       useEditorStore.getState().setEditor({ skyDrag: null });
       return;
     }
-    const flips = adjustments;
     const handler = (dx: number, dy: number, done: boolean) => {
       if (done) {
         setDragging(false);
@@ -375,17 +453,17 @@ export default function SkyPanel() {
       }
       setDragging(true);
       const o = optionsRef.current;
-      const sx = flips.flipHorizontal ? -dx : dx;
-      const sy = flips.flipVertical ? -dy : dy;
-      // Slide is a fraction of the plate's width, which covers the photo's
-      // width times Zoom; it wraps around.
-      let pan = o.pan - sx / Math.max(0.2, o.scale);
+      // The sky follows the hand: how far Slide goes for the photo's width
+      // comes with the sky on the photo. It wraps around.
+      let pan = o.pan - dx * slideRef.current;
       pan = ((((pan + 0.5) % 1) + 1) % 1) - 0.5;
-      const horizonOffset = Math.max(-0.3, Math.min(0.3, o.horizonOffset + sy));
-      setOptions({ ...o, pan, horizonOffset });
+      const horizonOffset = Math.max(-0.3, Math.min(0.3, o.horizonOffset + dy));
+      // At once: the next move may come before this one is rendered.
+      optionsRef.current = { ...o, pan, horizonOffset };
+      setOptions(optionsRef.current);
     };
     useEditorStore.getState().setEditor({ skyDrag: handler });
-  }, [skyShown, adjustments.flipHorizontal, adjustments.flipVertical]);
+  }, [skyShown]);
 
   // Show it through the edit without changing the edit: the editor renders
   // this instead (as it does for a LUT being tried), and saves nothing.
@@ -497,13 +575,18 @@ export default function SkyPanel() {
   // The small preview here, when not shown on the photo; debounced, a late
   // answer never overwrites a newer one.
   useEffect(() => {
-    if (status !== 'ready' || !plate || onPhoto) return;
     const id = ++request.current;
+    if (status !== 'ready' || !plate || onPhoto) {
+      setPreviewing(false);
+      return;
+    }
     setPreviewing(true);
     const timer = window.setTimeout(() => {
-      invoke<string>(Invokes.PreviewSkyReplacement, { plate, options })
+      invoke<string>(Invokes.PreviewSkyReplacement, { path, plate, options })
         .then((url) => {
-          if (id === request.current) setPreview(url);
+          if (id !== request.current) return;
+          setPreview(url);
+          setMessage('');
         })
         .catch((e) => {
           console.error(`[sky] preview failed: ${e}`);
@@ -514,13 +597,18 @@ export default function SkyPanel() {
         });
     }, 120);
     return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [plate, options, status, onPhoto, maskVersion]);
 
   const apply = async () => {
     if (!plate) return;
     setApplying(true);
     try {
-      const patchData = await invoke(Invokes.ApplySkyReplacement, { plate, options });
+      // On the photo as it is now; found again if its look has changed.
+      if (!(await prepare(true)) && (await prepare(false)) && strokes.length) await refine(strokes);
+      const patchData = await invoke(Invokes.ApplySkyReplacement, { path, plate, options });
+      // Another photo was opened meanwhile: this sky is not for that one.
+      if (useEditorStore.getState().selectedImage?.path !== path) return;
       const chosen = plates.find((p) => p.file === plate);
       // A new id every time: the backend caches patch pixels by id, so
       // reusing one would keep showing the previous sky.
@@ -532,12 +620,13 @@ export default function SkyPanel() {
         prompt: '',
         subMasks: [],
         visible: true,
-        opacity: 100,
+        opacity: (existingRef.current as any)?.opacity ?? 100,
         feather: 0,
         patchType: 'sky',
         sky: { plate, options, strokes },
         patchData,
       };
+      appliedId.current = patch.id;
       // The edit itself now has the sky: stop showing the stand-in first, so
       // the edit is rendered and saved as it is.
       photoRequest.current += 1;
@@ -587,6 +676,7 @@ export default function SkyPanel() {
       value={Math.round(((options[key] as number) * factor) / step) * step}
       defaultValue={Math.round(((AUTO[key] as number) * factor) / step) * step}
       onChange={(e: any) => set({ [key]: Number(e.target.value) / factor } as Partial<SkyOptions>)}
+      onDragStateChange={onSliderDrag}
     />
   );
   const shown = look === 'all' ? plates : plates.filter((p) => p.look === look);

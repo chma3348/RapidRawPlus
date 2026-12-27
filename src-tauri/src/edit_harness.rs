@@ -212,6 +212,7 @@ pub async fn sky_replace(
         false,
         false,
         Some(false),
+        None,
         app.state::<AppState>(),
         app.clone(),
     )
@@ -235,13 +236,78 @@ pub async fn sky_replace(
     }
     let options = serde_json::from_value(options).map_err(|e| e.to_string())?;
     let patch = crate::sky_commands::apply_sky_replacement(
+        Some(path.to_string()),
         plate.to_string(),
         options,
-        app.state::<AppState>(),
         app.clone(),
     )
     .await?;
     Ok((patch, mask))
+}
+
+/// The sky Sky Replace finds, as its panel shows it (a PNG data URL).
+pub async fn sky_found(app: &tauri::AppHandle, path: &str) -> Result<String, String> {
+    let found = crate::sky_commands::prepare_sky_replacement(
+        path.to_string(),
+        0,
+        false,
+        false,
+        Some(false),
+        None,
+        app.state::<AppState>(),
+        app.clone(),
+    )
+    .await?
+    .ok_or("No sky found")?;
+    let found = serde_json::to_value(&found).map_err(|e| e.to_string())?;
+    Ok(found["mask"].as_str().unwrap_or_default().to_string())
+}
+
+/// Sky Replace as a person uses it: found once, then `plate` with `options`
+/// put on the photo at screen size (`quick`: while dragging) or, with
+/// `full`, applied. `edits`: the edit it goes into (its way up, repairs).
+pub async fn sky_try(
+    app: &tauri::AppHandle,
+    path: &str,
+    edits: &Value,
+    plate: &str,
+    options: Value,
+    quick: bool,
+    full: bool,
+) -> Result<Value, String> {
+    use crate::sky_commands as sky;
+    let state = || app.state::<AppState>();
+    let found = |cached| {
+        sky::prepare_sky_replacement(
+            path.to_string(),
+            edits["orientationSteps"].as_u64().unwrap_or(0) as u8,
+            edits["flipHorizontal"] == true,
+            edits["flipVertical"] == true,
+            Some(cached),
+            Some(edits.clone()),
+            state(),
+            app.clone(),
+        )
+    };
+    if found(true).await?.is_none() {
+        found(false).await?.ok_or("No sky found")?;
+    }
+    let options = serde_json::from_value(options).map_err(|e| e.to_string())?;
+    let plate = plate.to_string();
+    if full {
+        return sky::apply_sky_replacement(Some(path.to_string()), plate, options, app.clone())
+            .await;
+    }
+    sky::preview_sky_on_photo(
+        Some(path.to_string()),
+        plate,
+        options,
+        uuid::Uuid::new_v4().to_string(),
+        Some(quick),
+        state(),
+        app.clone(),
+    )
+    .await
 }
 
 /// Every Subject matte saved in `edits`, re-fitted to the photo's edges as

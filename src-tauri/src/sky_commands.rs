@@ -1,77 +1,100 @@
 //! Sky Replace, as the app reaches it.
 //!
-//! `sky_replace.rs` is the compositor: un-mixing the old sky out of fine
-//! edges, placing the plate on the horizon, matching and grading its light.
-//! This is what connects it to an edit: the plate library, a fast preview
-//! while you choose, and a full-resolution result delivered as a patch.
+//! `sky_replace.rs` is the compositor, `sky_light.rs` how the photograph's
+//! stored light looks. This is what connects them to an edit: the plate
+//! library, a fast preview while you choose, and a full-resolution result
+//! delivered as a patch.
 //!
 //! **Why a patch.** Patches already composite in both engines, sit before
 //! geometry and every adjustment, and already have visibility, opacity,
 //! feather and undo. A replaced sky is exactly that kind of thing: pixels
 //! produced once, then edited on like the rest of the photograph.
 //!
-//! **Which pixels it replaces.** The compositor relights the foreground
-//! toward the new sky's colour, and adds haze near the horizon, so with
-//! either on the whole frame changes and the patch covers the whole frame.
-//! With both off only the sky and its edge band change, and the patch is
-//! limited to them. Colour is stored as JPEG at quality 95 either way — a
-//! half-sky 33-megapixel frame came to 32 MB as PNG, in a sidecar that is
-//! rewritten on every edit — and the mask as lossless PNG.
+//! **What it holds.** The new sky with its edges, as a JPEG at quality 95
+//! with a lossless mask, and `light`: how the rest of the photograph is
+//! relit, which the engines do on its own pixels. Patches made before that
+//! carried the whole relit frame, and still render as they did.
 //!
-//! **RAW.** Patches from float sources are stored through a 1/2.4 curve, as
-//! the fill tool does, so the compositor works on that encoding of the scene
-//! and the patch is tagged `gamma`.
+//! **The way up.** The sky is laid on the photograph as it is shown, turned
+//! and flipped, and the patch turned back to the way the photo is stored.
+//!
+//! **What it is laid on** is the photograph with the edit's other patches
+//! in: a wire removed from the old sky is not found again, and a repair at
+//! the skyline is kept.
 
 use crate::app_state::AppState;
+use crate::color_engine::application::{SkyLight, sky_light};
 use crate::model_registry::{TaskType, mask_subtype_filter, resolve_and_prepare};
-use crate::sky_replace::{ShownLight, SkyReplaceOptions, replace_sky_shown};
+use crate::scene_masks::{Orientation, orient};
+use crate::sky_light::{CHART_SCALE, Look, Medium};
+use crate::sky_replace::{
+    Composite, Plate, Scene, SkyReplaceOptions, composite, flatten, photo_grain,
+};
 use base64::{Engine as _, engine::general_purpose};
-use image::{DynamicImage, GrayImage, ImageFormat, Rgb, RgbImage, imageops};
+use image::{DynamicImage, GrayImage, ImageFormat, RgbImage, imageops};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::Manager;
 
-const PREVIEW_EDGE: u32 = 960;
+/// Long edge of the panel's small preview, and of what follows a drag.
+const PREVIEW_EDGE: u32 = 1280;
 /// Long edge of the sky shown on the photograph itself while choosing: about
 /// what the editor's view shows, so switching skies stays quick. Apply makes
 /// the full-size one.
 const CANVAS_EDGE: u32 = 2560;
 const THUMB_EDGE: u32 = 320;
-/// The curve patches from float sources are stored through.
-const STORED_GAMMA: f32 = crate::ai_processing::LAMA_GAMMA;
+/// Skies kept ready to lay: going back to the last one is instant.
+const PLATES_HELD: usize = 2;
+
+/// The photograph the sky is laid on, as it is seen, at each size, and the
+/// light its colours stand for.
+#[derive(Clone)]
+struct Ground {
+    full: Arc<RgbImage>,
+    canvas: Arc<RgbImage>,
+    quick: Arc<RgbImage>,
+    medium: Arc<dyn Medium>,
+    /// For a RAW, what puts the sky into its light.
+    look: Option<Look>,
+}
+
+/// The sky to replace, for the same sizes.
+#[derive(Clone)]
+struct Sky {
+    /// At full size, the way the photo is stored.
+    alpha: Arc<GrayImage>,
+    canvas: Arc<GrayImage>,
+    quick: Arc<GrayImage>,
+    scene: Arc<Scene>,
+}
 
 /// Everything a sky replacement needs about the current photograph, worked
 /// out once — the sky mask is the slow part — and reused while you choose a
 /// plate and move sliders.
 pub struct SkySession {
     path: String,
-    orientation: (u8, bool, bool),
-    gamma: bool,
-    /// A RAW's scale, and the camera profile it was developed through.
-    raw_scales: Option<crate::color_engine::patches::RawScales>,
+    orientation: Orientation,
+    /// The camera profile a RAW was developed through.
     profile: Option<crate::color_engine::camera_profile::ProfileId>,
-    base: Arc<RgbImage>,
-    /// The sky as detected, before any brushing.
+    /// The edit's other patches the photograph has in it.
+    patches: u64,
+    ground: Ground,
+    /// The sky as detected, before any brushing, as stored.
     detected: Arc<GrayImage>,
-    /// The sky as replaced: the detection with the brush strokes on it.
-    alpha: Arc<GrayImage>,
-    /// The strokes `alpha` has on it, so the next one paints on top.
+    sky: Sky,
+    /// The strokes the sky has on it, so the next one paints on top.
     strokes: Vec<SkyStroke>,
-    /// The newest brushing written to `alpha`: a slower, older one finishing
-    /// late never overwrites it.
+    /// The newest brushing: a slower, older one finishing late never
+    /// overwrites it.
     refine_seq: u64,
-    preview_base: Arc<RgbImage>,
-    preview_alpha: Arc<GrayImage>,
-    canvas_base: Arc<RgbImage>,
-    canvas_alpha: Arc<GrayImage>,
     /// Ids of the latest skies shown on the photo, newest last: older ones'
     /// pixels are dropped from the patch cache as more are tried.
     shown_on_photo: Vec<String>,
-    plate: Option<(String, Arc<DynamicImage>)>,
-    /// For a RAW, how its light comes out on screen (to bring a plate in).
-    look: Option<Arc<RawLook>>,
+    plates: Vec<(String, Arc<Plate>)>,
 }
 
 #[derive(Serialize)]
@@ -203,49 +226,206 @@ pub async fn list_sky_plates(app_handle: tauri::AppHandle) -> Result<Vec<SkyPlat
     .map_err(|e| e.to_string())?
 }
 
+/// The edit's patches but for its sky, with their pixels.
+fn other_patches(state: &tauri::State<'_, AppState>, edits: Option<Value>) -> Value {
+    let mut edits = serde_json::json!({
+        "aiPatches": edits
+            .and_then(|mut e| e.get_mut("aiPatches").map(Value::take))
+            .and_then(|p| match p {
+                Value::Array(list) => Some(list),
+                _ => None,
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p["patchType"] != "sky")
+            .collect::<Vec<_>>()
+    });
+    crate::adjustment_utils::hydrate_adjustments(state, &mut edits);
+    edits
+}
+
+fn patches_id(edits: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for patch in crate::color_engine::patches::visible(edits) {
+        crate::color_engine::patches::content_identity(patch).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn still_open(state: &AppState, path: &str) -> bool {
+    let open = state.original_image.lock().unwrap();
+    open.as_ref().is_some_and(|i| i.path == path)
+}
+
+/// The open photograph with its other patches, ready to lay a sky on.
+fn ground(
+    app: &tauri::AppHandle,
+    path: &str,
+    others: &Value,
+    o: Orientation,
+) -> Result<Ground, String> {
+    let state = app.state::<AppState>();
+    if !still_open(&state, path) {
+        return Err("The photo is still opening. Try again in a moment.".into());
+    }
+    let (image, scales) = crate::get_full_image_for_processing(&state)?;
+    let image = if crate::color_engine::patches::visible(others).is_empty() {
+        image
+    } else {
+        crate::image_loader::composite_patches_on_image(&image, others, scales)
+            .map_err(|e| format!("Could not put the edit's repairs in: {e:#}"))?
+    };
+    let context = crate::gpu_processing::get_or_init_gpu_context(&state, app)?;
+    let light = sky_light(&context, &state, path)
+        .map_err(|e| format!("Could not read how the photo is shown: {e:#}"))?;
+    let (seen, medium, look): (_, Arc<dyn Medium>, _) = match (light, scales) {
+        (SkyLight::Raw(raw), Some(scales)) => {
+            let rgb = image.to_rgb32f();
+            let (w, h) = rgb.dimensions();
+            let data = rgb
+                .as_raw()
+                .par_chunks_exact(3)
+                .flat_map_iter(|p| {
+                    raw.shown([p[0], p[1], p[2]].map(|v| v * scales.now))
+                        .map(|v| (v * 255.0).round() as u8)
+                })
+                .collect();
+            let seen = RgbImage::from_raw(w, h, data).ok_or("the photo has no pixels")?;
+            (seen, Arc::new(raw.look.clone()), Some(raw.look))
+        }
+        (SkyLight::Picture(medium), None) => (image.to_rgb8(), Arc::from(medium), None),
+        _ => return Err("The photo changed. Try again.".into()),
+    };
+    drop(image);
+    let full = orient(&DynamicImage::ImageRgb8(seen), o).to_rgb8();
+    let small = |edge| {
+        let (w, h) = fit(full.width(), full.height(), edge);
+        imageops::resize(&full, w, h, imageops::FilterType::Triangle)
+    };
+    let canvas = small(CANVAS_EDGE);
+    let quick = small(PREVIEW_EDGE);
+    Ok(Ground {
+        full: Arc::new(full),
+        canvas: Arc::new(canvas),
+        quick: Arc::new(quick),
+        medium,
+        look,
+    })
+}
+
+fn orient_mask(mask: &GrayImage, o: Orientation) -> GrayImage {
+    orient(&DynamicImage::ImageLuma8(mask.clone()), o).to_luma8()
+}
+
+fn unorient<P>(
+    image: image::ImageBuffer<P, Vec<u8>>,
+    o: Orientation,
+) -> image::ImageBuffer<P, Vec<u8>>
+where
+    P: image::Pixel<Subpixel = u8> + 'static,
+{
+    let mut out = image;
+    if o.flip_vertical {
+        imageops::flip_vertical_in_place(&mut out);
+    }
+    if o.flip_horizontal {
+        imageops::flip_horizontal_in_place(&mut out);
+    }
+    match o.steps % 4 {
+        1 => imageops::rotate270(&out),
+        2 => imageops::rotate180(&out),
+        3 => imageops::rotate90(&out),
+        _ => out,
+    }
+}
+
+/// The sky `alpha` (as stored) on this ground. The scene is read at one
+/// size, so every size is laid the same.
+fn sky_on(ground: &Ground, alpha: GrayImage, o: Orientation) -> Sky {
+    let shown = orient_mask(&alpha, o);
+    let small = |like: &RgbImage| {
+        let (w, h) = like.dimensions();
+        imageops::resize(&shown, w, h, imageops::FilterType::Triangle)
+    };
+    let (canvas, quick) = rayon::join(|| small(&ground.canvas), || small(&ground.quick));
+    let (scene, grain) = rayon::join(
+        || Scene::read(&ground.canvas, &canvas),
+        || photo_grain(&ground.full, &shown),
+    );
+    let long = ground.full.width().max(ground.full.height());
+    Sky {
+        alpha: Arc::new(alpha),
+        canvas: Arc::new(canvas),
+        quick: Arc::new(quick),
+        scene: Arc::new(scene.with_grain(grain, long)),
+    }
+}
+
 /// Find the sky in the current photograph and hold everything a replacement
-/// needs. Slow the first time for a photograph; free after that.
+/// needs. Slow the first time for a photograph; free after that. `edits`:
+/// the edit as it is, for the repairs it has in it.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn prepare_sky_replacement(
     path: String,
     orientation_steps: u8,
     flip_horizontal: bool,
     flip_vertical: bool,
     cached_only: Option<bool>,
+    edits: Option<Value>,
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<Option<SkyPreparation>, String> {
-    let orientation = (orientation_steps, flip_horizontal, flip_vertical);
+    let orientation = Orientation {
+        steps: orientation_steps,
+        flip_horizontal,
+        flip_vertical,
+    };
     let (source, _) = crate::file_management::parse_virtual_path(&path);
     let profile = state.v3.shown_profile(&source);
-    if let Some(s) = state.sky_session.lock().unwrap().as_ref()
-        && s.path == path
-        && s.orientation == orientation
-        && s.profile == profile
-    {
-        return Ok(Some(SkyPreparation {
-            coverage: coverage(&s.alpha),
-            raw: s.gamma,
-            mask: mask_data_url(&s.alpha)?,
-        }));
+    let others = other_patches(&state, edits);
+    let patches = patches_id(&others);
+    let held = {
+        let guard = state.sky_session.lock().unwrap();
+        guard
+            .as_ref()
+            .filter(|s| s.path == path && s.orientation == orientation && s.profile == profile)
+            .map(|s| (s.patches == patches, s.sky.clone(), s.ground.clone()))
+    };
+    if let Some((current, sky, _)) = held {
+        let detected = if current {
+            sky
+        } else {
+            // Repaired since: the same sky, on the photo as it is now.
+            let (app, at) = (app_handle.clone(), path.clone());
+            let (ground, sky) = tauri::async_runtime::spawn_blocking(move || {
+                let ground = ground(&app, &at, &others, orientation)?;
+                let sky = sky_on(&ground, (*sky.alpha).clone(), orientation);
+                Ok::<_, String>((ground, sky))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            let mut guard = state.sky_session.lock().unwrap();
+            if let Some(s) = guard
+                .as_mut()
+                .filter(|s| s.path == path && s.orientation == orientation)
+            {
+                s.ground = ground;
+                s.patches = patches;
+                s.sky = sky.clone();
+            }
+            sky
+        };
+        return Ok(Some(preparation(
+            &detected.alpha,
+            crate::formats::is_raw_file(&path),
+        )?));
     }
     // Reopening the panel: pick up a sky already found, never start looking.
     if cached_only == Some(true) {
         return Ok(None);
     }
-    let (image, raw_scales) = crate::get_full_image_for_processing(&state)?;
-    let is_raw = raw_scales.is_some();
-    // The mask model wants something that looks like a photograph, which a
-    // linear RAW does not until it has had a default development.
-    let mut for_mask = image.clone();
-    if is_raw {
-        crate::image_processing::apply_cpu_default_raw_processing(&mut for_mask);
-    }
-    let o = crate::scene_masks::Orientation {
-        steps: orientation_steps,
-        flip_horizontal,
-        flip_vertical,
-    };
     let (registry, model) = resolve_and_prepare(
         &app_handle,
         &state.model_registry,
@@ -258,87 +438,61 @@ pub async fn prepare_sky_replacement(
     let session = registry
         .get_session(&model.manifest.id, None)
         .map_err(|e| e.to_string())?;
-    let name = std::path::Path::new(&path)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
     log::info!(
-        "sky: detecting in {name} (turns {orientation_steps}, flips {flip_horizontal}/{flip_vertical})"
+        "sky: detecting in {} (turns {orientation_steps}, flips {flip_horizontal}/{flip_vertical})",
+        std::path::Path::new(&path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
     );
-    let found = tauri::async_runtime::spawn_blocking(move || {
-        crate::scene_masks::sky_mask_scene(&for_mask, &session, o)
+    let (app, at) = (app_handle.clone(), path.clone());
+    let (ground, detected, sky) = tauri::async_runtime::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        let ground = ground(&app, &at, &others, orientation)?;
+        log::info!("sky: photo ready in {:.1?}", started.elapsed());
+        // Looked for in the picture as it is seen, the right way up.
+        let shown = DynamicImage::ImageRgb8((*ground.full).clone());
+        let found = crate::scene_masks::sky_mask_scene(&shown, &session, Orientation::default())
+            .map_err(|e| e.to_string())?
+            .ok_or(
+                "No sky was found in this photograph. If the photo is sideways or upside down, \
+                 straighten it first (Crop & Rotate): the sky has to be at the top.",
+            )?;
+        drop(shown);
+        let alpha = unorient(found.mask, orientation);
+        let sky = sky_on(&ground, alpha.clone(), orientation);
+        log::info!("sky: found in {:.1?}", started.elapsed());
+        Ok::<_, String>((ground, Arc::new(alpha), sky))
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?
-    .ok_or(
-        "No sky was found in this photograph. If the photo is sideways or upside down, \
-         straighten it first (Crop & Rotate): the sky has to be at the top.",
-    )?;
-    let base = if is_raw {
-        let rgb = image.to_rgb32f();
-        RgbImage::from_fn(rgb.width(), rgb.height(), |x, y| {
-            let p = rgb.get_pixel(x, y);
-            Rgb(p
-                .0
-                .map(|v| (v.clamp(0.0, 1.0).powf(1.0 / STORED_GAMMA) * 255.0).round() as u8))
-        })
-    } else {
-        image.to_rgb8()
-    };
-    // How this RAW's light comes out on screen, from a quick neutral render,
-    // so sky plates can be brought into it.
-    let look = if is_raw {
-        let context = crate::gpu_processing::get_or_init_gpu_context(&state, &app_handle)?;
-        let shown = crate::color_engine::application::render_for_output(
-            &context,
-            &state,
-            &path,
-            &crate::color_engine::application::in_shown_profile(
-                &state,
-                &path,
-                serde_json::json!({"processVersion": 3, "v3": {}}),
-            ),
-            Some(1024),
-        )
-        .map_err(|e| format!("Could not render the photo to match the sky to it: {e:#}"))?;
-        let shown = DynamicImage::ImageRgba8(shown.preview_rgba8()).to_rgb8();
-        Some(Arc::new(RawLook::learn(&base, &shown)))
-    } else {
-        None
-    };
-    let (w, h) = base.dimensions();
-    let (pw, ph) = fit(w, h, PREVIEW_EDGE);
-    let preview_base = imageops::resize(&base, pw, ph, imageops::FilterType::Triangle);
-    let preview_alpha = imageops::resize(&found.mask, pw, ph, imageops::FilterType::Triangle);
-    let (cw, ch) = fit(w, h, CANVAS_EDGE);
-    let canvas_base = imageops::resize(&base, cw, ch, imageops::FilterType::Triangle);
-    let canvas_alpha = imageops::resize(&found.mask, cw, ch, imageops::FilterType::Triangle);
-    let result = SkyPreparation {
-        coverage: found.coverage,
-        raw: is_raw,
-        mask: mask_data_url(&found.mask)?,
-    };
+    .map_err(|e| e.to_string())??;
+    let result = preparation(&sky.alpha, crate::formats::is_raw_file(&path))?;
+    // Another photo was opened meanwhile: this sky is not its sky.
+    if !still_open(&state, &path) {
+        return Ok(None);
+    }
     *state.sky_session.lock().unwrap() = Some(SkySession {
         path,
         orientation,
-        gamma: is_raw,
-        raw_scales,
         profile,
-        base: Arc::new(base),
-        detected: Arc::new(found.mask.clone()),
-        alpha: Arc::new(found.mask),
+        patches,
+        ground,
+        detected,
+        sky,
         strokes: Vec::new(),
         refine_seq: 0,
-        preview_base: Arc::new(preview_base),
-        preview_alpha: Arc::new(preview_alpha),
-        canvas_base: Arc::new(canvas_base),
-        canvas_alpha: Arc::new(canvas_alpha),
         shown_on_photo: Vec::new(),
-        plate: None,
-        look,
+        plates: Vec::new(),
     });
     Ok(Some(result))
+}
+
+fn preparation(alpha: &GrayImage, raw: bool) -> Result<SkyPreparation, String> {
+    Ok(SkyPreparation {
+        coverage: coverage(alpha),
+        raw,
+        mask: mask_data_url(alpha)?,
+    })
 }
 
 /// One stroke of the sky brush.
@@ -490,12 +644,12 @@ pub async fn refine_sky_mask(
     seq: u64,
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<SkyPreparation>, String> {
-    let (detected, start, done, preview_size, canvas_size) = {
+    let (detected, start, done, ground, orientation) = {
         let guard = state.sky_session.lock().unwrap();
         let s = guard.as_ref().ok_or("Detect the sky first.")?;
         let on_top = !s.strokes.is_empty() && strokes.starts_with(&s.strokes);
         let (start, done) = if on_top {
-            (s.alpha.clone(), s.strokes.len())
+            (s.sky.alpha.clone(), s.strokes.len())
         } else {
             (s.detected.clone(), 0)
         };
@@ -503,17 +657,16 @@ pub async fn refine_sky_mask(
             s.detected.clone(),
             start,
             done,
-            s.preview_alpha.dimensions(),
-            s.canvas_alpha.dimensions(),
+            s.ground.clone(),
+            s.orientation,
         )
     };
-    let (alpha, preview, canvas, mask, strokes) = tauri::async_runtime::spawn_blocking(move || {
+    let (sky, result, strokes) = tauri::async_runtime::spawn_blocking(move || {
         let mut alpha = (*start).clone();
         paint_onto(&mut alpha, &strokes[done..]);
-        let small = |(w, h)| imageops::resize(&alpha, w, h, imageops::FilterType::Triangle);
-        let (preview, canvas) = (small(preview_size), small(canvas_size));
-        let mask = mask_data_url(&alpha)?;
-        Ok::<_, String>((alpha, preview, canvas, mask, strokes))
+        let sky = sky_on(&ground, alpha, orientation);
+        let result = preparation(&sky.alpha, ground.look.is_some())?;
+        Ok::<_, String>((sky, result, strokes))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -525,15 +678,8 @@ pub async fn refine_sky_mask(
         return Ok(None);
     }
     s.refine_seq = seq;
-    let result = SkyPreparation {
-        coverage: coverage(&alpha),
-        raw: s.gamma,
-        mask,
-    };
-    s.alpha = Arc::new(alpha);
+    s.sky = sky;
     s.strokes = strokes;
-    s.preview_alpha = Arc::new(preview);
-    s.canvas_alpha = Arc::new(canvas);
     Ok(Some(result))
 }
 
@@ -542,37 +688,16 @@ pub async fn refine_sky_mask(
 /// edit's adjustments, which apply once the sky is in.
 #[tauri::command]
 pub async fn preview_sky_replacement(
+    path: Option<String>,
     plate: String,
     options: SkyReplaceOptions,
-    state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<String, String> {
     log::info!("sky: preview with {plate}");
-    let (base, alpha, (gamma, _), plate_image, look) =
-        session_inputs(&state, &app_handle, &plate, Size::Panel)
-            .inspect_err(|e| log::warn!("sky: preview refused: {e}"))?;
     tauri::async_runtime::spawn_blocking(move || {
-        let plate_image = match &look {
-            Some(look) => plate_in_raw_light(&plate_image, look),
-            None => (*plate_image).clone(),
-        };
-        let result = replace_sky_shown(
-            &DynamicImage::ImageRgb8((*base).clone()),
-            &alpha,
-            &plate_image,
-            &options,
-            look.as_deref().map(|l| l as &dyn ShownLight),
-        )
-        .map_err(|e| e.to_string())?
-        .to_rgb8();
-        // A RAW's stored encoding is not a display encoding; show it as one
-        // for choosing, which is all this is for.
-        // A RAW shown as its rendering shows it, for choosing.
-        let shown = match &look {
-            Some(look) => look.to_display(&result),
-            None if gamma => gamma_to_display(&result),
-            None => result,
-        };
+        let work = work(&app_handle, path.as_deref(), &plate, Size::Quick)?;
+        let made = work.lay(&options)?;
+        let shown = flatten(&work.base, &made, &*work.medium);
         let mut bytes = Cursor::new(Vec::new());
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 85)
             .encode_image(&shown)
@@ -584,18 +709,19 @@ pub async fn preview_sky_replacement(
     })
     .await
     .map_err(|e| e.to_string())?
+    .inspect_err(|e: &String| log::warn!("sky: preview failed: {e}"))
 }
 
 /// The replacement at full resolution, as patch data for `aiPatches`.
 #[tauri::command]
 pub async fn apply_sky_replacement(
+    path: Option<String>,
     plate: String,
     options: SkyReplaceOptions,
-    state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
-) -> Result<serde_json::Value, String> {
+) -> Result<Value, String> {
     log::info!("sky: applying {plate} at full size");
-    sky_patch(plate, options, Size::Full, state, app_handle).await
+    sky_patch(path, plate, options, Size::Full, app_handle).await
 }
 
 /// The replacement at about screen size, as patch data, to show on the
@@ -603,19 +729,17 @@ pub async fn apply_sky_replacement(
 /// engine scales a patch to the photograph, so it goes in like any other.
 #[tauri::command]
 pub async fn preview_sky_on_photo(
+    path: Option<String>,
     plate: String,
     options: SkyReplaceOptions,
     id: String,
     quick: Option<bool>,
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
-) -> Result<serde_json::Value, String> {
+) -> Result<Value, String> {
     // While the sky is dragged: small and quick, to follow the hand; the
     // sharp one follows when it is let go.
     let quick = quick == Some(true);
-    if !quick {
-        log::info!("sky: on the photo with {plate}");
-    }
     // Keep the last few (one may still be on screen while the next renders).
     const KEEP: usize = 3;
     if let Some(session) = state.sky_session.lock().unwrap().as_mut() {
@@ -627,286 +751,174 @@ pub async fn preview_sky_on_photo(
             cache.remove(&id);
         }
     }
-    let size = if quick { Size::Panel } else { Size::Canvas };
-    sky_patch(plate, options, size, state, app_handle).await
+    let size = if quick { Size::Quick } else { Size::Canvas };
+    sky_patch(path, plate, options, size, app_handle).await
 }
 
 async fn sky_patch(
+    path: Option<String>,
     plate: String,
     options: SkyReplaceOptions,
     size: Size,
-    state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
-) -> Result<serde_json::Value, String> {
+) -> Result<Value, String> {
     let started = std::time::Instant::now();
-    let (base, alpha, (gamma, raw_scales), plate_image, look) =
-        session_inputs(&state, &app_handle, &plate, size)
-            .inspect_err(|e| log::warn!("sky: refused: {e}"))?;
     tauri::async_runtime::spawn_blocking(move || {
-        let plate_image = match &look {
-            Some(look) => plate_in_raw_light(&plate_image, look),
-            None => (*plate_image).clone(),
-        };
-        let result = replace_sky_shown(
-            &DynamicImage::ImageRgb8((*base).clone()),
-            &alpha,
-            &plate_image,
-            &options,
-            look.as_deref().map(|l| l as &dyn ShownLight),
-        )
-        .map_err(|e| e.to_string())?
-        .to_rgb8();
-        let mut patch = encode_patch(&base, &result, &alpha, &options, gamma)?;
-        crate::color_engine::patches::tag_raw_scale(&mut patch, raw_scales);
-        Ok::<_, String>(patch)
+        let work = work(&app_handle, path.as_deref(), &plate, size)?;
+        let ready = started.elapsed();
+        let made = work.lay(&options)?;
+        let laid = started.elapsed();
+        let slide = made.slide;
+        let mut patch = encode_patch(made, work.orientation, work.look.as_ref())?;
+        // For the panel: how far the sky slides under a dragging hand.
+        patch["slide"] = slide.into();
+        log::info!(
+            "sky: {size:?} patch in {:.0?} (ready {ready:.0?}, laid {laid:.0?}), {} KB",
+            started.elapsed(),
+            patch.to_string().len() / 1024
+        );
+        Ok(patch)
     })
     .await
     .map_err(|e| e.to_string())?
-    .inspect(|patch| {
-        log::info!(
-            "sky: patch made in {:.1?}, {} KB",
-            started.elapsed(),
-            patch.to_string().len() / 1024
-        )
-    })
-    .inspect_err(|e| log::warn!("sky: patch failed: {e}"))
+    .inspect_err(|e: &String| log::warn!("sky: patch failed: {e}"))
 }
 
-type Inputs = (
-    Arc<RgbImage>,
-    Arc<GrayImage>,
-    (bool, Option<crate::color_engine::patches::RawScales>),
-    Arc<DynamicImage>,
-    Option<Arc<RawLook>>,
-);
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Size {
-    /// The panel's small preview.
-    Panel,
+    /// The panel's small preview, and while dragging.
+    Quick,
     /// On the photograph in the editor, while choosing.
     Canvas,
     /// Applied.
     Full,
 }
 
-fn session_inputs(
-    state: &tauri::State<'_, AppState>,
+/// One sky to lay, at one size.
+struct Work {
+    base: Arc<RgbImage>,
+    alpha: Arc<GrayImage>,
+    scene: Arc<Scene>,
+    medium: Arc<dyn Medium>,
+    look: Option<Look>,
+    orientation: Orientation,
+    plate: Arc<Plate>,
+}
+
+impl Work {
+    fn lay(&self, options: &SkyReplaceOptions) -> Result<Composite, String> {
+        composite(
+            &self.base,
+            &self.alpha,
+            &self.scene,
+            &self.plate,
+            options,
+            &*self.medium,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+fn work(
     app: &tauri::AppHandle,
+    path: Option<&str>,
     plate: &str,
     size: Size,
-) -> Result<Inputs, String> {
+) -> Result<Work, String> {
     // A plate name is a file in the library, never a path.
     if plate.contains('/') || plate.contains('\\') || plate.starts_with('.') {
         return Err("Not a sky plate".into());
     }
-    let mut guard = state.sky_session.lock().unwrap();
-    let session = guard
-        .as_mut()
-        .ok_or("Prepare the sky first: open Sky Replace on a photograph.")?;
-    let plate_image = match &session.plate {
-        Some((name, image)) if name == plate => image.clone(),
-        _ => {
-            let image = Arc::new(
-                image::open(skies_dir(app)?.join(plate))
-                    .map_err(|e| format!("Could not open {plate}: {e}"))?,
-            );
-            session.plate = Some((plate.to_string(), image.clone()));
-            image
-        }
-    };
-    let (base, alpha) = match size {
-        Size::Panel => (&session.preview_base, &session.preview_alpha),
-        Size::Canvas => (&session.canvas_base, &session.canvas_alpha),
-        Size::Full => (&session.base, &session.alpha),
-    };
-    Ok((
-        base.clone(),
-        alpha.clone(),
-        (session.gamma, session.raw_scales),
-        plate_image,
-        session.look.clone(),
-    ))
-}
-
-/// How a RAW's light, as the sky tool holds it (linear, scaled to fit,
-/// stored through the 1/2.4 curve), comes out on screen: learnt by matching
-/// luminance quantiles between that picture and a neutral render of it. A
-/// rendering's tone curve never reverses, so this needs no pixel alignment.
-/// Pairs of (display linear luminance, the tool's linear luminance).
-pub struct RawLook(Vec<(f32, f32)>);
-
-fn srgb_to_linear(v: f32) -> f32 {
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn linear_to_srgb(v: f32) -> f32 {
-    let v = v.clamp(0.0, 1.0);
-    if v <= 0.0031308 {
-        v * 12.92
-    } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-fn luma(p: [f32; 3]) -> f32 {
-    0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
-}
-
-impl RawLook {
-    pub fn learn(base: &RgbImage, shown: &RgbImage) -> Self {
-        let sorted = |v: Vec<f32>| {
-            let mut v = v;
-            v.sort_by(f32::total_cmp);
-            v
+    let state = app.state::<AppState>();
+    let with = |plate: Arc<Plate>| -> Result<Work, String> {
+        let guard = state.sky_session.lock().unwrap();
+        let s = guard
+            .as_ref()
+            .filter(|s| path.is_none_or(|p| p == s.path))
+            .ok_or("Detect the sky first.")?;
+        let (base, alpha) = match size {
+            Size::Quick => (s.ground.quick.clone(), s.sky.quick.clone()),
+            Size::Canvas => (s.ground.canvas.clone(), s.sky.canvas.clone()),
+            Size::Full => (
+                s.ground.full.clone(),
+                Arc::new(orient_mask(&s.sky.alpha, s.orientation)),
+            ),
         };
-        let base_l = sorted(
-            base.pixels()
-                .step_by(5)
-                .map(|p| luma(p.0.map(|v| (v as f32 / 255.0).powf(STORED_GAMMA))))
-                .collect(),
-        );
-        let shown_l = sorted(
-            shown
-                .pixels()
-                .map(|p| luma(p.0.map(|v| srgb_to_linear(v as f32 / 255.0))))
-                .collect(),
-        );
-        let at = |v: &[f32], q: f32| v[((v.len() - 1) as f32 * q).round() as usize];
-        let mut pairs: Vec<(f32, f32)> = (0..=200)
-            .map(|i| {
-                let q = i as f32 / 200.0;
-                (at(&shown_l, q), at(&base_l, q))
-            })
-            .collect();
-        // Strictly increasing in display luminance, for interpolation.
-        pairs.dedup_by(|b, a| b.0 <= a.0);
-        Self(pairs)
-    }
-
-    /// A picture in the tool's light, as the photo's rendering shows it.
-    pub fn to_display(&self, stored: &RgbImage) -> RgbImage {
-        RgbImage::from_fn(stored.width(), stored.height(), |x, y| {
-            let held = stored.get_pixel(x, y).0.map(|v| v as f32 / 255.0);
-            Rgb(self.shown(held).map(|v| (v * 255.0).round() as u8))
+        Ok(Work {
+            base,
+            alpha,
+            scene: s.sky.scene.clone(),
+            medium: s.ground.medium.clone(),
+            look: s.ground.look.clone(),
+            orientation: s.orientation,
+            plate,
         })
-    }
-
-    /// The display luminance for the tool's luminance.
-    fn display_for(&self, base: f32) -> f32 {
-        let p = &self.0;
-        if p.len() < 2 {
-            return base;
-        }
-        let (first, last) = (p[0], p[p.len() - 1]);
-        if base <= first.1 {
-            return first.0 * base / first.1.max(1e-9);
-        }
-        if base >= last.1 {
-            return last.0 * base / last.1.max(1e-9);
-        }
-        let i = p.partition_point(|q| q.1 < base).max(1);
-        let (a, b) = (p[i - 1], p[i]);
-        a.0 + (b.0 - a.0) * (base - a.1) / (b.1 - a.1).max(1e-12)
-    }
-
-    /// The tool's luminance for a display luminance.
-    fn base_for(&self, display: f32) -> f32 {
-        let p = &self.0;
-        if p.len() < 2 {
-            return display;
-        }
-        let first = p[0];
-        let last = p[p.len() - 1];
-        if display <= first.0 {
-            return first.1 * display / first.0.max(1e-6);
-        }
-        if display >= last.0 {
-            return last.1 * display / last.0.max(1e-6);
-        }
-        let i = p.partition_point(|q| q.0 < display).max(1);
-        let (a, b) = (p[i - 1], p[i]);
-        a.1 + (b.1 - a.1) * (display - a.0) / (b.0 - a.0).max(1e-9)
-    }
-}
-
-/// Each pixel scaled so its brightness lands where the rendering puts that
-/// brightness, its colour kept. What is shown is clipped to white.
-impl ShownLight for RawLook {
-    fn shown(&self, held: [f32; 3]) -> [f32; 3] {
-        let lin = held.map(|v| v.max(0.0).powf(STORED_GAMMA));
-        let l = luma(lin);
-        let gain = if l > 1e-7 {
-            self.display_for(l) / l
-        } else {
-            0.0
-        };
-        lin.map(|v| linear_to_srgb(v * gain))
-    }
-
-    fn held(&self, shown: [f32; 3]) -> [f32; 3] {
-        let lin = shown.map(srgb_to_linear);
-        let l = luma(lin);
-        let gain = if l > 1e-6 { self.base_for(l) / l } else { 0.0 };
-        lin.map(|v| (v * gain).clamp(0.0, 1.0).powf(1.0 / STORED_GAMMA))
-    }
-}
-
-/// A sky plate is an ordinary display picture; a RAW is worked on in its
-/// own light. Bring the plate into that light so that, rendered, it looks as
-/// it does on its own (as it would pasted into a JPEG): each pixel scaled so
-/// its brightness lands where the photo's rendering puts that brightness,
-/// its colour kept.
-pub fn plate_in_raw_light(plate: &DynamicImage, look: &RawLook) -> DynamicImage {
-    let rgb = plate.to_rgb8();
-    let converted = RgbImage::from_fn(rgb.width(), rgb.height(), |x, y| {
-        let shown = rgb.get_pixel(x, y).0.map(|v| v as f32 / 255.0);
-        Rgb(look.held(shown).map(|v| (v * 255.0).round() as u8))
-    });
-    DynamicImage::ImageRgb8(converted)
-}
-
-/// Patch data in the shape the fill tool writes. Public for the end-to-end
-/// probe that puts it back through both engines.
-pub fn encode_patch(
-    base: &RgbImage,
-    result: &RgbImage,
-    alpha: &GrayImage,
-    options: &SkyReplaceOptions,
-    gamma: bool,
-) -> Result<serde_json::Value, String> {
-    let (w, h) = base.dimensions();
-    let whole_frame = options.relight > 0.001 || options.haze > 0.001;
-    let mask = if whole_frame {
-        GrayImage::from_pixel(w, h, image::Luma([255]))
-    } else {
-        // Only the sky and its edge band changed. Widen the mask a little so
-        // the un-mixed rim — foreground pixels that lost their old-sky tint —
-        // is carried by the patch too.
-        grow(alpha, ((w.max(h) as f32) * 0.004).ceil() as u32)
     };
-    // JPEG at quality 95 either way. A sky covering half of a 33-megapixel
-    // frame came to 32 MB as PNG, and the sidecar holding it is rewritten on
-    // every edit. Outside the mask the colour is ignored, so it keeps the
-    // real image rather than black: no hard edge for JPEG to ring against
-    // where the mask is partial. The mask itself stays lossless.
-    let mut color = Cursor::new(Vec::new());
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut color, 95)
-        .encode_image(result)
-        .map_err(|e| e.to_string())?;
-    let color_bytes = color.into_inner();
-    let mut mask_bytes = Cursor::new(Vec::new());
-    mask.write_to(&mut mask_bytes, ImageFormat::Png)
-        .map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({
-        "color": general_purpose::STANDARD.encode(&color_bytes),
-        "mask": general_purpose::STANDARD.encode(mask_bytes.get_ref()),
-        "encoding": if gamma { "gamma" } else { "linear" },
-    }))
+    let held = {
+        let guard = state.sky_session.lock().unwrap();
+        let s = guard.as_ref().ok_or("Detect the sky first.")?;
+        let plate = s.plates.iter().find(|(name, _)| name == plate);
+        plate.map(|(_, p)| p.clone())
+    };
+    if let Some(ready) = held {
+        return with(ready);
+    }
+    // Opened without holding the session: a big sky takes a moment, and
+    // everything else about the panel goes on meanwhile.
+    let image = image::open(skies_dir(app)?.join(plate))
+        .map_err(|e| format!("Could not open {plate}: {e}"))?;
+    let ready = Arc::new(Plate::new(&image));
+    if let Some(s) = state.sky_session.lock().unwrap().as_mut() {
+        s.plates.retain(|(name, _)| name != plate);
+        s.plates.push((plate.to_string(), ready.clone()));
+        let excess = s.plates.len().saturating_sub(PLATES_HELD);
+        s.plates.drain(..excess);
+    }
+    with(ready)
+}
+
+/// Patch data in the shape the fill tool writes, the way up the photo is
+/// stored. `look`: for a RAW, what puts the sky into its light.
+pub fn encode_patch(made: Composite, o: Orientation, look: Option<&Look>) -> Result<Value, String> {
+    let light = match made.relight {
+        Some(mut light) => {
+            if let Some(look) = look {
+                light.haze = look.stored(light.haze);
+            }
+            light.map = unorient(light.map, o);
+            Some(light.to_json()?)
+        }
+        None => None,
+    };
+    let (color, mask) = rayon::join(
+        || {
+            let mut bytes = Cursor::new(Vec::new());
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95)
+                .encode_image(&unorient(made.color, o))
+                .map(|_| general_purpose::STANDARD.encode(bytes.get_ref()))
+                .map_err(|e| e.to_string())
+        },
+        || {
+            let mut bytes = Cursor::new(Vec::new());
+            unorient(made.mask, o)
+                .write_to(&mut bytes, ImageFormat::Png)
+                .map(|_| general_purpose::STANDARD.encode(bytes.get_ref()))
+                .map_err(|e| e.to_string())
+        },
+    );
+    let mut patch = serde_json::json!({
+        "color": color?,
+        "mask": mask?,
+        "encoding": if look.is_some() { "gamma" } else { "linear" },
+    });
+    if let Some(look) = look {
+        patch["rawScale"] = CHART_SCALE.into();
+        patch["look"] = look.to_json()?;
+    }
+    if let Some(light) = light {
+        patch["light"] = light;
+    }
+    Ok(patch)
 }
 
 fn coverage(alpha: &GrayImage) -> f32 {
@@ -921,35 +933,10 @@ fn fit(w: u32, h: u32, edge: u32) -> (u32, u32) {
     )
 }
 
-/// Any coverage within `radius` pixels becomes full coverage.
-fn grow(alpha: &GrayImage, radius: u32) -> GrayImage {
-    let binary = GrayImage::from_fn(alpha.width(), alpha.height(), |x, y| {
-        image::Luma([if alpha.get_pixel(x, y)[0] > 0 { 255 } else { 0 }])
-    });
-    imageproc::morphology::dilate(
-        &binary,
-        imageproc::distance_transform::Norm::LInf,
-        radius.min(255) as u8,
-    )
-}
-
-fn gamma_to_display(stored: &RgbImage) -> RgbImage {
-    RgbImage::from_fn(stored.width(), stored.height(), |x, y| {
-        Rgb(stored.get_pixel(x, y).0.map(|v| {
-            let linear = (v as f32 / 255.0).powf(STORED_GAMMA);
-            let encoded = if linear <= 0.0031308 {
-                12.92 * linear
-            } else {
-                1.055 * linear.powf(1.0 / 2.4) - 0.055
-            };
-            (encoded.clamp(0.0, 1.0) * 255.0).round() as u8
-        }))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgb;
 
     fn sky_photo() -> (RgbImage, GrayImage) {
         let photo = RgbImage::from_fn(64, 48, |_, y| {
@@ -1031,52 +1018,49 @@ mod tests {
     }
 
     #[test]
-    fn a_sky_only_patch_leaves_the_foreground_out() {
-        let (photo, alpha) = sky_photo();
-        let result = RgbImage::from_pixel(64, 48, Rgb([10, 20, 200]));
-        let options = SkyReplaceOptions {
-            relight: 0.0,
-            haze: 0.0,
-            ..SkyReplaceOptions::as_shot()
+    fn a_patch_is_turned_back_to_the_way_the_photo_is_stored() {
+        let (stored, alpha) = sky_photo();
+        // The same photo lying on its side, shown upright.
+        let o = Orientation {
+            steps: 1,
+            flip_horizontal: true,
+            flip_vertical: false,
         };
-        let patch = encode_patch(&photo, &result, &alpha, &options, false).unwrap();
-        let mask = decode(&patch, "mask").to_luma8();
-        assert_eq!(mask.get_pixel(10, 5)[0], 255, "sky must be covered");
-        assert_eq!(mask.get_pixel(10, 45)[0], 0, "deep foreground must not be");
-        assert_eq!(patch["encoding"], "linear");
-    }
-
-    #[test]
-    fn relighting_makes_a_whole_frame_patch() {
-        let (photo, alpha) = sky_photo();
-        let result = RgbImage::from_pixel(64, 48, Rgb([10, 20, 200]));
-        let patch = encode_patch(
-            &photo,
-            &result,
-            &alpha,
-            &SkyReplaceOptions::auto_match(),
-            true,
-        )
-        .unwrap();
-        let mask = decode(&patch, "mask").to_luma8();
-        assert!(
-            mask.pixels().all(|p| p[0] == 255),
-            "relight changes the foreground too"
-        );
-        assert_eq!(patch["encoding"], "gamma");
-        let colour = decode(&patch, "color").to_rgb8();
-        assert_eq!(colour.dimensions(), (64, 48));
-    }
-
-    #[test]
-    fn the_edge_band_is_carried() {
-        let (_, alpha) = sky_photo();
-        let grown = grow(&alpha, 3);
+        let lying = unorient(stored.clone(), o);
+        let lying_alpha = unorient(alpha.clone(), o);
+        assert_eq!(orient_mask(&lying_alpha, o), alpha);
         assert_eq!(
-            grown.get_pixel(10, 26)[0],
-            255,
-            "rim below the horizon should be included"
+            orient(&DynamicImage::ImageRgb8(lying.clone()), o).to_rgb8(),
+            stored
         );
-        assert_eq!(grown.get_pixel(10, 40)[0], 0);
+        let plate = Plate::new(&DynamicImage::ImageRgb8(RgbImage::from_fn(
+            96,
+            64,
+            |_, y| Rgb([20, 40, 120 + y as u8]),
+        )));
+        let scene = Scene::read(&stored, &alpha);
+        let options = SkyReplaceOptions::auto_match();
+        let lay = |o| {
+            let made = composite(
+                &stored,
+                &alpha,
+                &scene,
+                &plate,
+                &options,
+                &crate::sky_light::AsShown,
+            )
+            .unwrap();
+            encode_patch(made, o, None).unwrap()
+        };
+        let (upright, turned) = (lay(Orientation::default()), lay(o));
+        let mask = decode(&turned, "mask").to_luma8();
+        assert_eq!(mask.dimensions(), (48, 64), "as the photo is stored");
+        assert_eq!(orient_mask(&mask, o), decode(&upright, "mask").to_luma8());
+        assert_eq!(upright["encoding"], "linear");
+        assert!(upright["light"]["map"].is_string(), "it is relit");
+        // Nothing of the ground is stored.
+        let mask = decode(&upright, "mask").to_luma8();
+        assert_eq!(mask.get_pixel(10, 5)[0], 255, "sky must be covered");
+        assert_eq!(mask.get_pixel(10, 45)[0], 0, "the ground must not be");
     }
 }

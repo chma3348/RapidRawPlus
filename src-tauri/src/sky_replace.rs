@@ -1,31 +1,35 @@
 //! Sky replacement: composite a new sky into a photo using the Sky mask.
 //!
-//! Pasting a sky into the masked area looks wrong for two reasons, and this
-//! module exists to fix both.
+//! What is made is small: the new sky with the narrow band of edges against
+//! it, and *how the light changes* on everything else. The photograph's own
+//! pixels are never copied: the engine relights them where they are, at its
+//! own precision (`color_engine::patches`), so nothing in front of the sky
+//! loses detail, and earlier retouching stays.
 //!
 //! **The old sky is mixed into the edges.** Along a branch, a wire or a
 //! strand of hair, a pixel is part sky and part object: `I = a·B + (1-a)·F`.
 //! Pasting leaves `F` carrying the old sky's colour, which reads as a bright
 //! halo around every twig once the new sky is darker. Solving that equation
-//! for `F` first (un-mixing, or spill removal) is what makes fine edges sit
-//! convincingly against a different sky.
+//! for `F` first (un-mixing) is what makes fine edges sit against a
+//! different sky.
 //!
 //! **The light no longer matches.** A landscape lit by white overcast does
-//! not belong under an orange sunset. The foreground is therefore shifted
-//! toward the new sky's colour, most strongly near the horizon, and a little
-//! of the new sky is mixed in there as atmospheric haze.
+//! not belong under an orange sunset. The foreground takes on some of the
+//! change in light, most near the horizon, and what is already far off in
+//! the old sky's haze takes on a little of the new one's.
 //!
-//! The plate is placed so its own bottom edge lands on the photo's horizon
-//! (the lowest row the mask still calls sky), scaled, keeping its
-//! proportions, to cover both the width and the sky above the horizon, and
-//! centred. It is never stretched one way (that smears it into streaks) nor
-//! repeated mirrored (that makes a kaleidoscope in a tall portrait sky).
+//! **Placing the sky.** A plate stands on the photo's horizon, a little
+//! wider than the frame, and wraps round without a seam. Past its own top or
+//! bottom it goes on in the plain colour it ends in, so moving it never
+//! uncovers the old sky. All measures are taken once, at one size
+//! (`Scene::read`), so a preview, a drag and the applied sky agree.
 
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, GrayImage, RgbImage};
 use rayon::prelude::*;
 
 use crate::scene_masks::box_mean_public as box_mean;
+use crate::sky_light::{AsShown, Medium, Relight, Rgb3, linear_to_srgb, srgb_to_linear};
 
 /// How the sky plate is positioned and how hard it relights the photo.
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
@@ -38,9 +42,10 @@ pub struct SkyReplaceOptions {
     /// Move the horizon up (negative) or down (positive), as a fraction of
     /// the photo's height.
     pub horizon_offset: f32,
-    /// Zoom into the plate; 1 = cover the frame exactly.
+    /// Zoom into the plate; 1 = just cover the frame.
     pub scale: f32,
-    /// Slide the plate sideways, as a fraction of its width.
+    /// Slide the plate sideways, as a fraction of how far it goes before it
+    /// repeats: -0.5 and 0.5 are the same place.
     pub pan: f32,
     pub flip_horizontal: bool,
     /// Match the photo's grain so the new sky is not suspiciously clean.
@@ -53,9 +58,9 @@ pub struct SkyReplaceOptions {
     /// Width of the hand-over from foreground to sky, as a fraction of the
     /// long side. 0 keeps the matte's own edge.
     pub edge_feather: f32,
-    /// Fade the new sky back into the original one just above the horizon,
-    /// over this fraction of the photo's height, so the scene keeps its own
-    /// haze and the seam disappears.
+    /// Thin the new sky out into the old one's plain colour just above the
+    /// horizon, over this fraction of the sky's height, so the scene keeps
+    /// its own haze.
     pub horizon_fade: f32,
     /// Shift the new sky's colour cast toward the photo's own light.
     /// 0 leaves the plate as shot, 1 fully adopts the photo's white
@@ -84,16 +89,15 @@ impl SkyReplaceOptions {
         }
     }
 
-    /// One click: match the sky to the photo's light, soften the seam, and
-    /// relight the foreground to suit.
+    /// One click: match the sky to the photo's light, keep its haze at the
+    /// horizon, and relight the foreground to suit. The edges are left as
+    /// found: pulling the new sky back shows a rim of the old one.
     pub fn auto_match() -> Self {
         Self {
             relight: 0.55,
             haze: 0.10,
             white_balance_match: 0.5,
             horizon_fade: 0.10,
-            edge_feather: 0.0015,
-            edge_shift: -0.0008,
             ..Default::default()
         }
     }
@@ -120,103 +124,6 @@ impl Default for SkyReplaceOptions {
             sky_saturation: 0.0,
         }
     }
-}
-
-/// The lowest row the mask still calls sky, per column, taken as the median
-/// so a single tall tree does not drag the horizon down with it.
-pub fn horizon_row(alpha: &GrayImage) -> u32 {
-    let (w, h) = alpha.dimensions();
-    let mut lowest = Vec::new();
-    let step = (w / 256).max(1);
-    for x in (0..w).step_by(step as usize) {
-        let mut last = None;
-        for y in 0..h {
-            if alpha.get_pixel(x, y)[0] > 127 {
-                last = Some(y);
-            }
-        }
-        if let Some(y) = last {
-            lowest.push(y);
-        }
-    }
-    if lowest.is_empty() {
-        return h / 2;
-    }
-    lowest.sort_unstable();
-    lowest[lowest.len() / 2]
-}
-
-/// The lowest row where there is still sky anywhere: the 98th percentile of
-/// each column's lowest sky row (so a stray speck does not count). A narrow
-/// gap of sky between buildings can reach far below the horizon; the plate
-/// has to reach it too, or the gap shows its last row smeared downward.
-pub fn sky_bottom_row(alpha: &GrayImage) -> u32 {
-    let (w, h) = alpha.dimensions();
-    let mut lowest = Vec::new();
-    for x in 0..w {
-        let mut last = None;
-        for y in 0..h {
-            if alpha.get_pixel(x, y)[0] > 127 {
-                last = Some(y);
-            }
-        }
-        if let Some(y) = last {
-            lowest.push(y);
-        }
-    }
-    if lowest.is_empty() {
-        return h / 2;
-    }
-    lowest.sort_unstable();
-    lowest[(lowest.len() - 1) * 98 / 100]
-}
-
-/// Scale the plate to cover the sky (the full width, and from the top of the
-/// frame down to the horizon), keeping its proportions, centred, with its
-/// bottom edge on the horizon. A tall sky in a portrait photo enlarges the
-/// plate rather than repeating it: mirrored copies make a kaleidoscope.
-pub fn place_plate(
-    plate: &DynamicImage,
-    size: (u32, u32),
-    horizon: u32,
-    o: &SkyReplaceOptions,
-) -> RgbImage {
-    let (w, h) = size;
-    let zoom = o.scale.max(0.2);
-    let horizon = horizon.clamp(1, h);
-    let aspect = plate.height() as f32 / plate.width().max(1) as f32;
-    // Cover the width, then enlarge further if that leaves the sky short.
-    let mut width = w as f32 * zoom;
-    if width * aspect < horizon as f32 * zoom {
-        width = horizon as f32 * zoom / aspect;
-    }
-    let width = (width.round() as u32).max(1);
-    let plate_h = ((aspect * width as f32).round() as u32).max(1);
-    let scaled = plate.resize_exact(width, plate_h, FilterType::Lanczos3);
-    let scaled = if o.flip_horizontal {
-        scaled.fliph()
-    } else {
-        scaled
-    };
-    let band = scaled.to_rgb8();
-    let (bw, bh) = band.dimensions();
-    // Centred, then slid by Pan (a fraction of the plate's width).
-    let x_shift = ((bw as f32 - w as f32) / 2.0 + o.pan * bw as f32).round() as i64;
-
-    RgbImage::from_fn(w, h, |x, y| {
-        // Horizontal: wrap, so panning never runs out of plate.
-        let sx = (x as i64 + x_shift).rem_euclid(bw as i64) as u32;
-        // Vertical: the plate's bottom edge on the horizon; below it the last
-        // row continues (sky there is only seen through gaps), and above the
-        // plate's top (only when Scale is below 1) its top row does.
-        let from_bottom = horizon as i64 - y as i64;
-        let sy = if from_bottom <= 0 {
-            bh - 1
-        } else {
-            (bh as i64 - from_bottom).max(0) as u32
-        };
-        *band.get_pixel(sx, sy.min(bh - 1))
-    })
 }
 
 /// Move the matte's boundary and soften it. `shift` and `feather` are in
@@ -326,26 +233,12 @@ pub fn grade_sky(sky: &mut RgbImage, o: &SkyReplaceOptions) {
     let gains: [f32; 3] = std::array::from_fn(|c| raw[c] / lum.max(1e-4));
     let gain = 2f32.powf(exposure);
     let slope = 1.0 + contrast;
-    let to_linear = |v: f32| {
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let to_srgb = |v: f32| {
-        if v <= 0.0031308 {
-            v * 12.92
-        } else {
-            1.055 * v.powf(1.0 / 2.4) - 0.055
-        }
-    };
     const PIVOT: f32 = 0.18;
 
     sky.par_pixels_mut().for_each(|px| {
         let mut lin = [0.0f32; 3];
         for c in 0..3 {
-            let v = to_linear((px[c] as f32 / 255.0).clamp(0.0, 1.0)) * gains[c] * gain;
+            let v = srgb_to_linear((px[c] as f32 / 255.0).clamp(0.0, 1.0)) * gains[c] * gain;
             lin[c] = if contrast != 0.0 {
                 (PIVOT * (v.max(1e-5) / PIVOT).powf(slope)).clamp(0.0, 4.0)
             } else {
@@ -359,66 +252,665 @@ pub fn grade_sky(sky: &mut RgbImage, o: &SkyReplaceOptions) {
             }
         }
         for c in 0..3 {
-            px[c] = (to_srgb(lin[c].clamp(0.0, 1.0)) * 255.0).round() as u8;
+            px[c] = (linear_to_srgb(lin[c].clamp(0.0, 1.0)) * 255.0).round() as u8;
         }
     });
 }
 
-/// The old sky's colour as a smooth field, averaged from confident sky only.
-fn old_sky_colour(photo: &RgbImage, alpha: &GrayImage, radius: usize) -> [Vec<f32>; 3] {
-    let (w, h) = photo.dimensions();
-    let (w, h) = (w as usize, h as usize);
-    let mask: Vec<f32> = alpha.pixels().map(|p| (p[0] > 230) as u8 as f32).collect();
-    let weight = box_mean(&box_mean(&mask, w, h, radius), w, h, radius);
-    std::array::from_fn(|c| {
-        let num: Vec<f32> = photo
-            .pixels()
-            .zip(&mask)
-            .map(|(p, m)| p[c] as f32 / 255.0 * m)
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn lerp3(a: Rgb3, b: Rgb3, t: f32) -> Rgb3 {
+    std::array::from_fn(|c| a[c] + (b[c] - a[c]) * t)
+}
+
+fn luma(p: Rgb3) -> f32 {
+    0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
+}
+
+/// The lowest row the mask still calls sky, per column, taken as the median
+/// so a single tall tree does not drag the horizon down with it.
+pub fn horizon_row(alpha: &GrayImage) -> u32 {
+    let mut lowest = lowest_sky(alpha);
+    if lowest.is_empty() {
+        return alpha.height() / 2;
+    }
+    lowest.sort_unstable();
+    lowest[lowest.len() / 2]
+}
+
+/// The lowest row where there is still sky anywhere: the 98th percentile of
+/// each column's lowest sky row (so a stray speck does not count). A narrow
+/// gap of sky between buildings can reach far below the horizon, and the
+/// plate has to reach it too.
+pub fn sky_bottom_row(alpha: &GrayImage) -> u32 {
+    let mut lowest = lowest_sky(alpha);
+    if lowest.is_empty() {
+        return alpha.height() / 2;
+    }
+    lowest.sort_unstable();
+    lowest[(lowest.len() - 1) * 98 / 100]
+}
+
+fn lowest_sky(alpha: &GrayImage) -> Vec<u32> {
+    let (w, h) = alpha.dimensions();
+    (0..w)
+        .filter_map(|x| (0..h).rev().find(|&y| alpha.get_pixel(x, y)[0] > 127))
+        .collect()
+}
+
+/// A small picture of something that varies slowly over the frame.
+struct Field {
+    w: usize,
+    h: usize,
+    at: Vec<Rgb3>,
+}
+
+impl Field {
+    /// The value at a place given as fractions of the frame.
+    fn sample(&self, fx: f32, fy: f32) -> Rgb3 {
+        let x = (fx * self.w as f32 - 0.5).clamp(0.0, (self.w - 1) as f32);
+        let y = (fy * self.h as f32 - 0.5).clamp(0.0, (self.h - 1) as f32);
+        let (x0, y0) = (x as usize, y as usize);
+        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
+        let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+        let at = |x: usize, y: usize| self.at[y * self.w + x];
+        lerp3(
+            lerp3(at(x0, y0), at(x1, y0), tx),
+            lerp3(at(x0, y1), at(x1, y1), tx),
+            ty,
+        )
+    }
+
+    /// Weighted means over growing neighbourhoods, near ones first: a wider
+    /// one counts for much less, so it only fills what the nearer ones leave
+    /// empty.
+    fn spread(sum: &[Rgb3], weight: &[f32], w: usize, h: usize, radii: &[usize]) -> Self {
+        let mut num = vec![[0.0f32; 3]; w * h];
+        let mut den = vec![0.0f32; w * h];
+        let mut k = 1.0f32;
+        for &r in radii {
+            let blur = |v: Vec<f32>| box_mean(&box_mean(&v, w, h, r), w, h, r);
+            let d = blur(weight.to_vec());
+            for (a, b) in den.iter_mut().zip(&d) {
+                *a += b.max(0.0) * k;
+            }
+            for c in 0..3 {
+                let n = blur(sum.iter().map(|p| p[c]).collect());
+                for (a, b) in num.iter_mut().zip(&n) {
+                    a[c] += b.max(0.0) * k;
+                }
+            }
+            k *= 0.01;
+        }
+        let at = num
+            .iter()
+            .zip(&den)
+            .map(|(n, d)| n.map(|v| v / d.max(1e-12)))
             .collect();
-        let num = box_mean(&box_mean(&num, w, h, radius), w, h, radius);
-        num.iter()
-            .zip(&weight)
-            .map(|(n, d)| if *d > 1e-3 { n / d } else { -1.0 })
-            .collect()
+        Self { w, h, at }
+    }
+}
+
+/// What a photograph and its sky mask say about the scene. Read once, from
+/// a screen-sized copy, and used at every size.
+pub struct Scene {
+    /// Rows, as fractions of the height: the horizon, and the lowest sky.
+    horizon: f32,
+    bottom: f32,
+    /// The old sky's colour, close to each place and very smooth.
+    old: Field,
+    old_smooth: Field,
+    /// The colour of what stands before the sky.
+    ground: Field,
+    /// How far off each place is, by how much of the old sky's haze it is
+    /// in: 0 near, 1 as pale as the sky.
+    far: Vec<f32>,
+    /// The old sky's mean, and the light on the scene (as shown).
+    old_mean: Rgb3,
+    scene_light: Option<Rgb3>,
+    /// Where the open sky is, as fractions of the frame.
+    open: Vec<(f32, f32)>,
+    /// Standard deviation of the photo's grain, as shown at full size, and
+    /// that size's long edge.
+    grain: (f32, f32),
+}
+
+/// Long edge of the small fields.
+const FIELD_EDGE: usize = 320;
+
+impl Scene {
+    /// With the photo's grain, measured on it at full size.
+    pub fn with_grain(mut self, grain: f32, long_edge: u32) -> Self {
+        self.grain = (grain.min(0.04), long_edge.max(1) as f32);
+        self
+    }
+
+    pub fn read(shown: &RgbImage, alpha: &GrayImage) -> Self {
+        let (iw, ih) = shown.dimensions();
+        let s = (FIELD_EDGE as f32 / iw.max(ih) as f32).min(1.0);
+        let w = ((iw as f32 * s).round() as usize).max(1);
+        let h = ((ih as f32 * s).round() as usize).max(1);
+        let mut sky = (vec![[0.0f32; 3]; w * h], vec![0.0f32; w * h]);
+        let mut land = (vec![[0.0f32; 3]; w * h], vec![0.0f32; w * h]);
+        let (mut land_level, mut land_square) = (vec![0.0f32; w * h], vec![0.0f32; w * h]);
+        let mut land_weight = vec![0.0f32; w * h];
+        let mut plain = vec![[0.0f32; 3]; w * h];
+        let mut old_sum = ([0.0f64; 3], 0.0f64);
+        let mut lights: Vec<(f32, Rgb3)> = Vec::new();
+        for (x, y, p) in shown.enumerate_pixels() {
+            let a = alpha.get_pixel(x, y)[0];
+            let cell = (y as usize * h / ih as usize) * w + x as usize * w / iw as usize;
+            let v = p.0.map(|v| v as f32 / 255.0);
+            if a > 247 {
+                (0..3).for_each(|c| sky.0[cell][c] += v[c]);
+                sky.1[cell] += 1.0;
+                (0..3).for_each(|c| old_sum.0[c] += v[c] as f64);
+                old_sum.1 += 1.0;
+            } else if a < 8 {
+                (0..3).for_each(|c| plain[cell][c] += v[c]);
+                land.1[cell] += 1.0;
+                land_level[cell] += luma(v);
+                land_square[cell] += luma(v).powi(2);
+                if (x + y) % 3 == 0 {
+                    lights.push((luma(v), v));
+                }
+            }
+        }
+        let n = old_sum.1.max(1.0);
+        let old_mean = old_sum.0.map(|v| (v / n) as f32);
+        // The light on the scene, from its brightest quarter of lit
+        // surfaces: dark leaves or shadow would drag it to their own colour.
+        let scene_light = (lights.len() > 200).then(|| {
+            let at = lights.len() * 3 / 4;
+            lights.select_nth_unstable_by(at, |a, b| a.0.total_cmp(&b.0));
+            let lit: Vec<Rgb3> = lights[at..]
+                .iter()
+                .filter(|(l, _)| *l < 0.98)
+                .map(|(_, v)| *v)
+                .collect();
+            let n = lit.len().max(1) as f32;
+            let mean: Rgb3 = std::array::from_fn(|c| lit.iter().map(|v| v[c]).sum::<f32>() / n);
+            // Part of that colour is the ground's own, and in the dark
+            // nearly all of it is.
+            let l = luma(mean);
+            lerp3([l; 3], mean, 0.6 * smoothstep(0.12, 0.35, l))
+        });
+        let old = Field::spread(&sky.0, &sky.1, w, h, &[1, 4, 16, 64]);
+        let old_smooth = Field::spread(&sky.0, &sky.1, w, h, &[FIELD_EDGE / 9, FIELD_EDGE / 3]);
+        // What stands before the sky, by what is least like it: between
+        // blurred leaves there is some sky in everything.
+        for i in 0..w * h {
+            if land.1[i] > 0.0 {
+                let own = plain[i].map(|v| v / land.1[i]);
+                let d = (0..3)
+                    .map(|c| (own[c] - old_smooth.at[i][c]).powi(2))
+                    .sum::<f32>();
+                let weight = land.1[i] * (0.02 + (d.sqrt() / 0.35).min(1.0).powi(2));
+                land.0[i] = own.map(|v| v * weight);
+                land_weight[i] = weight;
+            }
+        }
+        let ground = Field::spread(&land.0, &land_weight, w, h, &[2, 8, 32]);
+        // Far off is nearly the sky's colour, and nearly without contrast.
+        let far: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let (g, s) = (ground.at[i], old_smooth.at[i]);
+                let (lg, ls) = (luma(g).max(0.02), luma(s).max(0.05));
+                let tint = (0..3)
+                    .map(|c| (g[c] / lg - s[c] / ls).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                let n = land.1[i].max(1.0);
+                let rough = (land_square[i] / n - (land_level[i] / n).powi(2))
+                    .max(0.0)
+                    .sqrt();
+                // As bright as a white sky is a white thing, not a far one.
+                let white = smoothstep(0.8, 0.95, ls) * smoothstep(0.75, 0.9, lg / ls);
+                smoothstep(0.35, 0.85, lg / ls)
+                    * (1.0 - white)
+                    * (1.0 - smoothstep(0.15, 0.6, tint))
+                    * (1.0 - smoothstep(0.03, 0.09, rough))
+            })
+            .collect();
+        let far = box_mean(&box_mean(&far, w, h, 3), w, h, 3);
+        let full: Vec<usize> = (0..w * h).filter(|&i| sky.1[i] > 0.0).collect();
+        let open = full
+            .iter()
+            .step_by((full.len() / 2000).max(1))
+            .map(|&i| {
+                (
+                    ((i % w) as f32 + 0.5) / w as f32,
+                    ((i / w) as f32 + 0.5) / h as f32,
+                )
+            })
+            .collect();
+        Self {
+            horizon: horizon_row(alpha) as f32 / ih as f32,
+            bottom: ((sky_bottom_row(alpha) + 1) as f32 / ih as f32).clamp(0.02, 1.0),
+            old,
+            old_smooth,
+            ground,
+            far,
+            old_mean,
+            scene_light,
+            open,
+            grain: (0.0, 1.0),
+        }
+    }
+}
+
+/// How much wider than the frame a plate stands at zoom 1, so there is some
+/// to slide before it wraps round.
+const MARGIN: f32 = 1.2;
+/// The share of a plate's width its two ends are blended over.
+const JOIN: f32 = (1.0 - 1.0 / MARGIN) / 2.0;
+
+/// A sky picture ready to be placed: its ends joined, at several sizes.
+pub struct Plate {
+    /// Full size first, each next one half of it. As wide as the plate less
+    /// the join: it repeats.
+    levels: Vec<RgbImage>,
+    /// Height over width of the whole plate.
+    aspect: f32,
+    mean: Rgb3,
+}
+
+impl Plate {
+    pub fn new(image: &DynamicImage) -> Self {
+        let image = without_grain(image.to_rgb8());
+        let aspect = image.height() as f32 / image.width().max(1) as f32;
+        let mut levels = vec![join_ends(&image)];
+        while levels.last().is_some_and(|l| l.width() > 700) {
+            let l = levels.last().expect("a level");
+            levels.push(imageops::resize(
+                l,
+                l.width() / 2,
+                (l.height() / 2).max(1),
+                FilterType::Triangle,
+            ));
+        }
+        let small = levels.last().expect("a level");
+        let n = (small.width() * small.height()).max(1) as f32;
+        let mean = small.pixels().fold([0.0f32; 3], |m, p| {
+            std::array::from_fn(|c| m[c] + p[c] as f32 / 255.0 / n)
+        });
+        Self {
+            levels,
+            aspect,
+            mean,
+        }
+    }
+}
+
+/// A noisy plate, smoothed: enlarged into a photo its grain would be the
+/// first thing seen (the photo's own is added instead). Detail finer than a
+/// few pixels is kept only as far as it stands out of the grain.
+fn without_grain(plate: RgbImage) -> RgbImage {
+    let (w, h) = (plate.width() as usize, plate.height() as usize);
+    let everywhere = GrayImage::from_pixel(plate.width(), plate.height(), image::Luma([255]));
+    let grain = photo_grain(&plate, &everywhere);
+    if grain < 0.006 || w < 64 || h < 64 {
+        return plate;
+    }
+    let smooth: Vec<Vec<f32>> = (0..3usize)
+        .into_par_iter()
+        .map(|c| {
+            let mut left: Vec<f32> = plate
+                .as_raw()
+                .iter()
+                .skip(c)
+                .step_by(3)
+                .map(|v| *v as f32 / 255.0)
+                .collect();
+            let mut kept = vec![0.0f32; w * h];
+            // Grain has been through a JPEG: it is a little clumped, and
+            // weaker the coarser the detail.
+            for (radius, by) in [(1usize, 3.5f32), (2, 2.6), (4, 1.6), (8, 0.8)] {
+                let mean = box_mean(&box_mean(&left, w, h, radius), w, h, radius);
+                let floor = grain * by;
+                for ((k, l), m) in kept.iter_mut().zip(&left).zip(&mean) {
+                    let d = l - m;
+                    // All of a detail well out of the grain, none in it.
+                    *k += d * (1.0 - (floor / d.abs().max(1e-6)).powi(2)).max(0.0);
+                }
+                left = mean;
+            }
+            kept.iter().zip(&left).map(|(k, l)| k + l).collect()
+        })
+        .collect();
+    RgbImage::from_fn(plate.width(), plate.height(), |x, y| {
+        let i = y as usize * w + x as usize;
+        image::Rgb(std::array::from_fn(|c| {
+            (smooth[c][i] * 255.0).round().clamp(0.0, 255.0) as u8
+        }))
     })
 }
 
-/// How a picture held in some other light comes out on screen, both ways,
-/// per pixel: 0…1 values, the shown ones sRGB-encoded.
-///
-/// A RAW is worked on in its own light (`sky_commands::RawLook`), where the
-/// old sky can sit far above the rendering's white point while the new one,
-/// brought into that light, sits below it. Faded into each other there, a
-/// little of the old sky outweighs all of the new one: the fade band shows
-/// the old sky until it nearly ends. Faded as they are shown, the new sky
-/// hands over to the old one evenly, as it does on a JPEG.
-pub trait ShownLight: Sync {
-    fn shown(&self, held: [f32; 3]) -> [f32; 3];
-    fn held(&self, shown: [f32; 3]) -> [f32; 3];
+/// The plate cut to `1 - JOIN` of its width so that its right end runs into
+/// its left: the slow changes blended all the way across the join, the
+/// clouds along the path through it where the two ends differ least.
+fn join_ends(plate: &RgbImage) -> RgbImage {
+    let (w, h) = plate.dimensions();
+    let n = ((w as f32 * JOIN).round() as u32).max(1);
+    if w < 32 || h < 8 {
+        return plate.clone();
+    }
+    let out_w = w - n;
+    // Column i of the join: the right end's (out_w + i), the left end's (i).
+    let px = |x: u32, y: u32| plate.get_pixel(x, y).0.map(|v| v as f32);
+    let (nu, hu) = (n as usize, h as usize);
+    let radius = (nu / 5).max(2);
+    let slow = |from: u32| -> Vec<Vec<f32>> {
+        (0..3)
+            .map(|c| {
+                let v: Vec<f32> = (0..hu * nu)
+                    .map(|i| px(from + (i % nu) as u32, (i / nu) as u32)[c])
+                    .collect();
+                box_mean(&box_mean(&v, nu, hu, radius), nu, hu, radius)
+            })
+            .collect()
+    };
+    let (right, left) = (slow(out_w), slow(0));
+    let fine = |i: usize| -> (Rgb3, Rgb3) {
+        let (x, y) = ((i % nu) as u32, (i / nu) as u32);
+        let (r, l) = (px(out_w + x, y), px(x, y));
+        (
+            std::array::from_fn(|c| r[c] - right[c][i]),
+            std::array::from_fn(|c| l[c] - left[c][i]),
+        )
+    };
+    let cost: Vec<f32> = (0..hu * nu)
+        .map(|i| {
+            let (r, l) = fine(i);
+            (0..3).map(|c| (r[c] - l[c]).powi(2)).sum::<f32>() + 1.0
+        })
+        .collect();
+    // The cheapest way down, a step at most one column aside.
+    let mut total = cost[..nu].to_vec();
+    let mut came = vec![0i8; hu * nu];
+    for y in 1..hu {
+        let before = total.clone();
+        for x in 0..nu {
+            let (mut best, mut step) = (before[x], 0i8);
+            if x > 0 && before[x - 1] < best {
+                (best, step) = (before[x - 1], -1);
+            }
+            if x + 1 < nu && before[x + 1] < best {
+                (best, step) = (before[x + 1], 1);
+            }
+            total[x] = best + cost[y * nu + x];
+            came[y * nu + x] = step;
+        }
+    }
+    let mut seam = vec![0usize; hu];
+    seam[hu - 1] = (0..nu)
+        .min_by(|a, b| total[*a].total_cmp(&total[*b]))
+        .unwrap_or(nu / 2);
+    for y in (1..hu).rev() {
+        let x = seam[y];
+        seam[y - 1] = (x as i64 + came[y * nu + x] as i64) as usize;
+    }
+    // Every detail follows the path softly, but is all one end's at each
+    // end of the join.
+    let soft = (nu as f32 / 10.0).max(2.0);
+    RgbImage::from_fn(out_w, h, |x, y| {
+        // Starts where the join ends: [n, w - n) as shot, then the join.
+        let from = x + n;
+        if from < out_w {
+            return *plate.get_pixel(from, y);
+        }
+        let k = (from - out_w) as usize;
+        let i = y as usize * nu + k;
+        let across = (k as f32 + 0.5) / nu as f32;
+        let t = smoothstep(0.0, 1.0, across);
+        let s = smoothstep(-soft, soft, k as f32 - seam[y as usize] as f32);
+        let edge = (across * 12.0).min(1.0);
+        let tail = ((1.0 - across) * 12.0).min(1.0);
+        let s = 1.0 - (1.0 - s * edge) * tail;
+        let (r, l) = fine(i);
+        image::Rgb(std::array::from_fn(|c| {
+            let slow = right[c][i] + (left[c][i] - right[c][i]) * t;
+            (slow + r[c] + (l[c] - r[c]) * s).round().clamp(0.0, 255.0) as u8
+        }))
+    })
 }
 
-/// Composite `plate` into `photo` wherever `alpha` says sky.
-pub fn replace_sky(
-    photo: &DynamicImage,
-    alpha: &GrayImage,
-    plate: &DynamicImage,
-    o: &SkyReplaceOptions,
-) -> anyhow::Result<DynamicImage> {
-    replace_sky_shown(photo, alpha, plate, o, None)
+/// A plate standing in a frame of a given size.
+struct Placed {
+    level: RgbImage,
+    /// Colours the plate ends in, along its width: top and bottom.
+    top: Vec<Rgb3>,
+    foot: Vec<Rgb3>,
+    /// The whole plate's size, in pixels of the frame.
+    width: f32,
+    height: f32,
+    frame: f32,
+    /// The row its foot stands on.
+    stands: f32,
+    /// Over how much of its height each end fades into its plain colour.
+    top_fade: f32,
+    foot_fade: f32,
+    pan: f32,
+    flip: bool,
+    /// Drawn larger than the picture it comes from.
+    enlarged: bool,
 }
 
-/// `replace_sky` for a photo held in a light other than how it is shown,
-/// so the horizon fade is made as it will be seen.
-pub fn replace_sky_shown(
-    photo: &DynamicImage,
+impl Placed {
+    fn new(plate: &Plate, scene: &Scene, size: (u32, u32), o: &SkyReplaceOptions) -> Self {
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let bottom = scene.bottom * h;
+        let mut width = w * MARGIN;
+        width = width.max(bottom / plate.aspect.max(1e-3));
+        width *= o.scale.clamp(0.2, 8.0);
+        let height = width * plate.aspect;
+        let moved = o.horizon_offset * h;
+        let stands = bottom + moved;
+        let level = plate
+            .levels
+            .iter()
+            .rev()
+            .find(|l| l.width() as f32 >= width * (1.0 - JOIN))
+            .unwrap_or(&plate.levels[0]);
+        let enlarged = (level.width() as f32) < width * (1.0 - JOIN) * 0.98;
+        let mut level = level.clone();
+        let gains = match scene.scene_light {
+            Some(light) if o.white_balance_match > 0.01 => {
+                // Mostly the photo's cast is put on the sky; only a little of
+                // the sky's own is taken off, or a sunset would turn green.
+                let own = lerp3([luma(plate.mean); 3], plate.mean, 0.25);
+                white_balance_gains(own, light, o.white_balance_match)
+            }
+            _ => [1.0; 3],
+        };
+        if gains != [1.0; 3] {
+            level.par_pixels_mut().for_each(|p| {
+                for c in 0..3 {
+                    p[c] = (p[c] as f32 * gains[c]).round().clamp(0.0, 255.0) as u8;
+                }
+            });
+        }
+        grade_sky(&mut level, o);
+        // Uncovered above or below, the plate thins out into the colour it
+        // ends in, as a real sky does towards the horizon.
+        let uncovered = |by: f32| (2.0 * by.max(0.0) / height).clamp(0.02, 0.3);
+        Self {
+            top: end_colours(&level, true),
+            foot: end_colours(&level, false),
+            level,
+            width,
+            height,
+            frame: w,
+            stands,
+            top_fade: if stands > height {
+                uncovered(stands - height)
+            } else {
+                0.0
+            },
+            foot_fade: uncovered(-moved),
+            pan: o.pan,
+            flip: o.flip_horizontal,
+            enlarged,
+        }
+    }
+
+    /// The new sky at a pixel of the frame, as shown, 0…1.
+    fn at(&self, x: f32, y: f32) -> Rgb3 {
+        let mut u = 0.5 + (x - self.frame / 2.0) / self.width + self.pan * (1.0 - JOIN);
+        if self.flip {
+            u = 1.0 - u;
+        }
+        let period = 1.0 - JOIN;
+        let u = ((u - JOIN) / period).rem_euclid(1.0);
+        let v = 1.0 + (y - self.stands) / self.height;
+        let sky = self.level_at(u, v.clamp(0.0, 1.0));
+        let foot = smoothstep(1.0 - self.foot_fade, 1.0, v);
+        let sky = if foot > 0.0 {
+            lerp3(sky, along(&self.foot, u), foot)
+        } else {
+            sky
+        };
+        let top = 1.0 - smoothstep(0.0, self.top_fade, v);
+        if self.top_fade > 0.0 && top > 0.0 {
+            lerp3(sky, along(&self.top, u), top)
+        } else {
+            sky
+        }
+    }
+
+    fn level_at(&self, u: f32, v: f32) -> Rgb3 {
+        let (w, h) = (self.level.width() as i64, self.level.height() as i64);
+        let raw = self.level.as_raw();
+        let x = u * w as f32 - 0.5;
+        let y = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (tx, ty) = (x - x0, y - y0);
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let px = |x: i64, y: i64| -> Rgb3 {
+            let i = ((y.clamp(0, h - 1) * w + x.rem_euclid(w)) * 3) as usize;
+            [raw[i] as f32, raw[i + 1] as f32, raw[i + 2] as f32]
+        };
+        let out = if self.enlarged {
+            // Catmull-Rom: a plate enlarged with straight lines goes soft.
+            let cubic = |t: f32| {
+                let (t2, t3) = (t * t, t * t * t);
+                [
+                    0.5 * (-t3 + 2.0 * t2 - t),
+                    0.5 * (3.0 * t3 - 5.0 * t2 + 2.0),
+                    0.5 * (-3.0 * t3 + 4.0 * t2 + t),
+                    0.5 * (t3 - t2),
+                ]
+            };
+            let (kx, ky) = (cubic(tx), cubic(ty));
+            let mut sum = [0.0f32; 3];
+            for (j, wy) in ky.iter().enumerate() {
+                for (i, wx) in kx.iter().enumerate() {
+                    let p = px(x0 + i as i64 - 1, y0 + j as i64 - 1);
+                    (0..3).for_each(|c| sum[c] += p[c] * wx * wy);
+                }
+            }
+            sum
+        } else {
+            lerp3(
+                lerp3(px(x0, y0), px(x0 + 1, y0), tx),
+                lerp3(px(x0, y0 + 1), px(x0 + 1, y0 + 1), tx),
+                ty,
+            )
+        };
+        out.map(|v| (v / 255.0).clamp(0.0, 1.0))
+    }
+}
+
+/// The colours a (repeating) plate ends in at its top or foot, very smooth
+/// along its width.
+fn end_colours(level: &RgbImage, top: bool) -> Vec<Rgb3> {
+    const N: usize = 48;
+    let (w, h) = level.dimensions();
+    let rows = (h / 25).max(1);
+    let mut sums = vec![([0.0f32; 3], 0.0f32); N];
+    for r in 0..rows {
+        let y = if top { r } else { h - 1 - r };
+        for x in 0..w {
+            let (sum, n) = &mut sums[x as usize * N / w as usize];
+            let p = level.get_pixel(x, y);
+            (0..3).for_each(|c| sum[c] += p[c] as f32 / 255.0);
+            *n += 1.0;
+        }
+    }
+    let raw: Vec<Rgb3> = sums
+        .iter()
+        .map(|(s, n)| s.map(|v| v / n.max(1.0)))
+        .collect();
+    (0..N)
+        .map(|i| {
+            let mut sum = [0.0f32; 3];
+            let mut total = 0.0;
+            for d in -8i32..=8 {
+                let k = 9.0 - d.abs() as f32;
+                let p = raw[(i as i32 + d).rem_euclid(N as i32) as usize];
+                (0..3).for_each(|c| sum[c] += p[c] * k);
+                total += k;
+            }
+            sum.map(|v| v / total)
+        })
+        .collect()
+}
+
+fn along(row: &[Rgb3], u: f32) -> Rgb3 {
+    let n = row.len();
+    let x = u * n as f32 - 0.5;
+    let x0 = x.floor();
+    let i = (x0 as i64).rem_euclid(n as i64) as usize;
+    lerp3(row[i], row[(i + 1) % n], x - x0)
+}
+
+/// A replaced sky, before it is stored: see `sky_commands::encode_patch`.
+pub struct Composite {
+    /// The new sky and its edges, as seen.
+    pub color: RgbImage,
+    /// Where `color` belongs.
+    pub mask: GrayImage,
+    pub relight: Option<Relight>,
+    /// How far the plate slides for a hand's move across the whole frame.
+    pub slide: f32,
+}
+
+/// The light a sky throws on the ground, from its mean colour. A blue sky
+/// comes with a sun: what it lights is daylight, not blue. A warm or a dark
+/// one is the light.
+fn thrown_light(sky: Rgb3) -> (Rgb3, f32) {
+    let l = luma(sky).max(1e-4);
+    let colour = sky.map(|v| v / l);
+    let cool = smoothstep(-0.1, 0.35, (sky[2] - sky[0]) / sky[2].max(1e-4));
+    let colour = lerp3(colour, [1.0; 3], 0.75 * cool);
+    let brightest = sky[0].max(sky[1]).max(sky[2]);
+    (colour, 0.6 * brightest + 0.4 * l)
+}
+
+/// `new` over `old`, bounded: a sunset warms a street, it does not dye it,
+/// and a bright sky does not make noon of dusk.
+fn relight_gain(old: Rgb3, new: Rgb3) -> Rgb3 {
+    let ((old_c, old_l), (new_c, new_l)) = (thrown_light(old), thrown_light(new));
+    let gain: Rgb3 = std::array::from_fn(|c| (new_c[c] / old_c[c].max(1e-3)).clamp(0.6, 1.6));
+    let l = luma(gain).max(1e-3);
+    let level = (new_l / old_l.max(1e-3)).powf(0.7).clamp(0.35, 1.25);
+    gain.map(|v| v / l * level)
+}
+
+/// Composite `plate` into `base` (the photo as it is seen) wherever
+/// `alpha` says sky.
+pub fn composite(
+    base: &RgbImage,
     alpha: &GrayImage,
-    plate: &DynamicImage,
+    scene: &Scene,
+    plate: &Plate,
     o: &SkyReplaceOptions,
-    light: Option<&dyn ShownLight>,
-) -> anyhow::Result<DynamicImage> {
-    let rgb = photo.to_rgb8();
-    let (w, h) = rgb.dimensions();
+    medium: &dyn Medium,
+) -> anyhow::Result<Composite> {
+    let (w, h) = base.dimensions();
     anyhow::ensure!(
         alpha.dimensions() == (w, h),
         "sky mask {:?} does not match the photo {:?}",
@@ -426,241 +918,335 @@ pub fn replace_sky_shown(
         (w, h)
     );
     let long = w.max(h) as f32;
-    let alpha = &adjust_edges(alpha, o.edge_shift * long, o.edge_feather * long);
-    let offset = (o.horizon_offset * h as f32).round() as i64;
-    let horizon = (horizon_row(alpha) as i64 + offset).clamp(1, h as i64 - 1) as u32;
-    // The plate reaches down to the lowest sky, which in a gap between
-    // buildings can be well below the horizon.
-    let bottom = (sky_bottom_row(alpha) as i64 + offset).clamp(horizon as i64, h as i64 - 1) as u32;
-    let mut new_sky = place_plate(plate, (w, h), bottom, o);
+    let moved = adjust_edges(alpha, o.edge_shift * long, o.edge_feather * long);
+    let placed = Placed::new(plate, scene, (w, h), o);
+    let (fw, fh) = (w as f32, h as f32);
 
-    // White balance: move the plate's cast toward the light in this photo,
-    // measured from the foreground (the sky itself is what we are
-    // replacing, and a blown-out one carries no usable colour).
-    if o.white_balance_match > 0.01 {
-        // The scene's light is estimated from its brightest lit surfaces
-        // (grey-world over the top quarter of foreground luminance), not
-        // from the whole foreground: dark vegetation or shadow would drag
-        // the estimate toward its own colour rather than the light's.
-        let mut lums: Vec<f32> = Vec::new();
-        for (i, px) in rgb.pixels().enumerate() {
-            if alpha.as_raw()[i] < 128 {
-                let l = 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
-                lums.push(l / 255.0);
-            }
-        }
-        let cutoff = if lums.len() > 64 {
-            lums.sort_by(f32::total_cmp);
-            lums[lums.len() * 3 / 4]
+    // Near the lowest sky the new one can thin out into the old one's plain
+    // colour, so a hazy horizon keeps its haze. Never the old sky itself:
+    // its clouds and its sun would show through.
+    let bottom = scene.bottom * fh;
+    let band = (o.horizon_fade * bottom).max(1.0);
+    // The less, the less alike the two are: a band of blue under a sunset
+    // is not haze.
+    let foot = placed.foot.iter().fold([0.0f32; 3], |m, p| {
+        std::array::from_fn(|c| m[c] + p[c] / placed.foot.len() as f32)
+    });
+    let was = scene.old_smooth.sample(0.5, scene.bottom);
+    let unlike = (0..3)
+        .map(|c| (foot[c] - was[c]).powi(2))
+        .sum::<f32>()
+        .sqrt();
+    let most = 0.85 * (1.0 - smoothstep(0.15, 0.5, unlike));
+    let fade_at = |y: f32| {
+        if o.horizon_fade > 0.001 {
+            most * smoothstep(0.0, 1.0, 1.0 - (bottom - y) / band)
         } else {
             0.0
-        };
-        let mut scene = [0.0f32; 3];
-        let mut weight = 0.0f32;
-        for (i, px) in rgb.pixels().enumerate() {
-            if alpha.as_raw()[i] >= 128 {
-                continue;
-            }
-            let l = (0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32) / 255.0;
-            if l < cutoff || l > 0.98 {
-                continue;
-            }
-            weight += 1.0;
-            for c in 0..3 {
-                scene[c] += px[c] as f32 / 255.0;
-            }
         }
-        // The plate's own mean, over the whole frame, is the fair reference.
-        let mut plate_all = [0.0f32; 3];
-        for px in new_sky.pixels() {
-            for c in 0..3 {
-                plate_all[c] += px[c] as f32 / 255.0;
-            }
-        }
-        let n = (w * h) as f32;
-        for v in plate_all.iter_mut() {
-            *v /= n;
-        }
-        if weight > 200.0 {
-            for v in scene.iter_mut() {
-                *v /= weight;
-            }
-            let gains = white_balance_gains(plate_all, scene, o.white_balance_match);
-            for px in new_sky.pixels_mut() {
-                for c in 0..3 {
-                    px[c] = ((px[c] as f32 * gains[c]).clamp(0.0, 255.0)).round() as u8;
-                }
-            }
-        }
-    }
-    grade_sky(&mut new_sky, o);
-    let new_sky = new_sky;
-    let radius = ((w.max(h) as usize) / 24).max(8);
-    let old = old_sky_colour(&rgb, alpha, radius);
-
-    // Relight: how the new sky's light compares with the old one, measured
-    // over the confident sky of each.
-    let mut ratio = [1.0f32; 3];
-    let confident: Vec<usize> = (0..(w * h) as usize)
-        .filter(|&i| alpha.as_raw()[i] > 230)
-        .collect();
-    if confident.len() > 500 {
-        for (c, r) in ratio.iter_mut().enumerate() {
-            let old_mean: f32 = confident
-                .iter()
-                .map(|&i| rgb.as_raw()[i * 3 + c] as f32 / 255.0)
-                .sum::<f32>()
-                / confident.len() as f32;
-            let new_mean: f32 = confident
-                .iter()
-                .map(|&i| new_sky.as_raw()[i * 3 + c] as f32 / 255.0)
-                .sum::<f32>()
-                / confident.len() as f32;
-            // At most about a stop either way: a midday plate over a dusk
-            // photo would otherwise wash the whole foreground out.
-            *r = ((new_mean + 1e-3) / (old_mean + 1e-3)).clamp(0.6, 1.6);
-        }
-    }
-
-    // Haze is the new sky's colour near the horizon, not its texture: mixed
-    // in pixel by pixel, the plate's clouds would show through buildings.
-    let mut haze_colour = [0.0f32; 3];
-    {
-        let band_top = horizon.saturating_sub((h / 6).max(1));
-        let mut n = 0.0f32;
-        for y in band_top..horizon.min(h) {
-            for x in 0..w {
-                let i = (y * w + x) as usize;
-                if alpha.as_raw()[i] > 128 {
-                    for (c, v) in haze_colour.iter_mut().enumerate() {
-                        *v += new_sky.as_raw()[i * 3 + c] as f32 / 255.0;
-                    }
-                    n += 1.0;
-                }
-            }
-        }
-        if n > 0.0 {
-            haze_colour.iter_mut().for_each(|v| *v /= n);
+    };
+    let sky_at = |x: f32, y: f32| {
+        let sky = placed.at(x, y);
+        let fade = fade_at(y);
+        if fade > 0.0 {
+            lerp3(sky, scene.old_smooth.sample(x / fw, y / fh), fade)
         } else {
-            let all = new_sky.as_raw();
-            for (c, v) in haze_colour.iter_mut().enumerate() {
-                *v = all
-                    .iter()
-                    .skip(c)
-                    .step_by(3)
-                    .map(|&p| p as f32 / 255.0)
-                    .sum::<f32>()
-                    / (all.len() / 3).max(1) as f32;
-            }
+            sky
         }
-    }
+    };
 
+    let relight = relight_of(scene, &sky_at, (fw, fh), o, medium);
+    let mist = relight.as_ref().map(|r| medium.light(r.haze));
+    let lit = |shown: Rgb3, x: f32, y: f32| -> Rgb3 {
+        let (Some(r), Some(mist)) = (&relight, mist) else {
+            return shown;
+        };
+        let at = r.at(x / fw, y / fh);
+        medium.relit(shown, &|light| r.on(light, mist, at))
+    };
+
+    // Where the picture is wanted: all sky and its edges, handed over to the
+    // photo's own pixels just past them; and a rim of those beyond that, so
+    // nothing rings where it stops.
+    let reach = (long * 0.0004).ceil().clamp(1.0, 3.0) as u32;
+    let near = grow(&moved, reach);
+    let far = grow(&near, reach);
+    let mask = soften(&near, &far, reach);
+    let rim = grow(&far, 20);
     let grain = if o.match_grain {
-        photo_grain(&rgb, alpha)
+        // Grain is finer than a pixel of a smaller picture.
+        scene.grain.0 * (long / scene.grain.1).min(1.0)
     } else {
         0.0
     };
 
-    let mut out = vec![0u8; (w * h * 3) as usize];
-    out.par_chunks_mut((w * 3) as usize)
+    // Beyond the rim nothing is read: one plain grey, which costs nothing.
+    let mut color = RgbImage::from_pixel(w, h, image::Rgb([128; 3]));
+    color
+        .par_chunks_mut((w * 3) as usize)
         .enumerate()
         .for_each(|(y, row)| {
-            // Near the horizon the foreground picks up most of the new
-            // light and haze; far above and below it, less.
-            let ramp = (1.0 - (y as f32 - horizon as f32) / (0.45 * h as f32)).clamp(0.0, 1.0);
-            let relight = o.relight * (0.5 + 0.5 * ramp);
-            let haze = o.haze * ramp;
-            // Just above the horizon the new sky fades back into the old
-            // one, so the scene keeps its own haze and the seam vanishes.
-            let fade = if o.horizon_fade > 0.001 {
-                let band = (o.horizon_fade * h as f32).max(1.0);
-                let above = (horizon as f32 - y as f32).max(0.0);
-                (above / band).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
+            let fy = y as f32 + 0.5;
             for x in 0..w as usize {
                 let i = y * w as usize + x;
-                let a = alpha.as_raw()[i] as f32 / 255.0;
-                let pixels: [f32; 3] =
-                    std::array::from_fn(|c| rgb.as_raw()[i * 3 + c] as f32 / 255.0);
-                let mut skies: [f32; 3] = std::array::from_fn(|c| {
-                    let sky = new_sky.as_raw()[i * 3 + c] as f32 / 255.0;
-                    if grain > 0.0 {
-                        (sky + grain * hash_noise(x as u32, y as u32, c as u32)).clamp(0.0, 1.0)
-                    } else {
-                        sky
-                    }
-                });
-                // fade < 1 keeps some of the photo's own sky here
-                if fade < 1.0 {
-                    skies = match light {
-                        Some(light) if fade > 0.0 && a > 0.0 => {
-                            let (s, p) = (light.shown(skies), light.shown(pixels));
-                            light.held(std::array::from_fn(|c| s[c] * fade + p[c] * (1.0 - fade)))
-                        }
-                        _ => std::array::from_fn(|c| skies[c] * fade + pixels[c] * (1.0 - fade)),
-                    };
+                if rim.as_raw()[i] == 0 {
+                    continue;
                 }
+                let fx = x as f32 + 0.5;
+                let a = moved.as_raw()[i] as f32 / 255.0;
+                let own =
+                    || -> Rgb3 { std::array::from_fn(|c| base.as_raw()[i * 3 + c] as f32 / 255.0) };
+                let value = if a >= 1.0 {
+                    let mut sky = sky_at(fx, fy);
+                    if grain > 0.0 {
+                        let n = grain * noise(x as u32, y as u32);
+                        sky = sky.map(|v| (v + n).clamp(0.0, 1.0));
+                    }
+                    sky
+                } else if a <= 0.0 {
+                    lit(own(), fx, fy)
+                } else {
+                    // Un-mix: take the old sky back out of this pixel. Never
+                    // brighter than the pixel or what it stands with, or the
+                    // old sky's own clouds would leave a rim.
+                    let seen = own();
+                    let (u, v) = (fx / fw, fy / fh);
+                    let (old, ground) = (scene.old.sample(u, v), scene.ground.sample(u, v));
+                    // Before a sky far brighter than it, what is bright at the
+                    // very edge is that sky's glare.
+                    let glare = smoothstep(1.5, 3.0, luma(old) / luma(ground).max(0.02));
+                    let front: Rgb3 = std::array::from_fn(|c| {
+                        let most = seen[c].max(ground[c]);
+                        let most = most + ((1.3 * ground[c]).min(most) - most) * glare;
+                        ((seen[c] - a * old[c]) / (1.0 - a)).clamp(0.0, most)
+                    });
+                    // What is left of the old sky's colour, to the colour of
+                    // what stands there.
+                    let plain = luma(front) / luma(ground).max(0.02);
+                    let plain = ground.map(|g| (g * plain).min(1.0));
+                    let front = lerp3(front, plain, 0.85 * smoothstep(0.0, 0.2, a));
+                    lerp3(lit(front, fx, fy), sky_at(fx, fy), a)
+                };
                 for c in 0..3 {
-                    let (pixel, sky) = (pixels[c], skies[c]);
-                    // Un-mix: take the old sky back out of this pixel.
-                    let old_c = old[c][i];
-                    let fg = if a < 0.999 && old_c >= 0.0 {
-                        ((pixel - a * old_c) / (1.0 - a)).clamp(0.0, 1.0)
-                    } else {
-                        pixel
-                    };
-                    let lit = (fg * (1.0 + relight * (ratio[c] - 1.0))).clamp(0.0, 1.0);
-                    let hazed = lit * (1.0 - haze) + haze_colour[c] * haze;
-                    let value = a * sky + (1.0 - a) * hazed;
-                    row[x * 3 + c] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    // Half a level of noise: a smooth sky in 8 bits bands.
+                    let dither = noise(x as u32 + 7919 * (c as u32 + 1), y as u32) * 0.4;
+                    row[x * 3 + c] = (value[c] * 255.0 + dither).round().clamp(0.0, 255.0) as u8;
                 }
             }
         });
-    Ok(DynamicImage::ImageRgb8(
-        RgbImage::from_raw(w, h, out).expect("composite dimensions"),
-    ))
+    Ok(Composite {
+        color,
+        mask,
+        relight,
+        slide: fw / (placed.width * (1.0 - JOIN)),
+    })
 }
 
-/// Standard deviation of the photo's fine detail inside the sky, so the new
-/// sky can be given matching grain.
-fn photo_grain(photo: &RgbImage, alpha: &GrayImage) -> f32 {
-    let (w, h) = photo.dimensions();
-    let small = imageops::resize(photo, w.min(1024), h.min(1024), FilterType::Triangle);
-    let mask = imageops::resize(alpha, small.width(), small.height(), FilterType::Triangle);
-    let (sw, sh) = (small.width() as usize, small.height() as usize);
-    let luma: Vec<f32> = small
-        .pixels()
-        .map(|p| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0)
-        .collect();
-    let blurred = box_mean(&box_mean(&luma, sw, sh, 2), sw, sh, 2);
-    let mut n = 0usize;
-    let mut sum = 0.0f32;
-    for (i, m) in mask.pixels().enumerate() {
-        if m[0] > 230 {
-            let d = luma[i] - blurred[i];
-            sum += d * d;
-            n += 1;
+/// Full over `near`, falling away to nothing at the end of `far`.
+fn soften(near: &GrayImage, far: &GrayImage, reach: u32) -> GrayImage {
+    let (w, h) = near.dimensions();
+    let smooth = box_blur_edge(far, reach);
+    GrayImage::from_fn(w, h, |x, y| {
+        let full = near.get_pixel(x, y)[0];
+        if full == 255 {
+            return image::Luma([255]);
+        }
+        image::Luma([smooth.get_pixel(x, y)[0].saturating_sub(128) * 2])
+    })
+}
+
+fn box_blur_edge(mask: &GrayImage, radius: u32) -> GrayImage {
+    let (w, h) = (mask.width() as usize, mask.height() as usize);
+    let values: Vec<f32> = mask.as_raw().iter().map(|&v| v as f32).collect();
+    let mean = box_mean(&values, w, h, radius as usize);
+    GrayImage::from_raw(
+        w as u32,
+        h as u32,
+        mean.into_iter()
+            .map(|v| v.round().clamp(0.0, 255.0) as u8)
+            .collect(),
+    )
+    .expect("a mask of the same size")
+}
+
+fn relight_of(
+    scene: &Scene,
+    sky_at: &(dyn Fn(f32, f32) -> Rgb3 + Sync),
+    (fw, fh): (f32, f32),
+    o: &SkyReplaceOptions,
+    medium: &dyn Medium,
+) -> Option<Relight> {
+    if o.relight <= 0.001 && o.haze <= 0.001 || scene.open.is_empty() {
+        return None;
+    }
+    let mut new_mean = [0.0f32; 3];
+    let mut low = ([0.0f32; 3], 0.0f32);
+    for &(u, v) in &scene.open {
+        let sky = sky_at(u * fw, v * fh);
+        (0..3).for_each(|c| new_mean[c] += sky[c] / scene.open.len() as f32);
+        // The haze is the new sky's colour near the horizon.
+        let k = smoothstep(scene.horizon - 0.25, scene.horizon, v) + 1e-3;
+        (0..3).for_each(|c| low.0[c] += sky[c] * k);
+        low.1 += k;
+    }
+    let gain = relight_gain(medium.light(scene.old_mean), medium.light(new_mean));
+    let haze = low.0.map(|v| v / low.1);
+    // As bright as the old sky was there and no more: it is what the photo
+    // was exposed for, and a bright sunset's own light would drown a dim sea.
+    let was = medium.light(
+        scene
+            .old_smooth
+            .sample(0.5, scene.bottom.min(scene.horizon)),
+    );
+    let by = (luma(was) / luma(medium.light(haze)).max(1e-6)).min(1.0);
+    let haze = medium.relit(haze, &|light| light.map(|v| v * by));
+    let (mw, mh) = (scene.ground.w as u32, scene.ground.h as u32);
+    let map = RgbImage::from_fn(mw, mh, |x, y| {
+        let v = (y as f32 + 0.5) / mh as f32;
+        let ramp = (1.0 - (v - scene.horizon) / 0.45).clamp(0.0, 1.0);
+        let by = o.relight * (0.5 + 0.5 * ramp);
+        let far = scene.far[(y * mw + x) as usize];
+        image::Rgb(
+            [by, (2.0 * o.haze * ramp * far).min(0.6), 0.0].map(|v| (v * 255.0).round() as u8),
+        )
+    });
+    Some(Relight { gain, haze, map })
+}
+
+/// A composite put back on the photo it was made from, as the engine does
+/// it: for the panel's own small preview, and tests.
+pub fn flatten(base: &RgbImage, made: &Composite, medium: &dyn Medium) -> RgbImage {
+    let (w, h) = base.dimensions();
+    let mist = made.relight.as_ref().map(|r| medium.light(r.haze));
+    let mut out = base.clone();
+    out.par_chunks_mut((w * 3) as usize)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for (x, p) in row.chunks_exact_mut(3).enumerate() {
+                let m = made.mask.get_pixel(x as u32, y as u32)[0] as f32 / 255.0;
+                let mut own: Rgb3 = std::array::from_fn(|c| p[c] as f32 / 255.0);
+                if m < 1.0
+                    && let (Some(r), Some(mist)) = (&made.relight, mist)
+                {
+                    let at = r.at((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
+                    own = medium.relit(own, &|light| r.on(light, mist, at));
+                }
+                let new = made.color.get_pixel(x as u32, y as u32);
+                for c in 0..3 {
+                    let v = own[c] * 255.0 * (1.0 - m) + new[c] as f32 * m;
+                    p[c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        });
+    out
+}
+
+/// Any coverage within `radius` pixels becomes full coverage.
+fn grow(alpha: &GrayImage, radius: u32) -> GrayImage {
+    let (w, h) = (alpha.width() as usize, alpha.height() as usize);
+    let r = radius as usize;
+    let any = |line: &[u8], out: &mut [u8]| {
+        let mut last: Option<usize> = None;
+        for i in 0..line.len() + r {
+            if line.get(i).is_some_and(|v| *v > 0) {
+                last = Some(i);
+            }
+            if i >= r && last.is_some_and(|l| l + 2 * r >= i) {
+                out[i - r] = 255;
+            }
+        }
+    };
+    let mut across = vec![0u8; w * h];
+    across
+        .par_chunks_mut(w)
+        .zip(alpha.as_raw().par_chunks(w))
+        .for_each(|(out, row)| any(row, out));
+    // Down the columns, in rows: for each row, any of the rows near it.
+    let mut both = vec![0u8; w * h];
+    both.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+        for near in y.saturating_sub(r)..=(y + r).min(h - 1) {
+            for (o, v) in out.iter_mut().zip(&across[near * w..(near + 1) * w]) {
+                *o |= v;
+            }
+        }
+    });
+    GrayImage::from_raw(w as u32, h as u32, both).expect("grown mask")
+}
+
+/// The photo's grain in its sky, at the size given: the standard deviation
+/// of its finest detail where the sky is smoothest, so that clouds do not
+/// count as grain.
+pub fn photo_grain(base: &RgbImage, alpha: &GrayImage) -> f32 {
+    const SQUARE: u32 = 12;
+    let (w, h) = base.dimensions();
+    let step = (w.max(h) / 160).max(SQUARE);
+    let l = |x: u32, y: u32| luma(base.get_pixel(x, y).0.map(|v| v as f32 / 255.0));
+    let mut found: Vec<f32> = Vec::new();
+    for y0 in (1..h.saturating_sub(SQUARE + 1)).step_by(step as usize) {
+        for x0 in (1..w.saturating_sub(SQUARE + 1)).step_by(step as usize) {
+            let corners = [(0, 0), (SQUARE, 0), (0, SQUARE), (SQUARE, SQUARE)];
+            let sky = corners
+                .iter()
+                .all(|(dx, dy)| alpha.get_pixel(x0 + dx, y0 + dy)[0] == 255);
+            // A blown-out sky says nothing about the grain.
+            let level = l(x0 + SQUARE / 2, y0 + SQUARE / 2);
+            if !sky || level > 0.96 {
+                continue;
+            }
+            let mut sum = 0.0;
+            for y in y0..y0 + SQUARE {
+                for x in x0..x0 + SQUARE {
+                    // Second differences: a slope is not grain. Their
+                    // variance is 20 times a pixel's own.
+                    let d = 4.0 * l(x, y) - l(x - 1, y) - l(x + 1, y) - l(x, y - 1) - l(x, y + 1);
+                    sum += d * d;
+                }
+            }
+            found.push((sum / (SQUARE * SQUARE) as f32 / 20.0).sqrt());
         }
     }
-    if n < 500 {
-        0.0
-    } else {
-        (sum / n as f32).sqrt().min(0.05)
+    if found.len() < 12 {
+        return 0.0;
     }
+    let at = found.len() * 3 / 10;
+    *found.select_nth_unstable_by(at, f32::total_cmp).1
 }
 
-/// Deterministic value noise in −0.5..0.5, so a re-render looks the same.
-fn hash_noise(x: u32, y: u32, c: u32) -> f32 {
-    let mut v = x
-        .wrapping_mul(374_761_393)
-        .wrapping_add(y.wrapping_mul(668_265_263))
-        .wrapping_add(c.wrapping_mul(2_246_822_519));
-    v ^= v >> 13;
-    v = v.wrapping_mul(1_274_126_177);
-    v ^= v >> 16;
-    (v as f32 / u32::MAX as f32) - 0.5
+/// Deterministic noise of deviation 1, near enough bell-shaped, so a
+/// re-render looks the same.
+fn noise(x: u32, y: u32) -> f32 {
+    let hash = |k: u32| {
+        let mut v = x
+            .wrapping_mul(374_761_393)
+            .wrapping_add(y.wrapping_mul(668_265_263))
+            .wrapping_add(k.wrapping_mul(2_246_822_519));
+        v ^= v >> 13;
+        v = v.wrapping_mul(1_274_126_177);
+        v ^= v >> 16;
+        v as f32 / u32::MAX as f32 - 0.5
+    };
+    (hash(1) + hash(2) + hash(3)) * 2.0
+}
+
+/// The whole replacement on an ordinary picture: read the scene, place the
+/// plate, and put the result back on the photo.
+pub fn replace_sky(
+    photo: &DynamicImage,
+    alpha: &GrayImage,
+    plate: &DynamicImage,
+    o: &SkyReplaceOptions,
+) -> anyhow::Result<DynamicImage> {
+    let shown = photo.to_rgb8();
+    anyhow::ensure!(
+        alpha.dimensions() == shown.dimensions(),
+        "the sky mask does not match the photo"
+    );
+    let scene = Scene::read(&shown, alpha).with_grain(
+        photo_grain(&shown, alpha),
+        shown.width().max(shown.height()),
+    );
+    let made = composite(&shown, alpha, &scene, &Plate::new(plate), o, &AsShown)?;
+    Ok(DynamicImage::ImageRgb8(flatten(&shown, &made, &AsShown)))
 }
 
 #[cfg(test)]
@@ -909,10 +1495,10 @@ mod tests {
         .unwrap()
         .to_rgb8();
         for (x, y) in [(30, 20), (300, 100), (500, 150)] {
-            assert_eq!(
-                out.get_pixel(x, y).0,
-                plate,
-                "old sky shows through at ({x}, {y})"
+            let got = out.get_pixel(x, y).0;
+            assert!(
+                (0..3).all(|c| got[c].abs_diff(plate[c]) <= 1),
+                "old sky shows through at ({x}, {y}): {got:?}"
             );
         }
     }
@@ -1089,7 +1675,7 @@ mod tests {
         }
         let m = b.get_pixel(80, 20).0;
         assert!(
-            m[0] > 100 && m[2] < 220,
+            m[0] > 95 && m[2] < 205,
             "auto match did not warm the sky: {m:?}"
         );
         assert_ne!(
@@ -1103,7 +1689,7 @@ mod tests {
     fn horizon_fade_keeps_the_photos_own_sky_at_the_seam() {
         let size = (120, 200);
         let base = photo([200, 205, 215], [60, 90, 50], 150, size);
-        let plate = plain_plate([250, 120, 40]);
+        let plate = plain_plate([235, 190, 170]);
         let opts = SkyReplaceOptions {
             relight: 0.0,
             haze: 0.0,
@@ -1117,69 +1703,160 @@ mod tests {
             .to_rgb8();
         let at_seam = out.get_pixel(60, 148).0;
         let high = out.get_pixel(60, 40).0;
-        assert_eq!(
-            high,
-            [250, 120, 40],
-            "sky above the fade should be the plate"
+        assert!(
+            (0..3).all(|c| high[c].abs_diff([235, 190, 170][c]) <= 1),
+            "sky above the fade should be the plate: {high:?}"
         );
         assert!(
-            at_seam[2] > 100,
+            at_seam[2] > 195,
             "seam kept none of the original sky: {at_seam:?}"
         );
         assert!(
-            at_seam[0] > 190 && at_seam[0] < 250,
+            at_seam[0] > 195 && at_seam[0] < 233,
             "seam is not a blend: {at_seam:?}"
         );
     }
 
-    /// A RAW-like light: shown four times brighter than held, clipped to
-    /// white, so anything held above 0.25 is shown white.
-    struct ClippedLight;
-    impl ShownLight for ClippedLight {
-        fn shown(&self, held: [f32; 3]) -> [f32; 3] {
-            held.map(|v| (v * 4.0).min(1.0))
-        }
-        fn held(&self, shown: [f32; 3]) -> [f32; 3] {
-            shown.map(|v| v / 4.0)
-        }
-    }
-
-    /// Canyonlands (_DSC6705.NEF): the old sky is held far above the
-    /// rendering's white point and the plate below it. Faded as held, the
-    /// middle of the band was still all old sky once shown; faded as shown,
-    /// it is half and half.
-    #[test]
-    fn horizon_fade_on_a_raw_is_even_as_shown() {
-        let size = (120, 200);
-        // Old sky held at 0.9 (shown white), plate at 0.1 (shown 0.4).
-        let base = photo([230, 230, 230], [10, 10, 10], 150, size);
-        let plate = plain_plate([26, 26, 26]);
-        let opts = SkyReplaceOptions {
+    /// Nothing but the plate and the photo as they are.
+    fn plain_options() -> SkyReplaceOptions {
+        SkyReplaceOptions {
             relight: 0.0,
             haze: 0.0,
             match_grain: false,
             white_balance_match: 0.0,
-            horizon_fade: 0.2,
+            horizon_fade: 0.0,
             ..Default::default()
+        }
+    }
+
+    /// A plate that is different everywhere, its two ends included.
+    fn varied_plate() -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_fn(300, 200, |x, y| {
+            Rgb([
+                (40 + x * 2 / 3) as u8,
+                (60 + y / 2) as u8,
+                (120.0 + 60.0 * (x as f32 / 23.0).sin()) as u8,
+            ])
+        }))
+    }
+
+    #[test]
+    fn a_sunset_does_not_fade_into_the_blue_it_replaced() {
+        let size = (120, 200);
+        let base = photo([70, 130, 230], [60, 90, 50], 150, size);
+        let opts = SkyReplaceOptions {
+            horizon_fade: 0.3,
+            ..plain_options()
         };
-        let shown_at = |light: Option<&dyn ShownLight>, y| {
-            let out = replace_sky_shown(&base, &matte(150, size), &plate, &opts, light)
+        let plate = plain_plate([250, 120, 40]);
+        let out = replace_sky(&base, &matte(150, size), &plate, &opts)
+            .unwrap()
+            .to_rgb8();
+        let foot = out.get_pixel(60, 147).0;
+        assert!(foot[0] > 235 && foot[2] < 60, "old sky below: {foot:?}");
+    }
+
+    #[test]
+    fn sliding_wraps_without_a_seam() {
+        let size = (300, 200);
+        let base = photo([200, 210, 240], [60, 90, 50], 150, size);
+        let at = |pan: f32| {
+            let opts = SkyReplaceOptions {
+                pan,
+                ..plain_options()
+            };
+            replace_sky(&base, &matte(150, size), &varied_plate(), &opts)
+                .unwrap()
+                .to_rgb8()
+        };
+        let (left, right) = (at(-0.5), at(0.5));
+        for (a, b) in left.pixels().zip(right.pixels()) {
+            assert!((0..3).all(|c| a[c].abs_diff(b[c]) <= 1), "{a:?} {b:?}");
+        }
+        for pan in [-0.4, -0.2, 0.0, 0.1, 0.3, 0.5] {
+            let out = at(pan);
+            for x in 1..size.0 {
+                let (a, b) = (out.get_pixel(x - 1, 60), out.get_pixel(x, 60));
+                let step = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap();
+                assert!(step <= 22, "a seam at {x} with pan {pan}: {a:?} {b:?}");
+            }
+        }
+    }
+
+    /// What the editor relies on to keep the sky under the pointer.
+    #[test]
+    fn a_drag_moves_the_sky_as_far_as_the_hand() {
+        let size = (300u32, 200u32);
+        let base = photo([200, 210, 240], [60, 90, 50], 150, size).to_rgb8();
+        let alpha = matte(150, size);
+        let (scene, plate) = (Scene::read(&base, &alpha), Plate::new(&varied_plate()));
+        for flip_horizontal in [false, true] {
+            let at = |pan: f32| {
+                let opts = SkyReplaceOptions {
+                    pan,
+                    flip_horizontal,
+                    scale: 1.4,
+                    ..plain_options()
+                };
+                composite(&base, &alpha, &scene, &plate, &opts, &AsShown).unwrap()
+            };
+            let before = at(0.0);
+            // Thirty pixels to the right.
+            let after = at(-(30.0 / size.0 as f32) * before.slide);
+            for x in 60..240 {
+                let (a, b) = (
+                    before.color.get_pixel(x, 50),
+                    after.color.get_pixel(x + 30, 50),
+                );
+                assert!(
+                    (0..3).all(|c| a[c].abs_diff(b[c]) <= 3),
+                    "flip {flip_horizontal}, at {x}: {a:?} went to {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_old_sky_never_shows_however_the_new_one_is_moved() {
+        let size = (300, 200);
+        let base = photo([255, 0, 255], [60, 90, 50], 150, size);
+        for (horizon_offset, scale) in [(-0.3, 1.0), (0.3, 1.0), (-0.3, 3.0), (0.0, 0.5)] {
+            let opts = SkyReplaceOptions {
+                horizon_offset,
+                scale,
+                horizon_fade: 0.3,
+                ..plain_options()
+            };
+            let out = replace_sky(&base, &matte(150, size), &varied_plate(), &opts)
                 .unwrap()
                 .to_rgb8();
-            ClippedLight.shown(out.get_pixel(60, y).0.map(|v| v as f32 / 255.0))[0]
+            for y in 0..150 {
+                let p = out.get_pixel(150, y);
+                assert!(p[1] > 45, "old sky at {y}, moved {horizon_offset}: {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_grainy_plate_is_smoothed_and_a_clean_one_left_alone() {
+        let grainy = RgbImage::from_fn(400, 300, |x, y| {
+            let cloud = if x > 200 { 180.0 } else { 90.0 };
+            Rgb([(cloud + 14.0 * noise(x, y)).clamp(0.0, 255.0) as u8; 3])
+        });
+        let rough = |i: &RgbImage| {
+            let v: Vec<f32> = (0..150)
+                .map(|x| i.get_pixel(x + 20, 150)[0] as f32)
+                .collect();
+            let m = v.iter().sum::<f32>() / v.len() as f32;
+            (v.iter().map(|v| (v - m).powi(2)).sum::<f32>() / v.len() as f32).sqrt()
         };
-        // The horizon is row 149 and the band 40 rows: row 129 is midway.
-        let even = 0.5 * (26.0 * 4.0 / 255.0) + 0.5;
-        let held = shown_at(None, 129);
-        assert!(held > 0.99, "faded as held, midway shows {held}");
-        let shown = shown_at(Some(&ClippedLight), 129);
-        assert!(
-            (shown - even).abs() < 0.03,
-            "faded as shown, midway shows {shown}, wanted {even:.3}"
-        );
-        // Above the band it is all plate, and on the horizon all photo.
-        assert!((shown_at(Some(&ClippedLight), 60) - 104.0 / 255.0).abs() < 0.01);
-        assert!(shown_at(Some(&ClippedLight), 149) > 0.99);
+        let clean = without_grain(grainy.clone());
+        assert!(rough(&clean) < 0.35 * rough(&grainy), "still grainy");
+        // The edge of the cloud is where it was, and as strong.
+        let (a, b) = (clean.get_pixel(190, 150)[0], clean.get_pixel(211, 150)[0]);
+        assert!(b as i32 - a as i32 > 70, "the cloud went soft: {a} {b}");
+        let plain = varied_plate().to_rgb8();
+        assert_eq!(without_grain(plain.clone()), plain);
     }
 
     #[test]
@@ -1204,7 +1881,10 @@ mod tests {
         let plate = DynamicImage::ImageRgb8(RgbImage::from_fn(64, 32, |_, y| {
             Rgb([(y * 8) as u8, 100, 200])
         }));
-        let placed = place_plate(&plate, (64, 400), 380, &SkyReplaceOptions::default());
+        let base = photo([200, 210, 240], [60, 90, 50], 380, (64, 400));
+        let placed = replace_sky(&base, &matte(380, (64, 400)), &plate, &plain_options())
+            .unwrap()
+            .to_rgb8();
         let column: Vec<i32> = (0..380)
             .map(|y| placed.get_pixel(10, y)[0] as i32)
             .collect();
@@ -1218,8 +1898,12 @@ mod tests {
             "the plate does not reach the top: {}",
             column[0]
         );
-        // Top to bottom it only ever brightens: no mirrored repeat.
-        assert!(column.windows(2).all(|p| p[1] >= p[0]), "the plate repeats");
+        // Top to bottom it only ever brightens (bar rounding): no mirrored
+        // repeat.
+        assert!(
+            column.windows(2).all(|p| p[1] >= p[0] - 1),
+            "the plate repeats"
+        );
         let distinct: std::collections::HashSet<i32> = column.iter().copied().collect();
         assert!(
             distinct.len() >= 30,

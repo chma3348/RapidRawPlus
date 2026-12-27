@@ -20,6 +20,9 @@
 //!   edit_session pano PHOTO OUT.jpg PHOTO2 [PHOTO3...]   (a panorama stitch, as a 2400 px JPEG)
 //!   edit_session merge hdr|pano PHOTO PHOTO2 [...]   (Merge, then Save, as the dialog does)
 //!   edit_session sky PHOTO PLATE OPTIONS.json OUT.json [STROKES.json]   (also OUT.json.mask.png)
+//!   edit_session skymask PHOTO OUT.png   (the sky as found; SHOW_LOG=1 says how it went)
+//!   edit_session skies PHOTO LIST.json OUT_DIR   ([{name, plate?, options, size: quick|canvas|full,
+//!                                   edits?, max?, region?}, ...]: a PNG each, the sky found once)
 //!
 //! Runs in a private home (models and transforms linked or copied in), so
 //! nothing of the app's own data is written.
@@ -52,8 +55,10 @@ fn private_home(real_home: &Path) -> Result<PathBuf> {
         "input-transform-p3.cube",
         "output-transform-p3.cube",
     ] {
-        if real.join(name).is_file() {
-            std::fs::copy(real.join(name), data.join(name))?;
+        // Only what has changed: another run may be reading it.
+        let (from, to) = (real.join(name), data.join(name));
+        if from.is_file() && std::fs::read(&from)? != std::fs::read(&to).unwrap_or_default() {
+            std::fs::copy(from, to)?;
         }
     }
     Ok(home)
@@ -129,7 +134,27 @@ fn render(
     save_jpeg(&frame.encoded_srgb, out)
 }
 
+/// The app's own log lines, with the time since the start, when asked for
+/// with SHOW_LOG=1.
+struct Said(std::time::Instant);
+
+impl log::Log for Said {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.target().starts_with("darkroom_index")
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            eprintln!("[{:.2}] {}", self.0.elapsed().as_secs_f32(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
 fn main() -> Result<()> {
+    if std::env::var_os("SHOW_LOG").is_some() {
+        log::set_boxed_logger(Box::new(Said(std::time::Instant::now())))?;
+        log::set_max_level(log::LevelFilter::Info);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     ensure!(args.len() >= 2, "see the header for usage");
     let real_home = PathBuf::from(std::env::var("HOME")?);
@@ -358,6 +383,75 @@ fn main() -> Result<()> {
             let png = base64::engine::general_purpose::STANDARD
                 .decode(mask.split_once(',').map_or(mask.as_str(), |(_, b)| b))?;
             std::fs::write(format!("{}.mask.png", args[4]), png)?;
+        }
+        "skymask" => {
+            use base64::Engine as _;
+            edit_harness::open(&handle, &photo).map_err(anyhow::Error::msg)?;
+            let mask = tauri::async_runtime::block_on(edit_harness::sky_found(&handle, &photo))
+                .map_err(anyhow::Error::msg)?;
+            let body = mask.split_once(',').map_or(mask.as_str(), |(_, b)| b);
+            std::fs::write(
+                &args[2],
+                base64::engine::general_purpose::STANDARD.decode(body)?,
+            )?;
+        }
+        "skies" => {
+            // [{name, plate, options, size: quick|canvas|full, edits?, max?, region?}, ...]
+            let list: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&args[2])?)?;
+            let out = PathBuf::from(&args[3]);
+            std::fs::create_dir_all(&out)?;
+            edit_harness::open(&handle, &photo).map_err(anyhow::Error::msg)?;
+            let context = gpu()?;
+            for item in list {
+                let name = item["name"].as_str().context("name")?;
+                let size = item["size"].as_str().unwrap_or("canvas");
+                let started = std::time::Instant::now();
+                let mut edits = item.get("edits").cloned().unwrap_or(json!({}));
+                for (k, v) in neutral.as_object().unwrap() {
+                    if edits.get(k).is_none() {
+                        edits[k] = v.clone();
+                    }
+                }
+                if let Some(plate) = item["plate"].as_str() {
+                    let made = tauri::async_runtime::block_on(edit_harness::sky_try(
+                        &handle,
+                        &photo,
+                        &edits,
+                        plate,
+                        item["options"].clone(),
+                        size == "quick",
+                        size == "full",
+                    ));
+                    let patch = match made {
+                        Ok(patch) => patch,
+                        Err(e) => {
+                            println!("{name}: FAILED {e}");
+                            continue;
+                        }
+                    };
+                    let id = format!("{name}-{size}");
+                    let sky = json!({"id": id, "visible": true, "opacity": 100,
+                        "feather": 0, "patchType": "sky", "subMasks": [], "patchData": patch});
+                    match edits["aiPatches"].as_array_mut() {
+                        Some(others) => others.push(sky),
+                        None => edits["aiPatches"] = json!([sky]),
+                    }
+                }
+                let made = started.elapsed();
+                let max = item["max"].as_u64().map(|m| m as u32);
+                let region = item["region"].as_array().map(|r| {
+                    let at = |i: usize| r[i].as_f64().unwrap_or(0.0) as f32;
+                    (at(0), at(1), at(2), at(3))
+                });
+                let file = out.join(format!("{name}.png"));
+                let drawn = std::time::Instant::now();
+                render(&handle, &context, &photo, &edits, max, region, &file)?;
+                println!(
+                    "{name}: sky {:.0} ms, drawn {:.0} ms",
+                    made.as_secs_f64() * 1e3,
+                    drawn.elapsed().as_secs_f64() * 1e3
+                );
+            }
         }
         "snap" => {
             let mut edits: Value = serde_json::from_str(&std::fs::read_to_string(&args[2])?)?;

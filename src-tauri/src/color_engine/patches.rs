@@ -17,6 +17,13 @@
 //!   the picture itself) and multiplied back here.
 //! - Anything else came from rendered, display-referred pixels, and is sRGB.
 //!
+//! A replaced sky also carries `light`: how the new sky's light changes the
+//! rest of the picture (`sky_light::Relight`). It is applied to the
+//! photograph's own pixels here, before the patch is laid over them, so
+//! nothing in front of the sky is ever stored in eight bits. On a RAW its
+//! pictures are kept as they are seen, with a `look` (`sky_light::Look`)
+//! that turns them into what `encoding: "gamma"` means.
+//!
 //! Patches join the picture at the decoded-source stage, the same place the
 //! previous engine puts them and before any geometry, so their coordinates
 //! line up with the mask stored with them. When an input transform is
@@ -264,6 +271,8 @@ fn layer_identity(patch: &Value) -> u64 {
         &data["mask"],
         &data["encoding"],
         &data[RAW_SCALE],
+        &data["light"],
+        &data["look"],
         &patch["feather"],
     ] {
         hash_value(&mut hasher, part, &[]);
@@ -373,6 +382,65 @@ struct Layer {
     columns: Range<usize>,
     colour: Plane<f32, 3>,
     mask: Plane<u8, 1>,
+    light: Option<LayerLight>,
+}
+
+/// A sky's light on everything else, in the working space.
+struct LayerLight {
+    relight: crate::sky_light::Relight,
+    /// The haze's colour as light, in sRGB primaries.
+    haze: [f32; 3],
+    to_srgb: glam::Mat3,
+    from_srgb: glam::Mat3,
+}
+
+impl LayerLight {
+    fn new(
+        relight: crate::sky_light::Relight,
+        color: &SourceColor,
+        source_profile: Option<&[u8]>,
+        stored_gamma: bool,
+        input_transform: Option<(&CapturedInput, InputDomain)>,
+        raw_scale: f32,
+    ) -> Result<Self> {
+        let mut haze = image::Rgb32FImage::from_pixel(1, 1, image::Rgb(relight.haze));
+        to_source_space(
+            &mut haze,
+            color,
+            source_profile,
+            stored_gamma,
+            input_transform,
+        )?;
+        let raw_scale = if stored_gamma { raw_scale } else { 1.0 };
+        let to_srgb = crate::color_engine::spaces::conversion(color.primaries, Primaries::Srgb);
+        let haze = to_srgb.as_mat3() * (glam::Vec3::from(haze.get_pixel(0, 0).0) * raw_scale);
+        Ok(Self {
+            relight,
+            haze: haze.to_array(),
+            to_srgb: to_srgb.as_mat3(),
+            from_srgb: to_srgb.inverse().as_mat3(),
+        })
+    }
+
+    fn apply(&self, base: &mut Rgba32FImage, opacity: f32) {
+        let (w, h) = base.dimensions();
+        base.par_chunks_mut(w as usize * 4)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let fy = (y as f32 + 0.5) / h as f32;
+                for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                    let (by, mist) = self.relight.at((x as f32 + 0.5) / w as f32, fy);
+                    let at = (by * opacity, mist * opacity);
+                    if at == (0.0, 0.0) {
+                        continue;
+                    }
+                    let own = self.to_srgb * glam::Vec3::new(p[0], p[1], p[2]);
+                    let lit = self.relight.on(own.to_array(), self.haze, at);
+                    let lit = self.from_srgb * glam::Vec3::from(lit);
+                    p[..3].copy_from_slice(&lit.to_array());
+                }
+            });
+    }
 }
 
 /// The part of a layer the blend reads, with each of those photograph rows'
@@ -444,6 +512,9 @@ impl Layer {
     }
 
     fn blend(&self, base: &mut Rgba32FImage, opacity: f32) {
+        if let Some(light) = &self.light {
+            light.apply(base, opacity);
+        }
         if self.rows.is_empty() || self.columns.is_empty() {
             return;
         }
@@ -501,6 +572,18 @@ fn build_layer(
     let (width, height) = photo;
     let data = &patch["patchData"];
     let feather = patch["feather"].as_f64().unwrap_or(0.0) as f32;
+    let light = crate::sky_light::Relight::of_patch(data)
+        .map(|relight| {
+            LayerLight::new(
+                relight,
+                color,
+                source_profile,
+                data["encoding"].as_str() == Some("gamma"),
+                input_transform,
+                raw_scale,
+            )
+        })
+        .transpose()?;
 
     // A patch smaller than the photograph (a sky shown while it is being
     // chosen is about screen size) is converted at its own size and
@@ -509,6 +592,12 @@ fn build_layer(
     // second on every change.
     let mut colour = decode_layer(data["color"].as_str().context("Patch has no colour data")?)?;
     let stored_gamma = data["encoding"].as_str() == Some("gamma");
+    if let Some(look) = crate::sky_light::Look::of_patch(data) {
+        colour.par_chunks_mut(3).for_each(|p| {
+            let light = look.stored([p[0], p[1], p[2]]);
+            p.copy_from_slice(&light);
+        });
+    }
     to_source_space(
         &mut colour,
         color,
@@ -578,6 +667,7 @@ fn build_layer(
             &columns,
         ),
         mask: Plane::cut(raw, mw, &mask_at, &rows, &columns),
+        light,
         rows,
         columns,
     })
@@ -696,6 +786,37 @@ fn mask_for(patch: &Value, data: &Value, width: u32, height: u32) -> Result<imag
     };
     crate::mask_generation::generate_mask_bitmap(&definition, width, height, 1.0, (0.0, 0.0), None)
         .context("Could not build a patch mask from its shapes")
+}
+
+/// The scene light (linear, sRGB primaries) an installed input transform
+/// gives these display values, as the photograph itself was read.
+pub fn scene_light_of(
+    frame: &super::input::DecodedFrame,
+    captured: &CapturedInput,
+    display: Vec<[f32; 3]>,
+) -> Result<Vec<[f32; 3]>> {
+    let domain = frame
+        .input_domain
+        .context("the photo went through no input transform")?;
+    let mut colours = image::Rgb32FImage::from_raw(
+        display.len() as u32,
+        1,
+        display.into_iter().flatten().collect(),
+    )
+    .context("a row of colours")?;
+    to_source_space(
+        &mut colours,
+        &frame.color,
+        frame.source_profile.as_deref(),
+        false,
+        Some((captured, domain)),
+    )?;
+    let to_srgb =
+        crate::color_engine::spaces::conversion(frame.color.primaries, Primaries::Srgb).as_mat3();
+    Ok(colours
+        .pixels()
+        .map(|p| (to_srgb * glam::Vec3::from(p.0)).to_array())
+        .collect())
 }
 
 /// Bring stored patch pixels into the space the base image is in.

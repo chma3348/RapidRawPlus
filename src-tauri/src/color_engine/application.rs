@@ -737,6 +737,54 @@ pub fn raw_patch_base(
     Ok((DynamicImage::ImageRgb32F(base), scales))
 }
 
+/// The light the photo's colours stand for, for Sky Replace; for a RAW, how
+/// its light comes out on screen: read from a chart rendered in it.
+pub enum SkyLight {
+    Picture(Box<dyn crate::sky_light::Medium>),
+    Raw(crate::sky_light::RawLight),
+}
+
+pub fn sky_light(context: &GpuContext, state: &AppState, path: &str) -> Result<SkyLight> {
+    use crate::sky_light::{AsShown, CHART_SCALE, Grid, LIGHT_GRID, RawLight, SceneLight, chart};
+    use base64::Engine as _;
+    let frame = decoded_source(state, path)?;
+    if !crate::formats::is_raw_file(path) {
+        let pair = super::identity::resolve(state, &serde_json::json!({}))?;
+        let captured = captured_input(&pair)?.filter(|_| frame.rendered_origin);
+        let Some(captured) = captured else {
+            return Ok(SkyLight::Picture(Box::new(AsShown)));
+        };
+        let colours = Grid::points(LIGHT_GRID).collect();
+        let light = super::patches::scene_light_of(&frame, &captured, colours)?;
+        return Ok(SkyLight::Picture(Box::new(SceneLight::new(light))));
+    }
+    let size = frame.pixels.dimensions();
+    let picture = chart(size);
+    let long = picture.width().max(picture.height());
+    let encode = |image: DynamicImage| -> Result<String> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png)?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(png.get_ref()))
+    };
+    let everywhere = image::GrayImage::from_pixel(8, 8, image::Luma([255]));
+    let edits = in_shown_profile(
+        state,
+        path,
+        serde_json::json!({"processVersion": 3, "v3": {}, "aiPatches": [{
+            "id": "sky-chart", "visible": true, "opacity": 100, "feather": 0,
+            "patchData": {
+                "color": encode(picture)?,
+                "mask": encode(DynamicImage::ImageLuma8(everywhere))?,
+                "encoding": "gamma",
+                "rawScale": CHART_SCALE,
+            },
+        }]}),
+    );
+    let shown = render_file(context, state, path, &edits, Some(long))?;
+    let shown = DynamicImage::ImageRgba8(shown.preview_rgba8()).to_rgb8();
+    Ok(SkyLight::Raw(RawLight::read(&shown, size)))
+}
+
 /// What identifies a photo's decoded picture, and how it is to be read.
 struct Located {
     key: SourceKey,

@@ -37,27 +37,6 @@ use crate::subject_selection::{self, SubjectPoint, box_mean};
 pub const MIN_COVERAGE: f32 = 0.005;
 /// A sky probability map whose maximum stays under this is not sky.
 const SKY_MIN_PEAK: f32 = 0.6;
-/// Reaching into not-sky needs less nearby sky than the ordinary band,
-/// because deep inside a crown the nearest confident sky is far away.
-/// How much confident sky must sit in a pixel's neighbourhood before the
-/// colour matte is allowed to reach into what the model called not-sky.
-/// This is what recovers sky between branches: the model paints a tree
-/// crown as one solid object, but the gaps in it are sky-coloured.
-const SKY_REACH_MIN_NEIGHBOURHOOD: f32 = 0.01;
-/// Inside that reach, colour has to be decisive before it may overrule the
-/// model. Below this the pixel keeps the model's answer.
-const SKY_REACH_MIN_ALPHA: f32 = 0.6;
-const SKY_REACH_FULL_ALPHA: f32 = 0.85;
-/// Reaching is only allowed where the neighbourhood is finely structured
-/// (branches, cables, railings): a pixel there sits among both very dark
-/// and sky-bright neighbours. A smooth pale wall beside the sky has low
-/// local contrast and is left alone.
-const SKY_REACH_MIN_CONTRAST: f32 = 0.05;
-const SKY_REACH_FULL_CONTRAST: f32 = 0.12;
-/// How far a pixel's colour may sit from the local sky colour, in units of
-/// the sky's own colour spread, before it stops counting as sky.
-const SKY_REACH_NEAR: f32 = 1.5;
-const SKY_REACH_FAR: f32 = 3.5;
 /// A saliency map whose maximum stays under this has no clear subject.
 const SUBJECT_MIN_PEAK: f32 = 0.5;
 /// Foreground is what lies nearer the camera than the subject. The cut sits
@@ -428,8 +407,19 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// ADE20K class index for sky in the scene-labelling model.
+/// ADE20K class indices for sky and trees in the scene-labelling model.
 pub const ADE_SKY: usize = 2;
+const ADE_TREE: usize = 4;
+/// Things that are never looked through: people, seats, cars, signs, flowers,
+/// buses, trucks, vans, boats and animals.
+const ADE_SOLID: [usize; 11] = [12, 31, 20, 43, 66, 76, 80, 83, 102, 103, 126];
+
+/// What else the scene model saw, that helps to tell sky from what looks
+/// like it.
+pub struct Besides {
+    pub trees: ProbabilityMap,
+    pub solid: ProbabilityMap,
+}
 /// Long side the scene-labelling model analyses (fixed export size).
 pub const SCENE_LABEL_SIZE: u32 = 768;
 
@@ -440,337 +430,398 @@ fn blur3(values: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
     box_mean(&b, w, h, radius)
 }
 
-/// Sky edges placed by colour where the sky and the land beside it differ
-/// in colour, and by the guided filter where they do not.
+/// Sky edges placed by colour, everywhere the sky and what stands before it
+/// differ in colour, and by the guided filter where they do not.
 ///
-/// In the model's uncertain band each pixel's sky share is its position on
-/// the line between the local sky colour and the local non-sky colour
-/// (both averaged from confident pixels nearby). That recovers treetops and
-/// ridge detail the 768 px model smooths over. Where the two colours are
-/// too close to separate (haze against haze), reliability drops to zero and
-/// the guided-filter result is used instead, so low-contrast horizons are
-/// never decided by noise.
-pub fn sky_refine(probs: &ProbabilityMap, guide: &RgbImage) -> GrayImage {
+/// The model says roughly where the sky is; it cannot follow twigs, wires
+/// or a skyline. Each pixel's sky share is instead its place on the line
+/// between the sky's colour there and the colour of what stands before it,
+/// both averaged from nearby pixels that are clearly one or the other. All
+/// of it varies smoothly over the frame: nothing switches from one rule to
+/// another at a threshold, which used to leave grey ribbons round trees —
+/// and, in a replaced sky, a glow of the old one along them.
+///
+/// Sky is only looked for where it can be reached from the sky the model
+/// found, through pixels of the sky's own colour (or thin things in front
+/// of it, or anywhere in a tree): the gaps in a tree's crown,
+/// but not a pale wall.
+pub fn sky_refine(
+    probs: &ProbabilityMap,
+    besides: Option<&Besides>,
+    guide: &RgbImage,
+) -> GrayImage {
+    /// How far (as a share of the frame) sky may reach from the model's.
+    const REACH: f32 = 0.12;
     let guided = guided_upsample(probs, guide, 0.35);
     let (width, height) = guide.dimensions();
     let scale = (1024.0 / width.max(height) as f64).min(1.0);
     let w = (width as f64 * scale).round().max(1.0) as usize;
     let h = (height as f64 * scale).round().max(1.0) as usize;
     let small = imageops::resize(guide, w as u32, h as u32, FilterType::Triangle);
-    let p = resample(
-        probs.as_raw(),
-        probs.width() as usize,
-        probs.height() as usize,
-        w,
-        h,
-    );
-    let sky: Vec<f32> = p.iter().map(|&v| (v > 0.9) as u8 as f32).collect();
-    let land: Vec<f32> = p.iter().map(|&v| (v < 0.1) as u8 as f32).collect();
-    // Two sampling scales: a tight one (σ ≈ 12 px at 1024) that keeps the
-    // colours local, and a wide one (σ ≈ 36 px) for pixels whose nearest
-    // confident sky or land is far away — exactly the case in haze, where
-    // the model's uncertain band is broad and colour help matters most.
-    let channels: [Vec<f32>; 3] =
-        std::array::from_fn(|c| small.pixels().map(|px| px[c] as f32 / 255.0).collect());
-    let sample = |radius: usize| {
-        let ws = blur3(&sky, w, h, radius);
-        let wf = blur3(&land, w, h, radius);
-        let sc: [Vec<f32>; 3] = std::array::from_fn(|c| {
-            let num = blur3(
-                &channels[c]
-                    .iter()
-                    .zip(&sky)
-                    .map(|(a, b)| a * b)
-                    .collect::<Vec<_>>(),
-                w,
-                h,
-                radius,
-            );
-            num.iter().zip(&ws).map(|(n, d)| n / d.max(1e-4)).collect()
-        });
-        let fc: [Vec<f32>; 3] = std::array::from_fn(|c| {
-            let num = blur3(
-                &channels[c]
-                    .iter()
-                    .zip(&land)
-                    .map(|(a, b)| a * b)
-                    .collect::<Vec<_>>(),
-                w,
-                h,
-                radius,
-            );
-            num.iter().zip(&wf).map(|(n, d)| n / d.max(1e-4)).collect()
-        });
-        (ws, wf, sc, fc)
-    };
-    // Three scales, tight to very wide. The widest reaches ~10% of the
-    // frame, which is what lets a gap deep inside a tree crown still see
-    // the sky's colour, while staying local enough to follow a sunset
-    // gradient rather than averaging the whole sky into one colour.
-    let scales = [sample(6), sample(18), sample((w.max(h) / 6).max(48))];
-    let enough = |a: f32, b: f32| a.min(b) >= 0.02;
-    let level = |i: usize| {
-        if enough(scales[0].0[i], scales[0].1[i]) {
-            0
-        } else if enough(scales[1].0[i], scales[1].1[i]) {
-            1
-        } else {
-            2
-        }
-    };
-    let levels: Vec<usize> = (0..w * h).map(level).collect();
-    let ws: Vec<f32> = (0..w * h).map(|i| scales[levels[i]].0[i]).collect();
-    let wf: Vec<f32> = (0..w * h).map(|i| scales[levels[i]].1[i]).collect();
-    let sc: [Vec<f32>; 3] =
-        std::array::from_fn(|c| (0..w * h).map(|i| scales[levels[i]].2[c][i]).collect());
-    let fc: [Vec<f32>; 3] =
-        std::array::from_fn(|c| (0..w * h).map(|i| scales[levels[i]].3[c][i]).collect());
-    // Local luma contrast at stats resolution, and the spread of the
-    // confident sky's own colour: the two things the reach test needs.
-    let luma: Vec<f32> = small
+    let (pw, ph) = (probs.width() as usize, probs.height() as usize);
+    let p = resample(probs.as_raw(), pw, ph, w, h);
+    let colour: Vec<[f32; 3]> = small
         .pixels()
-        .map(|p| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0)
+        .map(|c| c.0.map(|v| v as f32 / 255.0))
         .collect();
-    let cr = 4;
-    let luma_mean = box_mean(&luma, w, h, cr);
-    let luma_sq = box_mean(&luma.iter().map(|v| v * v).collect::<Vec<_>>(), w, h, cr);
-    let contrast: Vec<f32> = luma_sq
-        .iter()
-        .zip(&luma_mean)
-        .map(|(sq, m)| (sq - m * m).max(0.0).sqrt())
-        .collect();
-    let sky_spread = {
-        let n: f32 = sky.iter().sum();
-        if n < 8.0 {
-            0.05
-        } else {
-            let var: f32 = channels
-                .iter()
-                .map(|chan| {
-                    let mean: f32 = chan.iter().zip(&sky).map(|(v, m)| v * m).sum::<f32>() / n;
-                    chan.iter()
-                        .zip(&sky)
-                        .map(|(v, m)| m * (v - mean) * (v - mean))
-                        .sum::<f32>()
-                        / n
-                })
-                .sum();
-            (var / 3.0).sqrt().max(0.02)
-        }
+    let apart =
+        |a: [f32; 3], b: [f32; 3]| (0..3).map(|c| (a[c] - b[c]).powi(2)).sum::<f32>().sqrt();
+
+    // The average colour of the weighted pixels, near ones first: each wider
+    // ring counts for much less, so it only speaks where nothing nearer does.
+    let long = w.max(h);
+    let rings = [
+        (long / 128, 1.0f32),
+        (long / 42, 0.03),
+        (long / 14, 0.001),
+        (long / 5, 0.00003),
+    ];
+    let around = |weight: &[f32], value: &(dyn Fn(usize) -> f32 + Sync)| -> Vec<f32> {
+        let weighted: Vec<f32> = (0..w * h).map(|i| weight[i] * value(i)).collect();
+        let parts: Vec<(Vec<f32>, Vec<f32>)> = rings
+            .par_iter()
+            .map(|(r, k)| {
+                let r = (*r).max(2);
+                let mut n = blur3(&weighted, w, h, r);
+                let mut d = blur3(weight, w, h, r);
+                n.iter_mut().chain(d.iter_mut()).for_each(|v| *v *= k);
+                (n, d)
+            })
+            .collect();
+        (0..w * h)
+            .map(|i| {
+                let (n, d) = parts
+                    .iter()
+                    .fold((0.0, 0.0), |(n, d), (a, b)| (n + a[i], d + b[i]));
+                n / (d + 1e-9)
+            })
+            .collect()
     };
-    let p_full = resample(
-        probs.as_raw(),
-        probs.width() as usize,
-        probs.height() as usize,
-        width as usize,
-        height as usize,
-    );
+    let colour_of = |weight: &[f32]| -> Vec<[f32; 3]> {
+        let c: Vec<Vec<f32>> = (0..3).map(|c| around(weight, &|i| colour[i][c])).collect();
+        (0..w * h).map(|i| [c[0][i], c[1][i], c[2][i]]).collect()
+    };
+    // How much the sky's colour varies nearby: clouds make it more.
+    let spread_of = |weight: &[f32], mean: &[[f32; 3]]| -> Vec<f32> {
+        around(weight, &|i| apart(colour[i], mean[i]).powi(2))
+            .into_iter()
+            .map(|v| v.max(0.0).sqrt().clamp(0.025, 0.12))
+            .collect()
+    };
+    // The share of sky by colour alone, and how far it can be believed.
+    // `model`: how much the model thinks it is sky.
+    let by_colour = |i: [f32; 3], s: [f32; 3], f: [f32; 3], spread: f32, model: f32| {
+        let gap = apart(s, f);
+        let sure = smoothstep(1.8, 3.6, gap / spread) * smoothstep(0.05, 0.12, gap);
+        let t = (0..3).map(|c| (i[c] - f[c]) * (s[c] - f[c])).sum::<f32>() / (gap * gap).max(1e-6);
+        // Off the line altogether (a white sign before a blue sky) is
+        // neither, and only sky if the model says so (a cloud's shadow).
+        let on_line: [f32; 3] = std::array::from_fn(|c| f[c] + (s[c] - f[c]) * t.clamp(0.0, 1.0));
+        let other = smoothstep(2.0 * spread + 0.05, 3.5 * spread + 0.15, apart(i, on_line))
+            * (1.0 - smoothstep(0.5, 0.9, model));
+        let slack = (1.6 * spread / gap.max(1e-6)).min(0.5);
+        // Where the model is sure of sky it takes a branch or a wire to
+        // overrule it, not the blue between two white clouds.
+        let full = 0.92 - slack;
+        let full = full + (0.42f32.min(full) - full) * smoothstep(0.6, 0.95, model);
+        // Nearer the sky's colour than what stands before it, whichever way
+        // it lies off the line.
+        let (to_land, to_sky) = (apart(i, f), apart(i, s));
+        let t = t.max(to_land / (to_land + to_sky).max(1e-6) * smoothstep(0.6, 0.95, model));
+        let share = ((t - 0.08) / full.max(0.1)).clamp(0.0, 1.0);
+        (share * (1.0 - other), sure)
+    };
+    let there = |map: Option<&ProbabilityMap>| match map {
+        Some(t) => {
+            let (tw, th) = (t.width() as usize, t.height() as usize);
+            resample(t.as_raw(), tw, th, w, h)
+        }
+        None => vec![0.0; w * h],
+    };
+    let mut tree = there(besides.map(|b| &b.trees));
+    // Through a tree there is sky only above the horizon round it: below,
+    // it is the sea or a hill, whatever its colour.
+    let lowest: Vec<usize> = (0..w)
+        .map(|x| (0..h).rev().find(|y| p[y * w + x] > 0.5).unwrap_or(0))
+        .collect();
+    let beside = (w / 3).max(1);
+    let line: Vec<f32> = (0..w)
+        .map(|x| {
+            let near = &lowest[x.saturating_sub(beside)..(x + beside + 1).min(w)];
+            *near.iter().max().unwrap_or(&0) as f32
+        })
+        .collect();
+    let line = box_mean(&line, w, 1, w / 16);
+    let soft = h as f32 * 0.01;
+    let above: Vec<f32> = (0..w * h)
+        .map(|i| 1.0 - smoothstep(-soft, soft, (i / w) as f32 - line[i % w]))
+        .collect();
+    tree.iter_mut().zip(&above).for_each(|(t, a)| *t *= a);
+    let solid = there(besides.map(|b| &b.solid));
+    // The sky's colour, what stands before it, and how much the sky varies.
+    // Learnt from the model's surest sky first, then from what that made
+    // sky of as well: the clouds right beside a building, where the model
+    // is less sure, and not the branches it takes for sky.
+    let mut seeds: Vec<f32> = p.iter().map(|&v| smoothstep(0.7, 0.95, v)).collect();
+    if seeds.iter().sum::<f32>() < 8.0 {
+        return guided;
+    }
+    // Close to the model's edge a strip of land may be among it, and would
+    // be taken for the sky's own colour there: deeper in counts for more.
+    let r = (long / 26).max(2);
+    let inside = box_mean(&seeds, w, h, r);
+    seeds
+        .iter_mut()
+        .zip(&inside)
+        .for_each(|(s, i)| *s *= 0.003 + smoothstep(0.9, 1.0, *i));
+    let mut sky = colour_of(&seeds);
+    let mut spread = spread_of(&seeds, &sky);
+    let mut land = Vec::new();
+    let mut unlike = vec![0.0f32; w * h];
+    for pass in 0..3 {
+        for i in 0..w * h {
+            unlike[i] = smoothstep(2.0, 4.0, apart(colour[i], sky[i]) / spread[i]);
+        }
+        // In a tree nearly every pixel has some sky in it: go by the ones
+        // least like it, or the leaves are taken to be that colour.
+        let before: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let clear = (apart(colour[i], sky[i]) / 0.35).min(1.0).powi(3);
+                let clear = 1.0 + (clear - 1.0) * smoothstep(0.2, 0.6, tree[i]);
+                unlike[i] * clear * (1.0 - smoothstep(0.1, 0.5, p[i]))
+            })
+            .collect();
+        land = colour_of(&before);
+        // Out of focus, a tree's leaves have sky in them all the way through,
+        // and what is nearest says little: go by its clearest leaves, from
+        // further round.
+        if tree.iter().any(|t| *t > 0.2) {
+            let clearest: Vec<f32> = (0..w * h)
+                .map(|i| {
+                    let clear = (apart(colour[i], sky[i]) / 0.35).min(1.3).powi(8);
+                    clear * tree[i] * (1.0 - smoothstep(0.1, 0.5, p[i])) + 1e-9
+                })
+                .collect();
+            let r = (long / 36).max(4);
+            let total = blur3(&clearest, w, h, r);
+            for c in 0..3 {
+                let sum: Vec<f32> = (0..w * h).map(|i| clearest[i] * colour[i][c]).collect();
+                let sum = blur3(&sum, w, h, r);
+                for i in 0..w * h {
+                    let by = smoothstep(0.2, 0.6, tree[i]) * smoothstep(1e-4, 1e-2, total[i]);
+                    land[i][c] += (sum[i] / total[i].max(1e-12) - land[i][c]) * by;
+                }
+            }
+        }
+        if pass == 2 {
+            break;
+        }
+        for i in 0..w * h {
+            let (share, sure) = by_colour(colour[i], sky[i], land[i], spread[i], p[i]);
+            let kept = smoothstep(0.5, 0.75, share) * sure + (1.0 - unlike[i]) * (1.0 - sure);
+            seeds[i] = smoothstep(0.35, 0.65, p[i]) * kept + 1e-6 * p[i];
+        }
+        sky = colour_of(&seeds);
+        spread = spread_of(&seeds, &sky);
+    }
+    let near_land = blur3(&unlike, w, h, (long / 100).max(3));
+
+    // Where sky can be: spread out from the model's, through sky-coloured
+    // pixels (or past thin things: the brightest of a small neighbourhood).
+    let open: Vec<f32> = (0..w * h)
+        .map(|i| by_colour(colour[i], sky[i], land[i], spread[i], p[i]).0)
+        .collect();
+    let around3 = |v: &[f32], pick: fn(f32, f32) -> f32| -> Vec<f32> {
+        let r = 2i32;
+        (0..w * h)
+            .into_par_iter()
+            .map(|i| {
+                let (x, y) = ((i % w) as i32, (i / w) as i32);
+                let mut m = v[i];
+                for yy in (y - r).max(0)..=(y + r).min(h as i32 - 1) {
+                    for xx in (x - r).max(0)..=(x + r).min(w as i32 - 1) {
+                        m = pick(m, v[yy as usize * w + xx as usize]);
+                    }
+                }
+                m
+            })
+            .collect()
+    };
+    let passable = around3(&open, f32::max);
+    // In what the model is sure is land, only finely broken places: a smooth
+    // patch of the sky's colour there is a wall or a window.
+    let level: Vec<f32> = colour
+        .iter()
+        .map(|c| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2])
+        .collect();
+    let mean = box_mean(&level, w, h, 4);
+    let square = box_mean(&level.iter().map(|v| v * v).collect::<Vec<_>>(), w, h, 4);
+    // Before a blank white sky, light on leaves looks like gaps between
+    // them: keep close to what the model found.
+    let blank: Vec<f32> = sky
+        .iter()
+        .map(|s| smoothstep(0.85, 0.96, s[0].min(s[1]).min(s[2])))
+        .collect();
+    let ok: Vec<f32> = (0..w * h)
+        .map(|i| {
+            let broken = (square[i] - mean[i] * mean[i]).max(0.0).sqrt();
+            // And a white hat or a lamp is not a hole in things.
+            let seen = smoothstep(0.02, 0.2, p[i]).max(smoothstep(0.3, 0.6, tree[i]));
+            let here = passable[i]
+                * (1.0 - blank[i] * (1.0 - seen))
+                * smoothstep(0.02, 0.06, broken).max(smoothstep(0.03, 0.15, p[i]));
+            let here = here.max(smoothstep(0.3, 0.6, tree[i]) * (1.0 - blank[i]));
+            here * above[i].max(smoothstep(0.25, 0.5, p[i]))
+        })
+        .collect();
+    let mut reach: Vec<f32> = p.iter().map(|&v| smoothstep(0.4, 0.6, v)).collect();
+    let pale = |i: usize| smoothstep(0.55, 0.8, sky[i][0].min(sky[i][1]).min(sky[i][2]));
+    // Each step costs some of it: less in a tree, more before a blank sky.
+    let step: Vec<f32> = (0..w * h)
+        .map(|i| {
+            let far = REACH * (1.0 + 2.0 * tree[i]) * (1.0 - blank[i]) + 0.03 * blank[i];
+            // A white hat before a white sky: only as far in as the model may
+            // be out about its edge.
+            let into = pale(i) * smoothstep(0.35, 0.7, solid[i]);
+            let far = far + (0.003 - far) * into;
+            1.0 / (far * long as f32)
+        })
+        .collect();
+    for _ in 0..3 {
+        let go = |i: usize, from: &[(bool, usize, f32)], reach: &mut Vec<f32>| {
+            let best = from
+                .iter()
+                .filter(|(there, _, _)| *there)
+                .map(|(_, j, d)| reach[*j] - d * step[i])
+                .fold(0.0f32, f32::max);
+            let v = best * smoothstep(0.35, 0.65, ok[i]);
+            if v > reach[i] {
+                reach[i] = v;
+            }
+        };
+        const DIAGONAL: f32 = std::f32::consts::SQRT_2;
+        for i in 0..w * h {
+            let (x, y) = (i % w, i / w);
+            let from = [
+                (x > 0, i.wrapping_sub(1), 1.0),
+                (y > 0, i.wrapping_sub(w), 1.0),
+                (x > 0 && y > 0, i.wrapping_sub(w + 1), DIAGONAL),
+                (y > 0 && x + 1 < w, i.wrapping_sub(w - 1), DIAGONAL),
+            ];
+            go(i, &from, &mut reach);
+        }
+        for i in (0..w * h).rev() {
+            let (x, y) = (i % w, i / w);
+            let from = [
+                (x + 1 < w, i + 1, 1.0),
+                (y + 1 < h, i + w, 1.0),
+                (x + 1 < w && y + 1 < h, i + w + 1, DIAGONAL),
+                (y + 1 < h && x > 0, i + w - 1, DIAGONAL),
+            ];
+            go(i, &from, &mut reach);
+        }
+    }
+    let mut reach = box_mean(&around3(&reach, f32::max), w, h, 2);
+    for i in 0..w * h {
+        reach[i] *= 1.0 - pale(i) * smoothstep(0.75, 0.95, solid[i]);
+    }
+
     let mut out = guided.clone();
     out.as_mut()
         .par_chunks_mut(width as usize)
         .enumerate()
         .for_each(|(y, row)| {
-            let sy = ((y as f32 + 0.5) * h as f32 / height as f32 - 0.5).clamp(0.0, (h - 1) as f32);
-            let y0 = sy.floor() as usize;
-            let y1 = (y0 + 1).min(h - 1);
-            let fy = sy - y0 as f32;
+            let at = |v: u32, from: u32, to: usize| {
+                let s =
+                    ((v as f32 + 0.5) * to as f32 / from as f32 - 0.5).clamp(0.0, (to - 1) as f32);
+                let low = s.floor() as usize;
+                (low, (low + 1).min(to - 1), s - low as f32)
+            };
+            let (y0, y1, fy) = at(y as u32, height, h);
+            let (q0, q1, qy) = at(y as u32, height, ph);
             for (x, o) in row.iter_mut().enumerate() {
-                let pv = p_full[y * width as usize + x];
-                if pv >= 0.98 {
-                    continue;
-                }
-                let sx =
-                    ((x as f32 + 0.5) * w as f32 / width as f32 - 0.5).clamp(0.0, (w - 1) as f32);
-                let x0 = sx.floor() as usize;
-                let x1 = (x0 + 1).min(w - 1);
-                let fx = sx - x0 as f32;
-                let bil = |v: &[f32]| {
-                    let t = v[y0 * w + x0] * (1.0 - fx) + v[y0 * w + x1] * fx;
-                    let b = v[y1 * w + x0] * (1.0 - fx) + v[y1 * w + x1] * fx;
+                let (x0, x1, fx) = at(x as u32, width, w);
+                let mix = |f: &dyn Fn(usize) -> f32| {
+                    let t = f(y0 * w + x0) * (1.0 - fx) + f(y0 * w + x1) * fx;
+                    let b = f(y1 * w + x0) * (1.0 - fx) + f(y1 * w + x1) * fx;
                     t * (1.0 - fy) + b * fy
                 };
-                let px = guide.get_pixel(x as u32, y as u32);
-                let (mut num, mut den) = (0.0f32, 0.0f32);
-                for c in 0..3 {
-                    let s_c = bil(&sc[c]);
-                    let f_c = bil(&fc[c]);
-                    let d = s_c - f_c;
-                    num += (px[c] as f32 / 255.0 - f_c) * d;
-                    den += d * d;
-                }
-                let sky_near = bil(&ws);
-                let g = *o as f32 / 255.0;
-                if pv <= 0.02 {
-                    // Reaching into what the model called not-sky. Inside a
-                    // crown the local "non-sky" colour is contaminated by
-                    // the sky showing through, so the two-colour line above
-                    // is useless here. Ask instead whether this pixel *is*
-                    // the sky's colour, somewhere finely structured with
-                    // confident sky in range.
-                    if sky_near < SKY_REACH_MIN_NEIGHBOURHOOD {
-                        continue;
-                    }
-                    let mut dist = 0.0f32;
-                    for c in 0..3 {
-                        let d = px[c] as f32 / 255.0 - bil(&sc[c]);
-                        dist += d * d;
-                    }
-                    // NB: smoothstep clamps its denominator, so it must be
-                    // called with an ascending range; invert instead.
-                    let like_sky =
-                        1.0 - smoothstep(SKY_REACH_NEAR, SKY_REACH_FAR, dist.sqrt() / sky_spread);
-                    let structured = smoothstep(
-                        SKY_REACH_MIN_CONTRAST,
-                        SKY_REACH_FULL_CONTRAST,
-                        bil(&contrast),
-                    );
-                    let rel = structured
-                        * smoothstep(0.004, 0.03, sky_near)
-                        * smoothstep(SKY_REACH_MIN_ALPHA, SKY_REACH_FULL_ALPHA, like_sky);
-                    *o = ((rel * like_sky + (1.0 - rel) * g).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let (r0, r1, qx) = at(x as u32, width, pw);
+                let raw = probs.as_raw();
+                let model = {
+                    let t = raw[q0 * pw + r0] * (1.0 - qx) + raw[q0 * pw + r1] * qx;
+                    let b = raw[q1 * pw + r0] * (1.0 - qx) + raw[q1 * pw + r1] * qx;
+                    t * (1.0 - qy) + b * qy
+                };
+                let can = mix(&|i| reach[i]);
+                if can < 0.01 && model < 0.05 {
+                    *o = 0;
                     continue;
                 }
-                let alpha = (num / den.max(1e-6)).clamp(0.0, 1.0);
-                let rel = smoothstep(0.04, 0.12, den.sqrt())
-                    * smoothstep(0.02, 0.1, sky_near)
-                    * smoothstep(0.02, 0.1, bil(&wf));
-                *o = ((rel * alpha + (1.0 - rel) * g).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let land_near = smoothstep(0.004, 0.03, mix(&|i| near_land[i]));
+                // Open sky, nothing standing near: all of it, whatever its
+                // clouds look like.
+                let open_sky = smoothstep(0.9, 0.98, model) * (1.0 - land_near);
+                let px = guide
+                    .get_pixel(x as u32, y as u32)
+                    .0
+                    .map(|v| v as f32 / 255.0);
+                let three =
+                    |v: &[[f32; 3]]| -> [f32; 3] { std::array::from_fn(|c| mix(&|i| v[i][c])) };
+                let (share, sure) =
+                    by_colour(px, three(&sky), three(&land), mix(&|i| spread[i]), model);
+                let share = share * smoothstep(0.02, 0.25, can);
+                // Where colour cannot tell, the model's own edge, firmed up.
+                let edge = smoothstep(0.15, 0.85, *o as f32 / 255.0);
+                let a = share * sure + edge * (1.0 - sure);
+                let a = open_sky + (1.0 - open_sky) * a;
+                *o = (smoothstep_ends(a) * 255.0).round() as u8;
             }
         });
     out
 }
 
-/// Long side the photo is tiled at for the detail pass.
-pub const SCENE_TILE_LONG_SIDE: u32 = 1152;
-
-/// Run the scene-labelling model on overlapping tiles at a higher
-/// resolution and blend them with a Hann window.
-///
-/// At 768 px for the whole photo, sky between bridge cables or tree
-/// branches is one or two pixels wide and comes back blurred. Tiles see
-/// those gaps at their real size. Tiles also lose context (a white wall in
-/// a tile can look like sky), so the caller gates this with the
-/// whole-photo pass.
-fn scene_sky_tiled(
-    image: &DynamicImage,
-    session: &Mutex<Session>,
-    global: &ProbabilityMap,
-) -> Result<ProbabilityMap> {
-    let (w0, h0) = image.dimensions();
-    let tile = SCENE_LABEL_SIZE;
-    let scale = SCENE_TILE_LONG_SIDE as f32 / w0.max(h0) as f32;
-    let w = ((w0 as f32 * scale).round() as u32).max(tile);
-    let h = ((h0 as f32 * scale).round() as u32).max(tile);
-    let big = image.resize_exact(w, h, FilterType::Triangle);
-    let starts = |len: u32| -> Vec<u32> {
-        if len <= tile {
-            return vec![0];
-        }
-        let step = tile / 2;
-        let mut v: Vec<u32> = (0..)
-            .map(|i| i * step)
-            .take_while(|&s| s + tile < len)
-            .collect();
-        v.push(len - tile);
-        v
-    };
-    let (xs, ys) = (starts(w), starts(h));
-    let n = (w * h) as usize;
-    let mut acc = vec![0.0f32; n];
-    let mut wsum = vec![0.0f32; n];
-    // Tiles only earn their cost where the whole-photo pass is undecided.
-    // An open horizon needs one or two; a bridge lattice needs them all.
-    let uncertain: Vec<bool> = global
-        .pixels()
-        .map(|p| p.0[0] > 0.05 && p.0[0] < 0.95)
-        .collect();
-    let (gw, gh) = (global.width() as usize, global.height() as usize);
-    let mut ran = 0usize;
-    // Hann window, so tile seams do not show.
-    let hann: Vec<f32> = (0..tile)
-        .map(|i| {
-            0.001 + 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (tile - 1) as f32).cos())
-        })
-        .collect();
-    for &y0 in &ys {
-        for &x0 in &xs {
-            let band = {
-                let to_g = |v: u32, from: u32, to: usize| {
-                    ((v as f32 / from as f32) * to as f32).round() as usize
-                };
-                let (gx0, gy0) = (to_g(x0, w, gw), to_g(y0, h, gh));
-                let (gx1, gy1) = (
-                    to_g(x0 + tile, w, gw).min(gw),
-                    to_g(y0 + tile, h, gh).min(gh),
-                );
-                let mut count = 0usize;
-                for gy in gy0..gy1 {
-                    for gx in gx0..gx1 {
-                        count += uncertain[gy * gw + gx] as usize;
-                    }
-                }
-                let area = ((gx1 - gx0) * (gy1 - gy0)).max(1);
-                count as f32 / area as f32
-            };
-            if band < 0.005 {
-                continue;
-            }
-            ran += 1;
-            let crop = big.crop_imm(x0, y0, tile, tile);
-            let (probs, classes, rw, rh) = ai_processing::run_scene_labels(&crop, session, tile)?;
-            ensure!(classes > ADE_SKY, "scene-label model has too few classes");
-            let sky = &probs[ADE_SKY * (rw * rh) as usize..];
-            for ty in 0..rh.min(h - y0) {
-                for tx in 0..rw.min(w - x0) {
-                    let weight = hann[ty as usize] * hann[tx as usize];
-                    let i = ((y0 + ty) * w + x0 + tx) as usize;
-                    acc[i] += sky[(ty * rw + tx) as usize] * weight;
-                    wsum[i] += weight;
-                }
-            }
-        }
-    }
-    log::info!("sky: ran {ran} of {} tiles", xs.len() * ys.len());
-    // Untiled areas (confident in the whole-photo pass) keep its value.
-    let upscaled = resample(global.as_raw(), gw, gh, w as usize, h as usize);
-    let fused: Vec<f32> = acc
-        .iter()
-        .zip(&wsum)
-        .zip(&upscaled)
-        .map(|((a, w), g)| if *w > 1e-6 { a / w } else { *g })
-        .collect();
-    Ok(map_from(fused, w, h))
+/// Nearly nothing is nothing, and nearly all is all: a few percent of the
+/// old sky left all over a new one shows.
+fn smoothstep_ends(a: f32) -> f32 {
+    ((a - 0.03) / 0.94).clamp(0.0, 1.0)
 }
 
-/// Sky probability for the photo as the user sees it: the tiled detail
-/// pass, gated by the whole-photo pass so tiles cannot invent sky where the
-/// full view sees none.
+/// Sky (and tree) probability for the photo as the user sees it, in one look.
+///
+/// The photo is stretched to fill the model's square rather than fitted into
+/// it: half as many pixels again to see gaps between branches with, for the
+/// same time. (More looks, at overlapping parts of it, were no better and
+/// took three times as long: a part without the rest around it takes a pale
+/// wall for sky.)
 pub fn scene_sky_detailed(
     image: &DynamicImage,
     session: &Mutex<Session>,
     o: Orientation,
-) -> Result<ProbabilityMap> {
-    let oriented = orient(image, o);
-    let (probs, classes, rw, rh) =
-        ai_processing::run_scene_labels(&oriented, session, SCENE_LABEL_SIZE)?;
-    ensure!(classes > ADE_SKY, "scene-label model has too few classes");
-    let n = (rw * rh) as usize;
-    let global = map_from(probs[ADE_SKY * n..(ADE_SKY + 1) * n].to_vec(), rw, rh);
-    let tiled = scene_sky_tiled(&oriented, session, &global)?;
-
-    // Where the whole photo sees no sky within ~2% of the frame, tiles do
-    // not get to claim any. Blur first so the gate is regional, not a
-    // per-pixel copy of the coarse mask.
-    let (gw, gh) = (global.width() as usize, global.height() as usize);
-    let radius = (gw.max(gh) / 48).max(1);
-    let spread = blur3(global.as_raw(), gw, gh, radius);
-    let (tw, th) = (tiled.width() as usize, tiled.height() as usize);
-    let gate = resample(&spread, gw, gh, tw, th);
-    let fused = ProbabilityMap::from_fn(tiled.width(), tiled.height(), |x, y| {
-        let allowed = smoothstep(0.02, 0.2, gate[y as usize * tw + x as usize]);
-        Luma([tiled.get_pixel(x, y).0[0] * allowed])
-    });
-    Ok(unorient_map(&fused, o))
+) -> Result<(ProbabilityMap, Besides)> {
+    let square = orient(
+        &image.resize_exact(SCENE_LABEL_SIZE, SCENE_LABEL_SIZE, FilterType::Triangle),
+        o,
+    );
+    let (probs, classes, w, h) =
+        ai_processing::run_scene_labels(&square, session, SCENE_LABEL_SIZE)?;
+    ensure!(classes > ADE_TREE, "scene-label model has too few classes");
+    let n = (w * h) as usize;
+    let class = |c: usize| unorient_map(&map_from(probs[c * n..(c + 1) * n].to_vec(), w, h), o);
+    let solid = (0..n)
+        .map(|i| {
+            ADE_SOLID
+                .iter()
+                .filter(|c| **c < classes)
+                .map(|c| probs[c * n + i])
+                .sum()
+        })
+        .collect();
+    let besides = Besides {
+        trees: class(ADE_TREE),
+        solid: unorient_map(&map_from(solid, w, h), o),
+    };
+    Ok((class(ADE_SKY), besides))
 }
 
 /// Sky probability (stored layout) from the scene-labelling model run on
@@ -783,7 +834,7 @@ pub fn scene_sky_probabilities(
     let oriented = orient(image, o);
     let (probs, classes, rw, rh) =
         ai_processing::run_scene_labels(&oriented, session, SCENE_LABEL_SIZE)?;
-    ensure!(classes > ADE_SKY, "scene-label model has too few classes");
+    ensure!(classes > ADE_TREE, "scene-label model has too few classes");
     let n = (rw * rh) as usize;
     let sky = map_from(probs[ADE_SKY * n..(ADE_SKY + 1) * n].to_vec(), rw, rh);
     Ok(unorient_map(&sky, o))
@@ -837,7 +888,17 @@ pub fn sky_mask_scene(
     session: &Mutex<Session>,
     o: Orientation,
 ) -> Result<Option<SceneMask>> {
-    let probs = scene_sky_detailed(image, session, o)?;
+    let started = std::time::Instant::now();
+    let (probs, besides) = scene_sky_detailed(image, session, o)?;
+    let sure = {
+        let sky: Vec<f32> = probs
+            .pixels()
+            .map(|p| p.0[0])
+            .filter(|v| *v > 0.5)
+            .collect();
+        sky.iter().sum::<f32>() / sky.len().max(1) as f32
+    };
+    log::info!("sky: looked in {:.1?}, sure {sure:.2}", started.elapsed());
     let peak = probs.pixels().map(|p| p.0[0]).fold(0.0f32, f32::max);
     if peak < SKY_MIN_PEAK {
         log::info!("sky: peak probability {peak:.2}; declining");
@@ -847,8 +908,14 @@ pub fn sky_mask_scene(
         log::info!("sky: region is not in the upper half as displayed; declining");
         return Ok(None);
     }
-    let mask = sky_refine(&probs, &image.to_rgb8());
+    let mask = sky_refine(&probs, Some(&besides), &image.to_rgb8());
     let coverage = coverage(&mask);
+    log::info!(
+        "sky: edges in {:.1?}, peak {peak:.2}, covers {coverage:.4}, model {:.4}",
+        started.elapsed(),
+        probs.pixels().filter(|p| p.0[0] > 0.5).count() as f32
+            / (probs.width() * probs.height()) as f32
+    );
     Ok((coverage >= MIN_COVERAGE).then_some(SceneMask { mask, coverage }))
 }
 
@@ -1555,26 +1622,22 @@ mod tests {
             let fy = (y as f32 + 0.5) * 8.0;
             1.0 - smoothstep(80.0, 120.0, fy)
         });
-        let out = sky_refine(&coarse, &guide);
+        let out = sky_refine(&coarse, None, &guide);
         let col = |y: u32| out.get_pixel(128, y)[0] as f32 / 255.0;
         let p = resample(coarse.as_raw(), 32, 20, 256, 160);
         let coarse_at = |y: usize| p[y * 256 + 128];
         assert!(col(10) > 0.94, "sky interior lost: {}", col(10));
         assert!(col(150) < 0.06, "land interior selected: {}", col(150));
-        // Below the true boundary the model still claimed sky; colour must
-        // push it down (the ±0.35 band bounds how far a single pass may go).
-        assert!(
-            col(90) < coarse_at(90) - 0.3,
-            "edge not pulled up: {} vs {}",
-            col(90),
-            coarse_at(90)
-        );
-        assert!(
-            col(95) < coarse_at(95) - 0.3,
-            "edge not pulled up: {} vs {}",
-            col(95),
-            coarse_at(95)
-        );
+        // Below the true boundary the model still claimed sky, and was sure
+        // of it at first: colour must overrule it.
+        for y in [84, 90, 95, 105] {
+            assert!(
+                col(y) < 0.06,
+                "edge not pulled up at {y}: {} where the model says {}",
+                col(y),
+                coarse_at(y as usize)
+            );
+        }
         assert!(col(70) > 0.9, "sky above the boundary lost: {}", col(70));
     }
 
@@ -1585,26 +1648,31 @@ mod tests {
     #[test]
     fn sky_refine_recovers_gaps_between_branches() {
         let (w, h) = (256u32, 256u32);
-        let branch = |x: u32, y: u32| y >= 96 && (x / 4).is_multiple_of(3);
+        // The crown fills the middle; there is open sky on both sides.
+        let crown = |x: u32, y: u32| y >= 96 && (48..208).contains(&x);
+        let branch = |x: u32, y: u32| crown(x, y) && (x / 4).is_multiple_of(3);
         let guide = RgbImage::from_fn(w, h, |x, y| {
             if branch(x, y) {
                 Rgb([25, 30, 25])
             } else {
-                Rgb([240, 240, 245])
+                Rgb([150, 185, 230])
             }
         });
         // The model: sky above the crown, nothing inside it.
-        let coarse = map(32, 32, |_, y| if y < 12 { 0.99 } else { 0.0 });
-        let out = sky_refine(&coarse, &guide);
+        let inside = |x: u32, y: u32| y >= 12 && (6..26).contains(&x);
+        let coarse = map(32, 32, |x, y| if inside(x, y) { 0.0 } else { 0.99 });
+        let trees = map(32, 32, |x, y| if inside(x, y) { 0.95 } else { 0.0 });
+        let solid = map(32, 32, |_, _| 0.0);
+        let out = sky_refine(&coarse, Some(&Besides { trees, solid }), &guide);
         let at = |x: u32, y: u32| out.get_pixel(x, y)[0];
         // A gap between branches, well inside the crown.
         assert!(
-            at(6, 160) > 180,
+            at(102, 160) > 180,
             "gap between branches not recovered: {}",
-            at(6, 160)
+            at(102, 160)
         );
         // A branch itself stays out.
-        assert!(at(1, 160) < 60, "branch selected as sky: {}", at(1, 160));
+        assert!(at(97, 160) < 60, "branch selected as sky: {}", at(97, 160));
         assert!(at(128, 20) > 240, "open sky lost: {}", at(128, 20));
     }
 
@@ -1625,11 +1693,16 @@ mod tests {
             let fy = (y as f32 + 0.5) * 8.0;
             1.0 - smoothstep(60.0, 100.0, fy)
         });
-        let out = sky_refine(&coarse, &guide);
+        let out = sky_refine(&coarse, None, &guide);
         let p = resample(coarse.as_raw(), 32, 20, w as usize, h as usize);
+        // The model's edge, made firmer but not moved.
         for (i, px) in out.pixels().enumerate() {
-            let diff = (px[0] as f32 / 255.0 - p[i]).abs();
-            assert!(diff <= 0.36, "moved {diff:.2} with no colour evidence");
+            let got = px[0] as f32 / 255.0;
+            if p[i] > 0.8 {
+                assert!(got > 0.8, "sky lost: {got:.2} for {:.2}", p[i]);
+            } else if p[i] < 0.2 {
+                assert!(got < 0.2, "land taken: {got:.2} for {:.2}", p[i]);
+            }
         }
     }
 

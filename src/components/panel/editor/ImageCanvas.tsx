@@ -3502,8 +3502,8 @@ const ImageCanvas = memo(
                     const rect = e.currentTarget.getBoundingClientRect();
                     const perPixel = rect.width / imageRenderSize.width;
                     const s = imageRenderSize.scale || 1;
-                    const dx = (e.clientX - last.x) / perPixel / s / Math.max(1, selectedImage.width);
-                    const dy = (e.clientY - last.y) / perPixel / s / Math.max(1, selectedImage.height);
+                    const dx = (e.clientX - last.x) / perPixel / s / Math.max(1, effectiveImageDimensions.width);
+                    const dy = (e.clientY - last.y) / perPixel / s / Math.max(1, effectiveImageDimensions.height);
                     skyDragLast.current = { x: e.clientX, y: e.clientY };
                     if (dx || dy) skyDrag(dx, dy, false);
                   }}
