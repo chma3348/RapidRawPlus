@@ -1,5 +1,5 @@
 //! AI Remove and Replace: paint over something and have it taken away, or
-//! say what should be there instead, on FLUX.2 [klein] 4B.
+//! say what should be there instead, on FLUX.2 [klein].
 //!
 //! The painting is done by `python/ai_fill.py`, a worker process this module
 //! keeps (`Worker`). Everything about the photograph is done here: how much
@@ -1033,20 +1033,52 @@ fn give_back(photo: &Picture, painted: &Picture, covered: Vec<bool>) -> Vec<bool
     // ground is itself.
     let broad: Vec<f32> = blur(&off, w, h, 3, 3.5).chunks(3).map(least).collect();
     let fine: Vec<f32> = blur(&off, w, h, 3, 1.2).chunks(3).map(least).collect();
-    let rough = |of: &Picture| {
+    let rough_at = |of: &Picture| -> Vec<f32> {
         let (a, b) = (blur(of, w, h, 3, 1.2), blur(of, w, h, 3, 6.));
-        let own: Vec<f32> = (a.chunks(3).zip(b.chunks(3)))
+        (a.chunks(3).zip(b.chunks(3)))
             .map(|(a, b)| least(&[a[0] - b[0], a[1] - b[1], a[2] - b[2]]))
-            .collect();
-        blur(&own, w, h, 1, 8.)
+            .collect()
     };
+    let rough = |of: &Picture| blur(&rough_at(of), w, h, 1, 8.);
     let uneven = rough(painted);
+    // An aerial against the sky is thinner than a pixel here and hardly seen.
+    // It is told from the grain of the photograph's own plainest places.
+    let grain = {
+        let own = rough(photo);
+        let mut plain: Vec<f32> = (own.iter().zip(&covered).step_by(7))
+            .filter(|(_, c)| !**c)
+            .map(|(r, _)| *r)
+            .collect();
+        let at = plain.len() / 10;
+        if plain.is_empty() {
+            0.
+        } else {
+            *plain.select_nth_unstable_by(at, f32::total_cmp).1
+        }
+    };
     let differs = as_mask(w, h, |i| {
-        covered[i] && (broad[i] > 0.09 + uneven[i] * 0.8 || fine[i] > 0.12 + uneven[i] * 4.)
+        let line = 0.04 + uneven[i].max(grain) * 4.;
+        covered[i] && (broad[i] > 0.09 + uneven[i] * 0.8 || fine[i] > line)
     });
     let (labels, found) = mask_components(&differs, 127);
-    let specks: std::collections::HashSet<u32> =
-        found.iter().filter(|c| c.area < 14).map(|c| c.id).collect();
+    // A small thing that only the painting has was not asked for: a fly in an
+    // empty sky.
+    let mut detail = vec![[0f32; 2]; labels.len() + 1];
+    for (l, (own, new)) in labels
+        .iter()
+        .zip(rough_at(photo).iter().zip(rough_at(painted)))
+    {
+        let of = &mut detail[*l as usize];
+        *of = [of[0] + own, of[1] + new];
+    }
+    let specks: std::collections::HashSet<u32> = found
+        .iter()
+        .filter(|c| {
+            let [own, new] = detail[c.id as usize];
+            c.area < 14 || c.area < 150 && own < new * 0.5
+        })
+        .map(|c| c.id)
+        .collect();
     let mut other: Vec<bool> = labels
         .iter()
         .map(|l| *l > 0 && !specks.contains(l))
@@ -1066,6 +1098,77 @@ fn give_back(photo: &Picture, painted: &Picture, covered: Vec<bool>) -> Vec<bool
     kept
 }
 
+/// What the join tells of the colours further in: a pillar painted too red
+/// where it meets the photograph is so all the way across, but not the shutter
+/// beside it. So each place goes by those parts of the join that have its own
+/// colour, and by nothing where there are none.
+fn by_colour(
+    painted: &Picture,
+    diff: &[f32],
+    known: &[f32],
+    inside: &[bool],
+    (w, h): (usize, usize),
+) -> Vec<[f32; 3]> {
+    /// Side of the squares the join is taken in.
+    const SIDE: usize = 6;
+    /// How far a colour may be off and still be of the same thing.
+    const ALIKE: f32 = 0.035;
+    struct Known {
+        at: [f32; 2],
+        colour: [f32; 3],
+        diff: [f32; 3],
+        weight: f32,
+    }
+    let soft = blur(painted, w, h, 3, 2.);
+    let mut join = Vec::new();
+    for y0 in (0..h).step_by(SIDE) {
+        for x0 in (0..w).step_by(SIDE) {
+            let (mut n, mut colour, mut off) = (0., [0.; 3], [0.; 3]);
+            for y in y0..(y0 + SIDE).min(h) {
+                for i in y * w + x0..y * w + (x0 + SIDE).min(w) {
+                    n += known[i];
+                    for c in 0..3 {
+                        colour[c] += soft[i * 3 + c] * known[i];
+                        off[c] += diff[i * 3 + c] * known[i];
+                    }
+                }
+            }
+            if n > 4. {
+                join.push(Known {
+                    at: [x0 as f32, y0 as f32],
+                    colour: colour.map(|v| v / n),
+                    diff: off.map(|v| v / n),
+                    weight: n / (SIDE * SIDE) as f32,
+                });
+            }
+        }
+    }
+    let reach = w.max(h) as f32 * 0.15;
+    (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            if !inside[i] {
+                return [0.; 3];
+            }
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let (mut all, mut sum) = (0., [0.; 3]);
+            for k in &join {
+                let off = (0..3).fold(0., |s, c| s + (k.colour[c] - soft[i * 3 + c]).powi(2));
+                if off > ALIKE * ALIKE * 9. {
+                    continue;
+                }
+                let away = (k.at[0] - x).hypot(k.at[1] - y);
+                let much = k.weight * (-off / (2. * ALIKE * ALIKE) - away / reach).exp();
+                all += much;
+                for (sum, diff) in sum.iter_mut().zip(k.diff) {
+                    *sum += diff * much;
+                }
+            }
+            sum.map(|s| s / all.max(2.))
+        })
+        .collect()
+}
+
 /// Evens out the step in colour along the join of a removal: what is left of
 /// it at the join itself, fading out over a hand's breadth.
 fn even_out(photo: &Picture, painted: &mut Picture, covered: &[bool], from: &[f32]) {
@@ -1079,10 +1182,12 @@ fn even_out(photo: &Picture, painted: &mut Picture, covered: &[bool], from: &[f3
         .zip(painted.iter())
         .map(|(o, g)| o - g)
         .collect();
-    // Both pictures show the scene there, and much the same of it.
+    // Both pictures show the scene there, and much the same of it. So they do
+    // where part of what was selected is left as it was: without it a pale
+    // patch of sky stood where a boat had been.
     let known: Vec<f32> = (0..w * h)
         .map(|i| {
-            let near = over[i] < 10. && deep[i] < 10. && from[i] > 2.;
+            let near = over[i] < 10. && deep[i] < 10. && (from[i] > 2. || !covered[i]);
             let most = (0..3).fold(0f32, |m, c| m.max(diff[i * 3 + c].abs()));
             near as u8 as f32 * (-(most / 0.12).powi(2)).exp()
         })
@@ -1091,11 +1196,14 @@ fn even_out(photo: &Picture, painted: &mut Picture, covered: &[bool], from: &[f3
         return;
     }
     let tone = carry(&diff, &known, w, h);
+    let inside: Vec<bool> = (0..w * h).map(|i| covered[i] || over[i] < 10.).collect();
+    let alike = by_colour(painted, &diff, &known, &inside, (w, h));
     for (i, p) in painted.pixels_mut().enumerate() {
-        if covered[i] || over[i] < 10. {
+        if inside[i] {
             let much = (-deep[i] / REACH).exp();
             for c in 0..3 {
-                p[c] = (p[c] + tone[i * 3 + c] * much).clamp(0., 1.);
+                let all = tone[i * 3 + c] * much + alike[i][c] * (1. - much);
+                p[c] = (p[c] + all).clamp(0., 1.);
             }
         }
     }
@@ -2840,27 +2948,50 @@ fn traces(seen: &mut Seen, least: f32) -> GrayImage {
         near[*l as usize] = near[*l as usize].min(far[i]);
         peak[*l as usize] = peak[*l as usize].max(more[i]);
     }
-    let ids: Vec<u32> = found
-        .iter()
-        .filter(|c| {
-            let (size, id) = (c.area as f32, c.id as usize);
-            near[id] < seen.long * 0.35
-                && size > selected * 0.02
-                && size < selected * 1.5
-                && peak[id] > 45. / 255.
-                && stood_out(seen, &labels, c.id, size, broad, least)
-        })
-        .map(|c| c.id)
-        .collect();
-    as_mask(w, h, |i| ids.contains(&labels[i]))
+    let fits = |size: f32, near: f32| {
+        near < seen.long * 0.35 && size > selected * 0.02 && size < selected * 1.5
+    };
+    let mut all = vec![false; w * h];
+    for c in &found {
+        let id = c.id as usize;
+        if !fits(c.area as f32, near[id]) || peak[id] <= 45. / 255. {
+            continue;
+        }
+        let part: Vec<bool> = labels.iter().map(|l| *l == c.id).collect();
+        if stood_out(seen, &part, broad, least) {
+            all.iter_mut().zip(&part).for_each(|(a, p)| *a |= p);
+            continue;
+        }
+        // A shadow may hang together with rock beside it that was painted a
+        // little lighter too, and be no darker than the ground with that
+        // counted in. What changed most is looked at by itself.
+        let core = as_mask(w, h, |i| part[i] && more[i] > peak[id] * 0.4);
+        let (labels, cores) = mask_components(&core, 127);
+        for core in &cores {
+            let own: Vec<bool> = labels.iter().map(|l| *l == core.id).collect();
+            let close = (far.iter().zip(&own).filter(|(_, o)| **o)).map(|(f, _)| *f);
+            if !fits(core.area as f32, close.fold(f32::MAX, f32::min)) {
+                continue;
+            }
+            // With its soft edge.
+            let edge = distance(&own, w, h);
+            let own: Vec<bool> = (0..w * h)
+                .map(|i| part[i] && edge[i] <= broad * 2.)
+                .collect();
+            if stood_out(seen, &own, broad, least) {
+                all.iter_mut().zip(&own).for_each(|(a, p)| *a |= p);
+            }
+        }
+    }
+    as_mask(w, h, |i| all[i])
 }
 
-/// Whether the part numbered `id` was darker than the ground round it, and is
-/// like that ground as painted. A shadow is; a rock, a window or a stretch of
+/// Whether `part` was darker than the ground round it, and is like that ground
+/// as painted. A shadow is; a rock, a window or a stretch of
 /// sky that the model merely painted a little lighter is not.
-fn stood_out(seen: &Seen, labels: &[u32], id: u32, size: f32, broad: f32, least: f32) -> bool {
+fn stood_out(seen: &Seen, part: &[bool], broad: f32, least: f32) -> bool {
     let (w, h) = (seen.photo.width() as usize, seen.photo.height() as usize);
-    let part: Vec<bool> = labels.iter().map(|l| *l == id).collect();
+    let size = part.iter().filter(|p| **p).count() as f32;
     let selected = part.iter().zip(&seen.selection);
     if selected.filter(|(p, s)| **p && **s).count() as f32 > size * 0.5 {
         // What was just painted there is no shadow left behind.
@@ -2873,7 +3004,7 @@ fn stood_out(seen: &Seen, labels: &[u32], id: u32, size: f32, broad: f32, least:
             .collect()
     };
     let (photo, painted) = (light(&seen.photo), light(&seen.painted));
-    let far = distance(&part, w, h);
+    let far = distance(part, w, h);
     let round = broad..broad + (size.sqrt() * 0.25).max(broad * 2.);
     let ground: Vec<f32> = (0..w * h)
         .filter(|i| !part[*i] && round.contains(&far[*i]))
@@ -2881,7 +3012,7 @@ fn stood_out(seen: &Seen, labels: &[u32], id: u32, size: f32, broad: f32, least:
         .collect();
     let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
     let within = |v: &[f32]| {
-        let own = v.iter().zip(&part).filter(|(_, p)| **p);
+        let own = v.iter().zip(part).filter(|(_, p)| **p);
         own.map(|(v, _)| *v).sum::<f32>() / size
     };
     let level = mean(&ground);
@@ -4574,6 +4705,104 @@ mod tests {
             }
         }
         assert!(!kept[120 * 500 + 120] && !kept[250 * 500 + 400]);
+    }
+
+    #[test]
+    fn a_faint_aerial_goes_from_the_sky_and_no_fly_comes() {
+        let sky = |x: u32, y: u32| 0.6 + 0.004 * (((x * 7 + y * 13) % 11) as f32 / 11. - 0.5);
+        let aerial = |x: u32, y: u32| x == 250 && (150..250).contains(&y);
+        let fly = |x: u32, y: u32| (350..355).contains(&x) && (300..305).contains(&y);
+        let photo = Picture::from_fn(500, 500, |x, y| {
+            Rgb([sky(x, y) - if aerial(x, y) { 0.09 } else { 0. }; 3])
+        });
+        let painted = Picture::from_fn(500, 500, |x, y| {
+            Rgb([if fly(x, y) { 0.1 } else { sky(x + 3, y + 5) }; 3])
+        });
+        let covered: Vec<bool> = (0..500 * 500)
+            .map(|i| (80..420).contains(&(i % 500)) && (80..420).contains(&(i / 500)))
+            .collect();
+        let kept = give_back(&photo, &painted, covered);
+        assert!((155..245).all(|y| kept[y * 500 + 250]));
+        assert!(!kept[302 * 500 + 352]);
+    }
+
+    #[test]
+    fn a_sky_painted_paler_leaves_no_patch_where_only_part_is_covered() {
+        let (w, h) = (400, 400);
+        let photo = Picture::from_pixel(w, h, Rgb([0.6, 0.5, 0.4]));
+        let mut painted = Picture::from_pixel(w, h, Rgb([0.64, 0.53, 0.42]));
+        // A loose box round a boat, of which only the boat is covered.
+        let within = |i: u32, from: u32, to: u32| {
+            (from..to).contains(&(i % w)) && (from..to).contains(&(i / w))
+        };
+        let selected: Vec<bool> = (0..w * h).map(|i| within(i, 80, 320)).collect();
+        let covered: Vec<bool> = (0..w * h).map(|i| within(i, 160, 240)).collect();
+        let from = distance(&selected, w as usize, h as usize);
+        even_out(&photo, &mut painted, &covered, &from);
+        for x in [162, 180, 200, 238] {
+            let off = painted.get_pixel(x, 200)[0] - 0.6;
+            assert!(off.abs() < 0.012, "{off} at {x}");
+        }
+    }
+
+    #[test]
+    fn a_pillar_gets_its_own_colour_all_across_and_the_shutter_keeps_its() {
+        // Both reach far past the join; only the pillar was painted too red.
+        let (w, h) = (600, 600);
+        let scene = |x: u32| {
+            if x < 300 {
+                [0.7, 0.5, 0.15]
+            } else {
+                [0.2, 0.17, 0.13]
+            }
+        };
+        let photo = Picture::from_fn(w, h, |x, _| Rgb(scene(x)));
+        let mut painted = Picture::from_fn(w, h, |x, _| {
+            let [r, g, b] = scene(x);
+            Rgb(if x < 300 {
+                [r + 0.03, g - 0.02, b]
+            } else {
+                [r, g, b]
+            })
+        });
+        let covered: Vec<bool> = (0..w * h)
+            .map(|i| (60..540).contains(&(i % w)) && (60..540).contains(&(i / w)))
+            .collect();
+        let from = distance(&covered, w as usize, h as usize);
+        even_out(&photo, &mut painted, &covered, &from);
+        for x in [200, 280, 320, 400] {
+            let (is, was) = (painted.get_pixel(x, 300), scene(x));
+            let off = (is[0] - was[0]).abs().max((is[1] - was[1]).abs());
+            assert!(off < 0.01, "{off} at {x}");
+        }
+    }
+
+    #[test]
+    fn a_shadow_joined_to_rock_painted_lighter_is_found() {
+        let (w, h) = (800u32, 512u32);
+        let shadow = |x: u32, y: u32| (400..470).contains(&x) && (330..370).contains(&y);
+        // Pale rock beside it, which the model made a little paler still.
+        let rock = |x: u32, y: u32| (470..620).contains(&x) && (310..390).contains(&y);
+        let ground = |x: u32, y: u32| if rock(x, y) { 0.55 } else { 0.35 };
+        let photo = Picture::from_fn(w, h, |x, y| {
+            Rgb([if shadow(x, y) { 0.1 } else { ground(x, y) }; 3])
+        });
+        let painted = Picture::from_fn(w, h, |x, y| {
+            Rgb([ground(x, y) + if rock(x, y) { 0.05 } else { 0. }; 3])
+        });
+        let selection = (0..w * h)
+            .map(|i| (380..460).contains(&(i % w)) && (120..325).contains(&(i / w)))
+            .collect();
+        let mut seen = Seen {
+            full: (w, h),
+            photo,
+            painted,
+            selection,
+            long: 205.,
+        };
+        let found = traces(&mut seen, 0.4);
+        assert!(found.get_pixel(435, 350)[0] > 127);
+        assert_eq!(found.get_pixel(580, 350)[0], 0);
     }
 
     #[test]
