@@ -1056,9 +1056,32 @@ fn give_back(photo: &Picture, painted: &Picture, covered: Vec<bool>) -> Vec<bool
             *plain.select_nth_unstable_by(at, f32::total_cmp).1
         }
     };
+    // A wire lit from one side is dark and bright a pixel apart, which any
+    // blur makes nothing of. It is sharp where the painting is not, and the
+    // photograph seldom is.
+    let sharp = |of: &Picture| -> Vec<f32> {
+        let own: Vec<f32> = (of.chunks(3).zip(blur(of, w, h, 3, 1.2).chunks(3)))
+            .map(|(a, b)| least(&[a[0] - b[0], a[1] - b[1], a[2] - b[2]]))
+            .collect();
+        blur(&own, w, h, 1, 1.2)
+    };
+    let (own, new) = (sharp(photo), blur(&sharp(painted), w, h, 1, 8.));
+    let usual = {
+        let mut all: Vec<f32> = (own.iter().zip(&covered).step_by(7))
+            .filter(|(_, c)| !**c)
+            .map(|(r, _)| *r)
+            .collect();
+        let at = all.len() / 2;
+        if all.is_empty() {
+            0.
+        } else {
+            *all.select_nth_unstable_by(at, f32::total_cmp).1
+        }
+    };
+    let wire = |i: usize| own[i] / (0.03 + new[i].max(usual) * 4.);
     let differs = as_mask(w, h, |i| {
         let line = 0.04 + uneven[i].max(grain) * 4.;
-        covered[i] && (broad[i] > 0.09 + uneven[i] * 0.8 || fine[i] > line)
+        covered[i] && (broad[i] > 0.09 + uneven[i] * 0.8 || fine[i] > line || wire(i) > 1.)
     });
     let (labels, found) = mask_components(&differs, 127);
     // A small thing that only the painting has was not asked for: a fly in an
@@ -1083,6 +1106,20 @@ fn give_back(photo: &Picture, painted: &Picture, covered: Vec<bool>) -> Vec<bool
         .iter()
         .map(|l| *l > 0 && !specks.contains(l))
         .collect();
+    // From where a wire is plain to see it is followed to its end, but not
+    // the edge of a sign all along.
+    let away = distance(&other, w, h);
+    let faint = as_mask(w, h, |i| {
+        other[i] || covered[i] && wire(i) > 0.4 && away[i] <= 12.
+    });
+    let (labels, _) = mask_components(&faint, 127);
+    let plain: std::collections::HashSet<u32> = (labels.iter().zip(&other))
+        .filter(|(_, o)| **o)
+        .map(|(l, _)| *l)
+        .collect();
+    for (o, l) in other.iter_mut().zip(&labels) {
+        *o = plain.contains(l);
+    }
     let long = w.max(h) as f32;
     close(&mut other, w, h, long * 0.012);
     fill_holes(&mut other, w, h);
@@ -4724,6 +4761,30 @@ mod tests {
         let kept = give_back(&photo, &painted, covered);
         assert!((155..245).all(|y| kept[y * 500 + 250]));
         assert!(!kept[302 * 500 + 352]);
+    }
+
+    #[test]
+    fn a_wire_dark_and_bright_side_by_side_goes_to_its_end() {
+        let hill = |x: u32, y: u32| 0.25 + 0.004 * (((x * 7 + y * 13) % 11) as f32 / 11. - 0.5);
+        // As dark on the one side as it is bright on the other, and less of
+        // both towards the end.
+        let wire = |x: u32, y: u32| {
+            let much = if y < 240 { 1. } else { 0.45 };
+            match x {
+                _ if !(150..250).contains(&y) => 0.,
+                250 => -0.12 * much,
+                251 => 0.12 * much,
+                _ => 0.,
+            }
+        };
+        let photo = Picture::from_fn(500, 500, |x, y| Rgb([hill(x, y) + wire(x, y); 3]));
+        let painted = Picture::from_fn(500, 500, |x, y| Rgb([hill(x + 3, y + 5); 3]));
+        let covered: Vec<bool> = (0..500 * 500)
+            .map(|i| (80..420).contains(&(i % 500)) && (80..420).contains(&(i / 500)))
+            .collect();
+        let kept = give_back(&photo, &painted, covered);
+        assert!((150..250).all(|y| kept[y * 500 + 250] && kept[y * 500 + 251]));
+        assert!(!kept[200 * 500 + 350]);
     }
 
     #[test]
