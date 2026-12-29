@@ -1,5 +1,5 @@
 import Slider from '../ui/Slider';
-import { Adjustments, BasicAdjustment } from '../../utils/adjustments';
+import { Adjustments, BasicAdjustment, brightnessSet } from '../../utils/adjustments';
 import { useTranslation } from 'react-i18next';
 
 interface BasicAdjustmentsProps {
@@ -20,7 +20,10 @@ export default function BasicAdjustments({
 
   const handleAdjustmentChange = (key: BasicAdjustment, value: any) => {
     const numericValue = parseFloat(value);
-    setAdjustments((prev: Partial<Adjustments>) => ({ ...prev, [key]: numericValue }));
+    setAdjustments((prev: Partial<Adjustments>) => ({
+      ...prev,
+      ...(key === BasicAdjustment.Brightness ? brightnessSet(numericValue, prev) : { [key]: numericValue }),
+    }));
   };
 
   return (

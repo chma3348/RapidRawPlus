@@ -6,7 +6,7 @@ import {
   COPYABLE_ADJUSTMENT_KEYS,
   ADJUSTMENT_GROUPS,
   INITIAL_ADJUSTMENTS,
-  withLutReading,
+  withReadings,
 } from '../utils/adjustments';
 import { Folder, Invokes, Preset } from '../components/ui/AppProperties';
 
@@ -90,7 +90,7 @@ export function usePresets(currentAdjustments: Adjustments) {
     }
 
     const newPresetData: Preset = {
-      adjustments: withLutReading(presetAdjustments, currentAdjustments),
+      adjustments: withReadings(presetAdjustments, currentAdjustments),
       id: crypto.randomUUID(),
       name,
       includeMasks,
@@ -232,7 +232,7 @@ export function usePresets(currentAdjustments: Adjustments) {
       }
     }
 
-    newAdjustments = withLutReading(newAdjustments, existingPreset.adjustments);
+    newAdjustments = withReadings(newAdjustments, existingPreset.adjustments);
 
     if (!includeMasks) {
       for (const k of MASK_KEYS) delete newAdjustments[k];
@@ -335,7 +335,7 @@ export function usePresets(currentAdjustments: Adjustments) {
       }
     }
 
-    presetAdjustments = withLutReading(presetAdjustments, currentAdjustments);
+    presetAdjustments = withReadings(presetAdjustments, currentAdjustments);
 
     let updatedPreset: Preset | null = null;
     const updatedPresets = presets.map((item: UserPreset) => {

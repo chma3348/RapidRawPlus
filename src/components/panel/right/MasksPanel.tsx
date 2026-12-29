@@ -73,6 +73,7 @@ import {
   INITIAL_MASK_CONTAINER,
   MaskContainer,
 } from '../../../utils/adjustments';
+import { withOwnReading } from '../../../utils/photoOwnedAdjustments';
 import { useContextMenu } from '../../../context/ContextMenuContext';
 import { OPTION_SEPARATOR, Orientation } from '../../ui/AppProperties';
 import { showsMaskHighlight } from '../../../utils/maskHighlight';
@@ -2321,7 +2322,7 @@ function SettingsPanel({
     const currentAdjustments = container.adjustments;
     const newMaskAdjustments = {
       ...currentAdjustments,
-      ...presetAdjustments,
+      ...withOwnReading(presetAdjustments),
       sectionVisibility: {
         ...(currentAdjustments.sectionVisibility || INITIAL_MASK_ADJUSTMENTS.sectionVisibility),
         ...(presetAdjustments.sectionVisibility || {}),

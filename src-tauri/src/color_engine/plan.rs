@@ -54,7 +54,8 @@ pub(crate) struct GpuParameters {
     /// Linear sRGB to the working space, where calibration is defined.
     pub srgb_to_work: [[f32; 4]; 3],
     /// The Basic panel, shared with the previous engine:
-    /// [brightness, contrast, pivot, highlights], [shadows, whites, blacks, 0].
+    /// [the previous engine's brightness, contrast, pivot, highlights],
+    /// [shadows, whites, blacks, brightness as shown].
     pub basic: [[f32; 4]; 2],
     /// [active, scene-referred (the previous engine's RAW path),
     ///  neighbourhood bound, 0].
@@ -402,13 +403,19 @@ impl RenderPlan {
         } else {
             xyz.inverse() * bradford.inverse() * glam::DMat3::from_diagonal(gains) * bradford * xyz
         };
-        // Only a curve reads them.
-        let (tones, white) =
-            if c.curve_on_screen && !(c.tone_is_neutral() && c.channel_curves_are_neutral()) {
-                screen_tones(config.output_rendering, cube.as_deref())
-            } else {
-                (Vec::new(), 0.)
-            };
+        // Brightness as shown, or the previous engine's (never both).
+        let (brightness, brightness_before) = if c.brightness_shown {
+            (c.tone.brightness, 0.)
+        } else {
+            (0., c.tone.brightness)
+        };
+        // Only a curve and Brightness read them.
+        let bends = c.curve_on_screen && !(c.tone_is_neutral() && c.channel_curves_are_neutral());
+        let (tones, white) = if bends || brightness != 0. {
+            screen_tones(config.output_rendering, cube.as_deref())
+        } else {
+            (Vec::new(), 0.)
+        };
         let parameters = GpuParameters {
             source_to_work: packed(spaces::conversion(
                 config.source.primaries,
@@ -448,15 +455,15 @@ impl RenderPlan {
             tone: [c.tone.exposure, 1., c.tone.exposure.exp2(), 0.],
             basic: [
                 [
-                    c.tone.brightness,
+                    brightness_before,
                     c.tone.contrast,
                     c.tone.pivot,
                     c.tone.highlights,
                 ],
-                [c.tone.shadows, c.tone.whites, c.tone.blacks, 0.],
+                [c.tone.shadows, c.tone.whites, c.tone.blacks, brightness],
             ],
             basic_flags: [
-                u32::from(!c.tone.previous_engine_neutral()),
+                u32::from(brightness_before != 0.),
                 u32::from(config.source.reference == ReferenceDomain::Scene),
                 0,
                 0,
@@ -728,6 +735,19 @@ impl RenderPlan {
         // Those controls then see a display picture, so they take the
         // previous engine's path for one, not its RAW path.
         self.parameters.basic_flags[1] = 0;
+        self.domain = Some((input.clone(), output.clone()));
+    }
+
+    /// The transforms a RAW on a camera profile is shown through. Its controls
+    /// stay on scene light; what they need of the screen (how near white a
+    /// colour is, how much of a blue is left) they read through these, as a
+    /// rendered picture's do.
+    pub fn set_shown_through(
+        &mut self,
+        input: &std::sync::Arc<CubeLut>,
+        output: &std::sync::Arc<CubeLut>,
+    ) {
+        self.parameters.domain = [0, input.size, output.size, 0];
         self.domain = Some((input.clone(), output.clone()));
     }
 

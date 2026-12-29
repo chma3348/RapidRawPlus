@@ -6,7 +6,7 @@ import { useUIStore } from '../store/useUIStore';
 import { useSettingsStore } from '../store/useSettingsStore';
 import { useLibraryStore } from '../store/useLibraryStore';
 import { applyToPhotos } from '../utils/applyToPhotos';
-import { Adjustments, COPYABLE_ADJUSTMENT_KEYS, changedV3, v3ForPaste, withLutReading } from '../utils/adjustments';
+import { Adjustments, COPYABLE_ADJUSTMENT_KEYS, changedV3, v3ForPaste, withReadings } from '../utils/adjustments';
 import { Invokes, Panel } from '../components/ui/AppProperties';
 import { debouncedSave } from './useEditorActions';
 import { globalImageCache } from '../utils/ImageLRUCache';
@@ -693,7 +693,7 @@ export function useImageProcessing(
               adjustments.lutInputSpace !== prev.adjustments.lutInputSpace ||
               adjustments.lutSimExposure !== prev.adjustments.lutSimExposure;
             if (reread && includedKeys.includes('lutPath')) delta.lutPath = adjustments.lutPath;
-            delta = withLutReading(delta, adjustments);
+            delta = withReadings(delta, adjustments);
             // Only the v3 settings just changed, and only those the paste choices cover.
             const v3 = v3ForPaste(changedV3(prev.adjustments.v3, adjustments.v3), includedKeys, false);
             if (v3) (delta as Record<string, unknown>).v3 = v3;

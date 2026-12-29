@@ -45,7 +45,7 @@ import { Adjustments, INITIAL_ADJUSTMENTS, ADJUSTMENT_GROUPS } from '../../../ut
 import { mixAdjustments } from '../../../utils/presetMix';
 import { Invokes, OPTION_SEPARATOR, Panel, Preset, SelectedImage } from '../../ui/AppProperties';
 import { useEditorStore } from '../../../store/useEditorStore';
-import { photoOwnedAdjustments, transferableAdjustments } from '../../../utils/photoOwnedAdjustments';
+import { photoOwnedAdjustments, transferableAdjustments, withOwnReading } from '../../../utils/photoOwnedAdjustments';
 import { useUIStore } from '../../../store/useUIStore';
 import { useEditorActions } from '../../../hooks/useEditorActions';
 
@@ -786,7 +786,7 @@ export default function PresetsPanel({ onNavigateToCommunity }: PresetsPanelProp
   const handleIntensityChange = useCallback(
     (preset: Preset, intensity: number) => {
       setPresetIntensity(intensity);
-      const mixed = mixAdjustments(preset.adjustments, intensity);
+      const mixed = mixAdjustments(withOwnReading(preset.adjustments), intensity);
       setAdjustments((prev: Adjustments) => ({
         ...prev,
         ...mixed,

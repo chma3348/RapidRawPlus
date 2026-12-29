@@ -155,6 +155,8 @@ export interface Adjustments {
   aspectRatio: number | null;
   blacks: number;
   brightness: number;
+  /** Brightness bends the tones as shown, beside Exposure; absent on edits saved before it did (see `brightnessSet`). */
+  brightnessShown?: boolean;
   centré: number;
   clarity: number;
   chromaticAberrationBlueYellow: number;
@@ -368,6 +370,8 @@ export interface MaskAdjustments {
   [index: string]: any;
   blacks: number;
   brightness: number;
+  /** Brightness bends the tones as shown, beside Exposure; absent on edits saved before it did (see `brightnessSet`). */
+  brightnessShown?: boolean;
   clarity: number;
   colorGrading: ColorGradingProps;
   colorNoiseReduction: number;
@@ -950,14 +954,28 @@ export const COPYABLE_ADJUSTMENT_KEYS: string[] = [
  * A LUT goes with how it is read: a film simulation taken for an ordinary
  * LUT, or the other way round, gives wrong colours. So wherever a LUT is
  * copied, pasted or kept in a preset, these go too, defaults included.
+ * Brightness likewise goes with which of its two readings it was set in.
  */
-export function withLutReading<T extends object>(settings: T, from: Partial<Adjustments>): T {
-  if (!('lutPath' in settings)) return settings;
+export function withReadings<T extends object>(settings: T, from: Partial<Adjustments>): T {
   return {
     ...settings,
-    lutInputSpace: from.lutInputSpace ?? INITIAL_ADJUSTMENTS.lutInputSpace,
-    lutSimExposure: from.lutSimExposure ?? INITIAL_ADJUSTMENTS.lutSimExposure,
+    ...('brightness' in settings ? { brightnessShown: !!from.brightnessShown } : {}),
+    ...('lutPath' in settings
+      ? {
+          lutInputSpace: from.lutInputSpace ?? INITIAL_ADJUSTMENTS.lutInputSpace,
+          lutSimExposure: from.lutSimExposure ?? INITIAL_ADJUSTMENTS.lutSimExposure,
+        }
+      : {}),
   };
+}
+
+/**
+ * Brightness as its slider sets it. Raised from 0 it bends the tones as shown,
+ * beside Exposure; one saved before that keeps its earlier reading until it is
+ * back at 0.
+ */
+export function brightnessSet(value: number, current: Partial<Adjustments>) {
+  return { brightness: value, brightnessShown: !!current.brightnessShown || !current.brightness };
 }
 
 /**

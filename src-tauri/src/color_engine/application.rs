@@ -1118,6 +1118,8 @@ fn controls_for(edits: &Value, mask: bool) -> Result<Controls> {
     } else {
         serde_json::from_value(edits["v3"].clone()).context("Invalid v3 settings")?
     };
+    // Beside `brightness` itself, which is not one of v3's own.
+    controls.brightness_shown |= edits["brightnessShown"] == true;
     controls.tone = if mask {
         let m = crate::image_processing::get_mask_adjustments_from_json(edits);
         super::controls::Tone {
@@ -2944,9 +2946,19 @@ fn render(
     // rendering. One on the classic look was edited with the earlier ones,
     // and keeps them.
     let raw_tones = crate::formats::is_raw_file(path) && !pair.profile.is_classic();
+    let through = match (raw_tones, &pair.input, &pair.output) {
+        (true, Some(input), Some(output)) => Some((
+            super::cube::CubeLut::load(input)?,
+            super::cube::CubeLut::load(output)?,
+        )),
+        _ => None,
+    };
     let in_domain = |plan: &mut RenderPlan| {
         if raw_tones {
             plan.use_raw_tones();
+        }
+        if let Some((input, output)) = &through {
+            plan.set_shown_through(input, output);
         }
         if let Some((input, output)) = &domain {
             plan.set_shared_display_domain(input, output);
@@ -3403,6 +3415,67 @@ fn scene_key(graded: &image::Rgba32FImage) -> Result<f32> {
     Ok((body.iter().map(|v| v.ln()).sum::<f32>() / body.len().max(1) as f32).exp())
 }
 
+/// The brightest light a picture's key counts: a little under paper white. A
+/// finished picture's white is stored some eighty times brighter, and a blown
+/// sky at that weight took a canyon down by a stop to no avail.
+const METERED_WHITE: f32 = 1.;
+
+/// The picture as `auto_controls` meters it, no light past `METERED_WHITE`.
+fn as_metered(graded: &image::Rgba32FImage) -> image::Rgba32FImage {
+    let weights = luminance_weights();
+    let mut metered = graded.clone();
+    for p in metered.pixels_mut() {
+        let l = p[0] * weights[0] + p[1] * weights[1] + p[2] * weights[2];
+        if l > METERED_WHITE {
+            p.0 = [METERED_WHITE; 4];
+        }
+    }
+    metered
+}
+
+/// Auto's Warmth and Tint: a third of the way to taking out the cast on what
+/// looks like it should be grey, within 25.
+///
+/// The cast is read from the midtones, each counting by how near grey it is
+/// already: a sunset's orange street or yellow sand says nothing about the
+/// light, and averaged in as a cast it was turned blue. With little near grey
+/// to go by, little is done.
+fn auto_white_balance(graded: &image::Rgba32FImage) -> (f32, f32) {
+    /// How far from grey, in stops between channels, still counts by half
+    /// (1/e, to be exact).
+    const NEAR_GREY: f64 = 0.35;
+    /// The share of the midtones near grey that is enough to go by.
+    const ENOUGH: f64 = 0.25;
+    let weights = luminance_weights();
+    let light = |p: &image::Rgba<f32>| p[0] * weights[0] + p[1] * weights[1] + p[2] * weights[2];
+    let Ok(key) = scene_key(&as_metered(graded)) else {
+        return (0., 0.);
+    };
+    let (mut sum, mut near, mut n) = ([0f64; 2], 0f64, 0usize);
+    for p in graded.pixels() {
+        let l = light(p);
+        if l > key / 4. && l < (key * 4.).min(METERED_WHITE) && p.0[..3].iter().all(|v| *v > 0.) {
+            let [r, g, b] = [p[0], p[1], p[2]].map(|v| (v as f64).log2());
+            // How warm, and how green.
+            let (warm, green) = (r - b, g - (r + b) / 2.);
+            let weight = (-(warm * warm + 4. * green * green) / (NEAR_GREY * NEAR_GREY)).exp();
+            sum[0] += weight * warm;
+            sum[1] += weight * green;
+            near += weight;
+            n += 1;
+        }
+    }
+    if n < 100 || near < 1. {
+        return (0., 0.);
+    }
+    let sure = (near / n as f64 / ENOUGH).min(1.);
+    let [warm, green] = sum.map(|v| v / near * sure);
+    (
+        (-warm / 0.012 * 0.35).clamp(-25., 25.) as f32,
+        (green / 0.006 * 0.35).clamp(-25., 25.) as f32,
+    )
+}
+
 /// High-key and low-key pictures are usually meant that way: within half
 /// a stop of mid grey nothing moves, and beyond it only part of the way.
 fn exposure_toward_grey(key: f32) -> f32 {
@@ -3519,12 +3592,12 @@ pub fn auto_hdr_controls(context: &GpuContext, state: &AppState, path: &str) -> 
 /// measured on the picture's scene data rather than its display pixels:
 ///
 /// - exposure brings the log-average luminance (Reinhard's key, over the
-///   1st–99th percentiles so a lamp or a black border does not decide it)
-///   toward mid grey — nothing within half a stop, 60% of the rest, within
+///   1st–99th percentiles so a lamp or a black border does not decide it, and
+///   no light past white) toward mid grey — nothing within half a stop, 60% of the rest, within
 ///   ±2 stops, because most high- and low-key pictures are meant that way;
-/// - white balance is a grey-world estimate over the midtones at a third of
-///   its strength, within ±25, because a sunset or a bar is not supposed to
-///   be grey;
+/// - white balance goes a third of the way to taking the cast off whatever is
+///   nearly grey already ([`auto_white_balance`]), because a sunset or a bar
+///   is not supposed to be grey;
 /// - highlights and shadows pull in what still clips or crushes once that
 ///   exposure is applied.
 ///
@@ -3538,30 +3611,8 @@ pub fn auto_controls(
     let neutral = ungraded(edits);
     let frame = render_file_with_capture(context, state, path, &neutral, Some(512), true)?;
     let graded = frame.stages.context("Missing analysis stage")?.graded;
-    let weights = luminance_weights();
-    let key = scene_key(&graded)?;
-    let exposure = exposure_toward_grey(key);
-
-    // Grey world, in cone-ish RGB, over pixels within two stops of the key.
-    let (mut sum, mut n) = ([0f64; 3], 0usize);
-    for p in graded.pixels() {
-        let l = p[0] * weights[0] + p[1] * weights[1] + p[2] * weights[2];
-        if l > key / 4. && l < key * 4. && p.0[..3].iter().all(|v| *v > 0.) {
-            for c in 0..3 {
-                sum[c] += (p[c] as f64).ln();
-            }
-            n += 1;
-        }
-    }
-    let (temperature, tint) = if n > 100 {
-        let [r, g, b] = sum.map(|v| v / n as f64);
-        let ln2 = std::f64::consts::LN_2;
-        let t = -((r - b) / ln2) / 0.012 * 0.35;
-        let k = ((g - (r + b) / 2.) / ln2) / 0.006 * 0.35;
-        (t.clamp(-25., 25.) as f32, k.clamp(-25., 25.) as f32)
-    } else {
-        (0., 0.)
-    };
+    let exposure = exposure_toward_grey(scene_key(&as_metered(&graded))?);
+    let (temperature, tint) = auto_white_balance(&graded);
 
     // What clips or crushes once exposed. The Exposure slider reads in stops.
     let ev_shift = exposure;
@@ -3695,6 +3746,51 @@ pub fn preview_bytes_sized(
 #[cfg(test)]
 mod zone_key_tests {
     use super::*;
+
+    /// 60 by 60, by a function of the row and column, each 0..1.
+    fn picture(f: impl Fn(f32, f32) -> [f32; 3]) -> image::Rgba32FImage {
+        image::ImageBuffer::from_fn(60, 60, |x, y| {
+            let [r, g, b] = f(x as f32 / 59., y as f32 / 59.);
+            image::Rgba([r, g, b, 1.])
+        })
+    }
+
+    #[test]
+    fn auto_takes_out_a_cast_and_leaves_a_sunset() {
+        // Greys and some colour under a blue light, then under a warm one.
+        let room = |cast: [f32; 3]| {
+            picture(move |x, y| {
+                let l = 0.05 + 0.4 * x;
+                let own = if y > 0.7 { [1.5, 0.9, 0.5] } else { [1.; 3] };
+                std::array::from_fn(|c| l * own[c] * cast[c])
+            })
+        };
+        let (warmth, _) = auto_white_balance(&room([0.9, 1., 1.12]));
+        assert!(warmth > 4., "a blue cast got {warmth}");
+        let (warmth, _) = auto_white_balance(&room([1.12, 1., 0.9]));
+        assert!(warmth < -4., "a warm cast got {warmth}");
+        let (_, tint) = auto_white_balance(&room([1., 1.12, 1.]));
+        assert!(tint > 4., "a green cast got {tint}");
+        let (warmth, tint) = auto_white_balance(&room([1.; 3]));
+        assert!(warmth.abs() < 1.5 && tint.abs() < 1.5, "{warmth} {tint}");
+        // Sand and orange walls: their own colour, not the light's.
+        let sunset = picture(|x, y| [0.3 + 0.5 * x, 0.12 + 0.2 * x, 0.02 + 0.06 * y]);
+        let (warmth, tint) = auto_white_balance(&sunset);
+        assert!(warmth.abs() < 3. && tint.abs() < 3., "{warmth} {tint}");
+    }
+
+    #[test]
+    fn a_blown_sky_does_not_darken_the_ground() {
+        let under = |sky: f32| {
+            let photo = picture(move |x, y| [if y < 0.4 { sky } else { 0.05 + 0.2 * x }; 3]);
+            exposure_toward_grey(scene_key(&as_metered(&photo)).unwrap())
+        };
+        // White, and white as a finished picture stores it.
+        assert_eq!(under(1.), under(80.));
+        assert!(under(80.) > -0.5, "{}", under(80.));
+        let night = picture(|x, _| [0.002 + 0.02 * x; 3]);
+        assert!(exposure_toward_grey(scene_key(&as_metered(&night)).unwrap()) > 1.);
+    }
     #[test]
     fn box_mean_matches_a_direct_average() {
         let (w, h, r) = (13usize, 9usize, 3usize);

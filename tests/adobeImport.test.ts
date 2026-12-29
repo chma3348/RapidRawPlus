@@ -123,10 +123,10 @@ test('a full Lightroom edit comes across in the engine’s terms', () => {
         Vibrance: '+15',
         HueAdjustmentBlue: '-50',
         SaturationAdjustmentOrange: '-20',
-        ColorGradeShadowHue: '210',
-        ColorGradeShadowSat: '18',
-        ColorGradeHighlightHue: '45',
-        ColorGradeHighlightSat: '12',
+        SplitToningShadowHue: '210',
+        SplitToningShadowSaturation: '18',
+        SplitToningHighlightHue: '45',
+        SplitToningHighlightSaturation: '12',
         PostCropVignetteAmount: '-25',
         LensProfileEnable: '1',
         HasCrop: 'True',
@@ -146,10 +146,12 @@ test('a full Lightroom edit comes across in the engine’s terms', () => {
   assert.deepEqual(adj.crop, { unit: 'px', x: 600, y: 400, width: 4800, height: 3200 });
   assert.ok(adj.v3.temperature > 10);
   assert.equal(adj.v3.vibrance, 15);
-  assert.deepEqual(adj.v3.bands[5], [-15, 0, 0]);
+  // Blue turns 0.78 degrees a step, measured on Lightroom's exports.
+  assert.deepEqual(adj.v3.bands[5], [-39, 0, 0]);
   assert.deepEqual(adj.v3.bands[1], [0, -20, 0]);
-  assert.deepEqual(adj.v3.grading[1], [210, 18, 0]);
-  assert.deepEqual(adj.v3.grading[3], [45, 12, 0]);
+  // A wheel's hue lands 12 degrees further round here.
+  assert.deepEqual(adj.v3.grading[1], [222, 18, 0]);
+  assert.deepEqual(adj.v3.grading[3], [57, 12, 0]);
   assert.equal(adj.v3.detail.clarity, 20);
   assert.equal(adj.v3.effects.vignette_amount, -25);
   assert.equal(adj.importedFrom.app, 'Lightroom');

@@ -156,14 +156,12 @@ fn decode_profiled(bytes: &[u8], own_orientation: bool) -> Result<DecodedFrame> 
     // TIFF it is smaller than the embedded ICC profile, which then silently
     // reads as absent — and a wide-gamut file as sRGB.
     reader.no_limits();
+    // A Targa file has nothing at its start to know it by; its own reader
+    // checks its header.
+    if reader.format().is_none() {
+        reader.set_format(ImageFormat::Tga);
+    }
     let format = reader.format().context("Unrecognized photo format")?;
-    ensure!(
-        matches!(
-            format,
-            ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Tiff | ImageFormat::WebP
-        ),
-        "Automatic v3 interpretation supports PNG, JPEG, TIFF, WebP, HEIC, AVIF and PSD; RAW and HDR formats need their dedicated adapters"
-    );
     // 16-bit floating-point TIFFs (frames exported from video and HDR
     // tools) are refused by the image crate's TIFF decoder; decode them with
     // the half-float reader, taking the profile and orientation from the file.
@@ -185,6 +183,15 @@ fn decode_profiled(bytes: &[u8], own_orientation: bool) -> Result<DecodedFrame> 
     // profile at all — which would misread every wide-gamut TIFF as sRGB.
     let icc = match icc {
         None if format == ImageFormat::Tiff => tiff_icc_profile(bytes),
+        // These hold light itself, not values for a screen.
+        None if matches!(format, ImageFormat::OpenExr | ImageFormat::Hdr) => {
+            let mut linear = ColorProfile::new_srgb();
+            linear.cicp = None;
+            linear.red_trc = Some(ToneReprCurve::Parametric(vec![1.0]));
+            linear.green_trc = linear.red_trc.clone();
+            linear.blue_trc = linear.red_trc.clone();
+            Some(linear.encode()?)
+        }
         found => found,
     };
     if format == ImageFormat::Png {
@@ -506,6 +513,42 @@ mod tests {
         }
         out.extend_from_slice(&data);
         out
+    }
+
+    /// Whatever the library lists the editor must open, and alike.
+    #[test]
+    fn every_listed_image_format_opens() {
+        use image::{DynamicImage, ImageFormat::*};
+        let photo = DynamicImage::ImageRgb8(image::RgbImage::from_fn(16, 12, |x, y| {
+            image::Rgb([(x * 15) as u8, (y * 20) as u8, 128])
+        }));
+        let open = |image: &DynamicImage, format| {
+            let mut file = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut file, format).unwrap();
+            decode_profiled_photo(&file.into_inner()).unwrap_or_else(|e| panic!("{format:?}: {e}"))
+        };
+        let want = open(&photo, Png).pixels;
+        for format in [Bmp, Tiff, WebP, Tga, Ico, Qoi, Pnm, OpenExr, Hdr] {
+            let image = match format {
+                OpenExr | Hdr => {
+                    let mut light = photo.to_rgb32f();
+                    for v in light.iter_mut() {
+                        *v = crate::color_engine::spaces::decode(*v as f64, super::Transfer::Srgb)
+                            as f32;
+                    }
+                    DynamicImage::ImageRgb32F(light)
+                }
+                Ico => DynamicImage::ImageRgba8(photo.to_rgba8()),
+                _ => photo.clone(),
+            };
+            let got = open(&image, format).pixels;
+            let worst = got.iter().zip(want.iter()).map(|(a, b)| (a - b).abs());
+            let worst = worst.fold(0f32, f32::max);
+            assert!(worst < 0.01, "{format:?} is off by {worst}");
+        }
+        // Few colours, so only that it opens.
+        assert_eq!(open(&photo, Gif).pixels.dimensions(), (16, 12));
+        assert!(decode_profiled_photo(b"not a photograph at all").is_err());
     }
 
     #[test]

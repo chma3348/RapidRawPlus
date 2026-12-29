@@ -47,6 +47,9 @@ const LUMA_FLOOR: f32 = 0.08;
 fn eased(v: f32, knee: f32, floor_: f32) -> f32 {
     return floor_ + (knee - floor_) * exp((v - knee) / (knee - floor_));
 }
+/// Is this a finished picture, whose white stands far above its other tones: a
+/// JPEG, or a RAW as its camera profile shows it?
+fn is_finished() -> bool { return parameters.domain.y > 0u; }
 fn own_grey(rgb: vec3<f32>) -> f32 {
     return dot(max(rgb, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
 }
@@ -64,11 +67,14 @@ fn editable(rgb: vec3<f32>) -> Editable {
     if grey <= 1e-6 { return Editable(lms_to_lab(cube_root(cones)), grey, 1.0, -1e6, 0.0); }
     let r = least / grey;
     var spent = 0.0;
-    if parameters.domain.x == 1u && rgb.b > max(rgb.r, rgb.g) {
+    if is_finished() && rgb.b > max(rgb.r, rgb.g) {
         // The strongest blues at any brightness, and any blue near full
         // brightness: a sky in a JPEG.
         let blue = smoothstep(0.0, 0.4, 1.0 - max(rgb.r, rgb.g) / rgb.b);
-        let bright = smoothstep(0.5, 0.9, to_display_domain(rgb).b);
+        // A RAW's darker blues rise as they gain colour and its bright ones
+        // fall, so it goes from the one to the other over a longer way.
+        let from_to = select(vec2<f32>(0.1, 0.7), vec2<f32>(0.5, 0.9), parameters.domain.x == 1u);
+        let bright = smoothstep(from_to.x, from_to.y, to_display_domain(rgb).b);
         spent = max(1.0 - smoothstep(0.25, 0.45, r), bright * blue);
     }
     if r >= CONE_KNEE { return Editable(lms_to_lab(cube_root(cones)), grey, 1.0, CONE_KNEE, spent); }
@@ -116,7 +122,7 @@ fn boost_on_screen(rgb: vec3<f32>, saturate_by: f32, lighten: f32) -> vec3<f32> 
 /// for a great range of light, so a tint of one step in 255 there would
 /// otherwise come out as pure colour.
 fn colour_room(rgb: vec3<f32>) -> f32 {
-    if parameters.domain.x != 1u { return 1.0; }
+    if !is_finished() { return 1.0; }
     let shown = to_display_domain(rgb);
     return 1.0 - smoothstep(0.6, 1.0, min(shown.r, min(shown.g, shown.b)));
 }
@@ -201,6 +207,28 @@ fn screen_curve(v: f32, which: u32) -> f32 {
     let bent = (2.0*t*t*t - 3.0*t*t + 1.0) * a.x + (t*t*t - 2.0*t*t + t) * a.y * 0.25
         + (-2.0*t*t*t + 3.0*t*t) * b.x + (t*t*t - t*t) * b.y * 0.25;
     return decode_component(x + value_shown_at(bent) - value_shown_at(tone), 2u);
+}
+
+// Brightness: the midtones on screen, black and white kept, by one gain on all
+// channels so the colour stays its own. It is judged as Exposure is, by weights
+// that are all positive, and runs after it.
+fn brightness_shown(rgb: vec3<f32>) -> vec3<f32> {
+    let amount = parameters.basic[1].w;
+    if amount == 0.0 { return rgb; }
+    let y = own_grey(rgb);
+    if y <= 1e-6 { return rgb; }
+    let x = encode_intermediate(y);
+    let at = clamp(x, 0.0, parameters.screen_white.x) * 256.0;
+    let step = min(u32(at), 255u);
+    let tone = mix(screen_tone(step), screen_tone(step + 1u), at - f32(step));
+    let light = srgb_to_linear(vec3<f32>(tone)).x;
+    // The previous engine's strength: most of it bends the midtones, a little
+    // is plain gain.
+    let k = exp2(-amount * 0.95 * 1.2);
+    let bent = clamp(light / (light + (1.0 - light) * k) * exp2(amount * 0.05), 0.0, 1.0);
+    let moved = linear_to_srgb(vec3<f32>(bent)).x;
+    let aim = decode_intermediate(x + value_shown_at(moved) - value_shown_at(tone));
+    return rgb * (max(aim, 0.0) / y);
 }
 
 // The Basic panel, shared with the previous engine and run through its own
@@ -564,6 +592,7 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
     // The previous engine's controls see the picture as the zones left it.
     var rgb=basic_v2(toned, lifted_neighbourhood(tonal, seen), lifted_neighbourhood(structure, seen));
     rgb=apply_exposure_shape(rgb, toned);
+    rgb=brightness_shown(rgb);
     // After Exposure, as in Lightroom, so the pivot follows the exposed picture.
     rgb=apply_contrast(rgb);
     let y=work_luminance(rgb);
@@ -671,7 +700,14 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
     if delta.y<0.0 { band_chroma=max(1.0+delta.y*sat_reach,0.0); }
     // Darkening eases off toward white too: there the least tint reads as a
     // vivid colour, and pale skies came out in solid patches.
-    let band_lightness=select(MIXER_LIGHTEN,MIXER_DARKEN*room,delta.z<0.0)*vivid;
+    // And a bright pastel holds a lot of colour as light but looks pale: it is
+    // darkened as what it looks like, or lilac ends darker than purple.
+    var darkens=vivid;
+    if delta.z<0.0 && is_finished() {
+        let shown=to_lab_srgb(max(to_display_domain(rgb),vec3<f32>(0.0)));
+        darkens=min(vivid,pow(min(length(shown.yz)/0.12,1.0),1.3));
+    }
+    let band_lightness=select(MIXER_LIGHTEN*vivid,MIXER_DARKEN*room*darkens,delta.z<0.0);
     vibrance=1.0+(vibrance-1.0)*select(1.0,room,vibrance>1.0);
     // The share of a boost made on screen values: a strong blue's, in a
     // finished picture.

@@ -62,12 +62,12 @@ test('preset intensity fades detail toward neutral, threshold included', () => {
   const preset = { ...defaultV3Controls(), detail: { ...defaultV3Controls().detail, clarity: 80, threshold: 55 } };
   const half = mixV3Controls(preset, 50);
   assert.equal(half.detail.clarity, 40);
-  assert.equal(half.detail.threshold, 35);
+  assert.equal(half.detail.threshold, (defaultV3Controls().detail.threshold + 55) / 2);
   assert.deepEqual(mixV3Controls(preset, 0).detail, defaultV3Controls().detail);
-  // Older presets saved before detail existed still load as neutral detail.
+  // A preset without detail settings brings none: a RAW keeps its default sharpening.
   const legacy = { ...defaultV3Controls() };
   delete legacy.detail;
-  assert.deepEqual(mixV3Controls(legacy, 100).detail, defaultV3Controls().detail);
+  assert.equal(mixV3Controls(legacy, 100).detail, undefined);
 });
 
 test('preset intensity fades effect amounts but keeps their shape', () => {

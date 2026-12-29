@@ -241,6 +241,10 @@ pub struct Controls {
     /// encodings above: their right-hand end sits at the scene's white, well
     /// short of the brightest tones on screen.
     pub curve_on_screen: bool,
+    /// Brightness bends the tones on screen, after Exposure. Off for edits
+    /// saved before that: there any Exposure cancelled it, and on a RAW it
+    /// only reached the tones below the scene's 1.
+    pub brightness_shown: bool,
     pub ranges: Vec<ColorRange>,
     /// Spatial controls, applied as their own stage before the pointwise GPU
     /// pass. Older v3 settings without this load as neutral.
@@ -269,6 +273,7 @@ impl Default for Controls {
             curve: Self::IDENTITY_CURVE,
             channel_curves: [Self::IDENTITY_CURVE; 3],
             curve_on_screen: false,
+            brightness_shown: false,
             ranges: Vec::new(),
             detail: super::detail::Detail::default(),
             effects: Effects::default(),
@@ -376,6 +381,7 @@ impl Controls {
                         ..Tone::default()
                     },
                     curve_on_screen: self.curve_on_screen,
+                    brightness_shown: self.brightness_shown,
                     ranges: self.ranges.clone(),
                     detail: self.detail.clone(),
                     effects: self.effects.clone(),

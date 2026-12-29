@@ -17,7 +17,7 @@ import {
   v3ForPaste,
   mergePastedV3,
   lutReadingFor,
-  withLutReading,
+  withReadings,
 } from '../utils/adjustments';
 import { Invokes } from '../components/ui/AppProperties';
 import { globalImageCache } from '../utils/ImageLRUCache';
@@ -253,7 +253,7 @@ export function useEditorActions() {
       // How a LUT is read goes with a LUT, and never without one.
       delete adjustmentsToApply.lutInputSpace;
       delete adjustmentsToApply.lutSimExposure;
-      adjustmentsToApply = withLutReading(adjustmentsToApply, copiedAdjustments);
+      adjustmentsToApply = withReadings(adjustmentsToApply, copiedAdjustments);
 
       // The new engine's settings that the chosen groups cover (Warmth with
       // White balance, its sharpening with Sharpness…), merged into each

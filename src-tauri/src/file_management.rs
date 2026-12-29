@@ -27,9 +27,8 @@ use crate::app_settings::*;
 use crate::exif_processing;
 use crate::formats::{is_supported_image_file, is_supported_media_file, is_video_file};
 use crate::gpu_processing;
-use crate::image_loader;
 use crate::image_processing::GpuContext;
-use crate::image_processing::{ImageMetadata, auto_results_to_json, perform_auto_analysis};
+use crate::image_processing::ImageMetadata;
 use crate::preset_converter;
 use crate::tagging::COLOR_TAG_PREFIX;
 
@@ -2794,6 +2793,24 @@ fn merge_pasted_v3(target: &mut Value, pasted: &Value) {
     }
 }
 
+/// Auto Adjust's settings over a photo's own: only the ones it finds, v3's
+/// laid in one by one.
+fn lay_auto_over(adjustments: &mut Value, found: &Value) {
+    if !adjustments.is_object() {
+        *adjustments = serde_json::json!({});
+    }
+    let (Some(own), Some(found)) = (adjustments.as_object_mut(), found.as_object()) else {
+        return;
+    };
+    for (key, value) in found {
+        if key == "v3" {
+            merge_pasted_v3(own.entry("v3").or_insert(Value::Null), value);
+        } else {
+            own.insert(key.clone(), value.clone());
+        }
+    }
+}
+
 /// Make the thumbnails of a batch just changed (pasted, reset, auto)
 /// again, at most as many at once as thumbnails are made with.
 fn rerender_batch_thumbnails(app_handle: &AppHandle, settings: &AppSettings, paths: &[String]) {
@@ -3157,62 +3174,31 @@ pub async fn apply_auto_adjustments_to_paths(
         // once as thumbnails are made with.
         in_batch_pool(&settings, || {
             paths.par_iter().for_each(|path| {
-                // Writes the auto adjustments into the sidecar; the picture it
-                // decoded on the way is not needed again.
-                let _: Option<DynamicImage> = (|| -> Result<DynamicImage, String> {
-                    let (source_path, sidecar_path) = parse_virtual_path(path);
-                    let source_path_str = source_path.to_string_lossy().to_string();
-
-                    let file_bytes = fs::read(&source_path).map_err(|e| e.to_string())?;
-                    let image = image_loader::load_base_image_from_bytes(
-                        &file_bytes,
-                        &source_path_str,
-                        true,
-                        &settings,
-                        None,
+                // As the editor's own Auto Adjust finds them, from the photo's
+                // saved edits, laid over those.
+                let applied = (|| -> Result<(), String> {
+                    let (_, sidecar_path) = parse_virtual_path(path);
+                    let context = gpu_context.as_ref().ok_or("No graphics device")?;
+                    let mut edits = crate::exif_processing::load_sidecar(&sidecar_path).adjustments;
+                    if edits.is_null() {
+                        edits = serde_json::json!({});
+                    }
+                    let found = crate::color_engine::application::auto_controls(
+                        context, &state, path, &edits,
                     )
-                    .map_err(|e| e.to_string())?;
-
-                    let auto_results = perform_auto_analysis(&image);
-                    let auto_adjustments_json = auto_results_to_json(&auto_results);
-
-                    crate::exif_processing::modify_sidecar(&sidecar_path, |existing_metadata| {
-                        if existing_metadata.adjustments.is_null() {
-                            existing_metadata.adjustments = serde_json::json!({});
-                        }
-
-                        if let (Some(existing_map), Some(auto_map)) = (
-                            existing_metadata.adjustments.as_object_mut(),
-                            auto_adjustments_json.as_object(),
-                        ) {
-                            for (k, v) in auto_map {
-                                if k == "sectionVisibility" {
-                                    if let Some(existing_vis_val) = existing_map.get_mut(k) {
-                                        if let (Some(existing_vis), Some(auto_vis)) =
-                                            (existing_vis_val.as_object_mut(), v.as_object())
-                                        {
-                                            for (vis_k, vis_v) in auto_vis {
-                                                existing_vis.insert(vis_k.clone(), vis_v.clone());
-                                            }
-                                        }
-                                    } else {
-                                        existing_map.insert(k.clone(), v.clone());
-                                    }
-                                } else {
-                                    existing_map.insert(k.clone(), v.clone());
-                                }
-                            }
-                        }
-
+                    .map_err(|e| format!("{e:#}"))?;
+                    crate::exif_processing::modify_sidecar(&sidecar_path, |existing| {
+                        lay_auto_over(&mut existing.adjustments, &found);
                         if enable_xmp_sync {
-                            crate::xmp::push(path, existing_metadata, create_xmp_if_missing);
+                            crate::xmp::push(path, existing, create_xmp_if_missing);
                         }
                         true
                     })?;
-                    Ok(image)
-                })()
-                .map_err(|e| eprintln!("Failed to apply auto adjustments to {}: {}", path, e))
-                .ok();
+                    Ok(())
+                })();
+                if let Err(e) = applied {
+                    log::warn!("Auto Adjust left {path} as it was: {e}");
+                }
 
                 let result = generate_single_thumbnail_and_cache(
                     path,
@@ -4525,6 +4511,26 @@ mod paste_tests {
         let mut fresh = Value::Null;
         merge_pasted_v3(&mut fresh, &serde_json::json!({"temperature": 25}));
         assert_eq!(fresh, serde_json::json!({"temperature": 25}));
+
+        // Auto Adjust on many photos keeps everything it does not set itself.
+        let mut photo = serde_json::json!({
+            "contrast": 12, "brightness": 1, "exposure": 0.3,
+            "v3": {"saturation": 8, "temperature": 3, "detail": {"clarity": 10}},
+        });
+        lay_auto_over(
+            &mut photo,
+            &serde_json::json!({"exposure": 0.8, "highlights": -20, "v3": {"temperature": -4, "tint": 2}}),
+        );
+        assert_eq!(
+            photo,
+            serde_json::json!({
+                "contrast": 12, "brightness": 1, "exposure": 0.8, "highlights": -20,
+                "v3": {"saturation": 8, "temperature": -4, "tint": 2, "detail": {"clarity": 10}},
+            })
+        );
+        let mut untouched = Value::Null;
+        lay_auto_over(&mut untouched, &serde_json::json!({"exposure": 0.8}));
+        assert_eq!(untouched, serde_json::json!({"exposure": 0.8}));
 
         // A pasted curve keeps the photo's others when they are read alike,
         // and replaces them when they are not.

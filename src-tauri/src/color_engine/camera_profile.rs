@@ -1181,9 +1181,12 @@ fn with_headroom(
     ceiling: f32,
 ) -> [f32; 3] {
     const HEADROOM: f32 = 2.0;
-    /// Where the darker development starts to take over, and has.
+    /// Where the darker development starts to take over, and has: by how
+    /// bright the pixel is, and by its weakest channel.
     const FROM: f32 = 0.7;
     const TO: f32 = 0.96;
+    const PALE: f32 = 0.4;
+    const WHITE: f32 = 1.0;
     /// How far the light shown as almost white is above the darker one's.
     const LIFT: f32 = 6.0;
     /// How much further where every channel clipped: brighter than it reads.
@@ -1198,7 +1201,11 @@ fn with_headroom(
         let t = ((v - from) / (to - from)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
-    let near_white = ease(luma(picture), FROM, TO);
+    // White is every channel, not only a high reading: a lime or a sky blue
+    // reads as bright as a pale cloud, and lifted as one it left the profile's
+    // colour for a washed-out ring round every such lamp.
+    let weakest = picture[0].min(picture[1]).min(picture[2]);
+    let near_white = ease(luma(picture), FROM, TO) * ease(weakest, PALE, WHITE);
     if near_white <= 0.0 {
         return light;
     }
@@ -1488,6 +1495,40 @@ mod tests {
         // Once red has filled up too it is white.
         let c = with_headroom(&d, &shown, [1.0, 1.0, 1.9], 1.0);
         assert!((c[2] / c[1] - 1.0).abs() < 0.05, "{c:?}");
+    }
+
+    /// A lime or a sky-blue lamp reads as bright as a cloud but is not near
+    /// white. Lifted as one, it was washed out in a ring round every lamp.
+    #[test]
+    fn a_vivid_lamp_keeps_the_profiles_colour_however_bright() {
+        let d = development();
+        let shown = |c: [f32; 3]| c;
+        let mut vivid = 0;
+        for hue in 0..24 {
+            let hue = hue as f32 / 4.0;
+            let pure =
+                [0.0, 4.0, 2.0].map(|o| (((hue + o) % 6.0 - 3.0).abs() - 1.0).clamp(0.0, 1.0));
+            for floor in [0.02, 0.06, 0.15, 0.4] {
+                let mut last = 0.0;
+                for i in 1..=100 {
+                    let light = i as f32 / 50.0;
+                    let camera = std::array::from_fn(|c| {
+                        [2.0, 1.0, 1.6][c] * light * (floor + (1.0 - floor) * pure[c])
+                    });
+                    let picture = d.pixel(camera);
+                    let now = with_headroom(&d, &shown, camera, 1.0);
+                    if picture.iter().any(|v| *v < 0.4) {
+                        vivid += usize::from(luma(picture) > 0.7);
+                        assert_eq!(now, picture, "{camera:?}");
+                    }
+                    assert!(now.iter().all(|v| v.is_finite()), "{camera:?}: {now:?}");
+                    let now = luma(now);
+                    assert!(now > 0.97 * last, "a dark ring at {camera:?}");
+                    last = now;
+                }
+            }
+        }
+        assert!(vivid > 50, "only {vivid} bright vivid colours were tried");
     }
 
     #[test]

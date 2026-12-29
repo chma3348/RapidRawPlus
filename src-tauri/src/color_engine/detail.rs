@@ -34,6 +34,23 @@ use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+/// Scene light as it reaches the screen, near enough for light to be scattered
+/// by it: its own up to a bright midtone, then easing into white at 1. A lamp or
+/// a window is stored many times brighter than white (about 80 in a finished
+/// picture), and a few percent of that would flood what is around it.
+fn as_shown(light: f32) -> f32 {
+    const KNEE: f32 = 0.5;
+    if light <= KNEE {
+        return light;
+    }
+    let over = (light - KNEE) / (1. - KNEE);
+    KNEE + (1. - KNEE) * over / (1. + over)
+}
+
+/// Colour noise reduction eases off over this light (a pixel's brightest
+/// channel), a little under white to a little over.
+const NOISE_FREE: [f32; 2] = [0.5, 1.5];
+
 /// Radii, in full-resolution pixels, matching the previous engine's.
 const SHARPEN_SIGMA: f32 = 1.0;
 const STRUCTURE_SIGMA: f32 = 40.0;
@@ -856,12 +873,13 @@ fn process(
     // Negative Dehaze scatters light: a share mixed toward a fine and a broad
     // blur, in linear light, so bright areas glow into their surroundings and
     // fine detail goes soft first, as Lightroom's does (measured: at -100 it
-    // keeps 40% of the finest detail and 55% of the broadest).
+    // keeps 40% of the finest detail and 55% of the broadest). What scatters is
+    // the light as shown (`as_shown`), where a window is only white.
     let scattered;
     let rgba = match plan.haze {
         Some((fine, broad, [f_fine, f_broad])) => {
             let channels: Vec<Vec<f32>> = (0..4)
-                .map(|c| (0..pixels).map(|i| rgba[i * 4 + c]).collect())
+                .map(|c| (0..pixels).map(|i| as_shown(rgba[i * 4 + c])).collect())
                 .collect();
             let blurred_fine: Vec<Vec<f32>> = channels[..3]
                 .iter()
@@ -874,9 +892,9 @@ fn process(
             let mut out = rgba.to_vec();
             out.par_chunks_mut(4).enumerate().for_each(|(i, px)| {
                 for c in 0..3 {
-                    px[c] = px[c] * (1.0 - f_fine - f_broad)
-                        + blurred_fine[c][i] * f_fine
-                        + blurred_broad[c][i] * f_broad;
+                    let own = channels[c][i];
+                    px[c] +=
+                        (blurred_fine[c][i] - own) * f_fine + (blurred_broad[c][i] - own) * f_broad;
                 }
             });
             scattered = out;
@@ -1039,14 +1057,27 @@ fn process(
 
     // Colour: opponent colour in cube-root light, smoothed, and each pixel
     // rebuilt at its own luminance, so colour noise reduction cannot change
-    // brightness at all.
+    // brightness at all. Light past white counts as shown (`as_shown`): the
+    // core of a lamp, stored many times brighter, spilled its colour over its
+    // rim and drew a ring there.
     let lit = |i: usize| luminance[i] > 1e-6;
+    let within_white = |px: &[f32]| {
+        let most = px[0].max(px[1]).max(px[2]);
+        if most > 0. {
+            (as_shown(most) / most).cbrt()
+        } else {
+            1.
+        }
+    };
     let root = root_for(full_colour);
     let opponent: Option<[Vec<f32>; 2]> = plan.colour.as_ref().map(|nr| {
         let channel = |c: usize| -> Vec<f32> {
             (0..pixels)
                 .into_par_iter()
-                .map(|i| root(rgba[i * 4 + c]) - root(rgba[i * 4 + 1]))
+                .map(|i| {
+                    let px = &rgba[i * 4..i * 4 + 3];
+                    (root(px[c]) - root(px[1])) * within_white(px)
+                })
                 .collect()
         };
         // The fine stage, steered by luminance (its statistics shared by both
@@ -1087,18 +1118,31 @@ fn process(
             return;
         }
         let y = (graded[i].exp2() - LOG_FLOOR).max(0.0);
+        let colour = opponent.as_ref().map(|[o1, o2]| {
+            let scale = within_white(px);
+            // Near white there is no colour noise to speak of, and the least
+            // change of colour shows: a clipped light's rim keeps its own.
+            let most = px[0].max(px[1]).max(px[2]);
+            let t = ((most - NOISE_FREE[0]) / (NOISE_FREE[1] - NOISE_FREE[0])).clamp(0., 1.);
+            let keep = t * t * (3. - 2. * t);
+            let green = root(px[1]);
+            [(o1[i], px[0]), (o2[i], px[2])].map(|(smooth, own)| {
+                let smooth = smooth / scale;
+                smooth + (root(own) - green - smooth) * keep
+            })
+        });
         // Every colour rebuilt the same way, the strongest blues included: to
         // its real luminance, which an eased one only stands in for.
-        if full_colour && let Some([o1, o2]) = &opponent {
+        if full_colour && let Some([o1, o2]) = colour {
             let ratio = y / luminance[i];
             let own = weights[0] * px[0] + weights[1] * px[1] + weights[2] * px[2];
             let start = px[1].cbrt();
-            px[..3].copy_from_slice(&rebuild_signed(o1[i], o2[i], own * ratio, start, weights));
+            px[..3].copy_from_slice(&rebuild_signed(o1, o2, own * ratio, start, weights));
             return;
         }
-        match &opponent {
+        match colour {
             Some([o1, o2]) if !brightness(px, weights).1 => {
-                match rebuild(o1[i], o2[i], y, weights) {
+                match rebuild(o1, o2, y, weights) {
                     Some(rgb) => px[..3].copy_from_slice(&rgb),
                     // Its own colour at the new luminance instead.
                     None => {
@@ -2322,6 +2366,46 @@ mod tests {
         }
     }
 
+    /// A clipped lamp's rim runs from white to its own colour over a few
+    /// pixels: smoothed there, its colour swung and drew a ring. Past white it
+    /// keeps its own.
+    #[test]
+    fn colour_noise_reduction_draws_no_ring_round_a_blown_lamp() {
+        let lamp = image(200, 200, |x, y| {
+            let r = (x as f32 - 99.5).hypot(y as f32 - 99.5);
+            let light = 60. * (-r / 14.).exp();
+            // Azure, with red filling up toward the core.
+            let red = 0.6 * (1. - r / 40.).clamp(0., 1.);
+            let speck = 0.02 * noise(x, y);
+            [
+                light * red + 0.03 + speck,
+                light * 0.8 + 0.03,
+                light + 0.03 - speck,
+            ]
+        });
+        let mut after = lamp.clone();
+        let detail = Detail {
+            color_noise: 25.,
+            ..Detail::default()
+        };
+        let its = Whole {
+            noise: Some(0.02),
+            full_colour: true,
+            ..Whole::default()
+        };
+        apply(&mut after, &detail, SRGB_Y, 1., its);
+        let mut rim = 0;
+        for (a, b) in lamp.pixels().zip(after.pixels()) {
+            if a[2] > 1.5 {
+                rim += 1;
+                for c in 0..3 {
+                    assert!((a[c] - b[c]).abs() < 0.01 * a[2], "{a:?} became {b:?}");
+                }
+            }
+        }
+        assert!(rim > 1000);
+    }
+
     #[test]
     fn the_signed_rebuild_finds_every_colour() {
         for r in -4..8 {
@@ -2503,6 +2587,32 @@ mod tests {
     /// A mask's Dehaze on a brightened photo does what the whole photo's
     /// Dehaze before the brightening does, also where the brightening eased
     /// off toward white.
+    /// A window in a dark room is stored some eighty times brighter than
+    /// white. Haze scattered by that much light was a glowing blob round it.
+    #[test]
+    fn haze_round_a_window_is_that_of_a_white_wall() {
+        let room = |window: f32| {
+            let mut picture = image(400, 300, |x, y| {
+                let inside = (150..250).contains(&x) && (100..200).contains(&y);
+                [if inside { window } else { 0.05 }; 3]
+            });
+            let detail = Detail {
+                dehaze: -50.,
+                ..Detail::default()
+            };
+            apply(&mut picture, &detail, SRGB_Y, 1., Whole::default());
+            picture
+        };
+        let (white, blown) = (room(1.), room(80.));
+        let at = |p: &image::Rgba32FImage, x: u32| p.get_pixel(x, 150)[1];
+        assert!(at(&white, 147) > 1.05 * 0.05, "no haze at all");
+        for x in [20, 80, 120, 140, 147] {
+            let (white, blown) = (at(&white, x), at(&blown, x));
+            assert!(blown < 1.6 * white, "at {x}: {blown} beside {white}");
+        }
+        assert!(at(&blown, 200) > 40., "the window itself went dark");
+    }
+
     #[test]
     fn a_masks_dehaze_follows_the_edit_beneath_it() {
         let photo = image(400, 300, |x, y| {

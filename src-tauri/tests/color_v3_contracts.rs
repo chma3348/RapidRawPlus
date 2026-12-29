@@ -2825,3 +2825,214 @@ fn a_pale_sky_exposed_on_screen_values_keeps_its_colour(engine: &ColorEngine) {
         }
     }
 }
+
+/// Every colour slider at both ends, on the colours that break things: 24
+/// hues at five strengths, from near black to near white, as a finished
+/// picture and as a RAW on its camera profile, whose whites both stand far
+/// above their other tones. Whatever a slider is asked for, a lighter shade
+/// of a colour must not come out much darker than a deeper one (a lilac
+/// crushed to plum, a hole in a lamp), greys must stay grey, and nothing may
+/// come out broken.
+#[test]
+fn no_slider_breaks_a_hostile_colour() {
+    use darkroom_index::color_engine::cube::CubeLut;
+    const STEPS: u32 = 96;
+    const STRENGTHS: [f32; 5] = [0., 0.12, 0.3, 0.6, 0.95];
+    const PASTEL_FALL: f32 = 6.;
+    const VIVID_FALL: f32 = 8.;
+    // A rendering like Resolve's, and its exact inverse: one curve on the
+    // brightest channel, as steep by white, and colours paler toward white.
+    let srgb = |v: f64| {
+        if v <= 0.0031308 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1. / 2.4) - 0.055
+        }
+    };
+    let linear = |v: f64| spaces::decode(v, Transfer::Srgb);
+    let to_srgb = spaces::conversion(Primaries::DavinciWideGamut, Primaries::Srgb);
+    let from_srgb = to_srgb.inverse();
+    let pale = |shown: f64| {
+        let t = ((shown - 0.5) / 0.5).clamp(0., 1.);
+        1. - 0.3 * t * t * (3. - 2. * t)
+    };
+    let show = |code: [f64; 3]| -> [f64; 3] {
+        let light = to_srgb
+            * glam::DVec3::from(code.map(|v| spaces::decode(v, Transfer::DavinciIntermediate)));
+        let most = light.max_element();
+        if most <= 0. {
+            return [0.; 3];
+        }
+        let shown = 1. - (1. - spaces::encode_intermediate(most)).max(0.).powf(2.2);
+        (light / most)
+            .to_array()
+            .map(|r| srgb(linear(shown) * r.max(0.).powf(pale(shown))))
+    };
+    let unshow = |code: [f64; 3]| -> [f64; 3] {
+        let shown = code.iter().fold(0f64, |a, b| a.max(*b));
+        if shown <= 0. {
+            return [0.; 3];
+        }
+        let most = spaces::decode(
+            1. - (1. - shown).powf(1. / 2.2),
+            Transfer::DavinciIntermediate,
+        );
+        let light = code.map(|v| most * (linear(v) / linear(shown)).powf(1. / pale(shown)));
+        (from_srgb * glam::DVec3::from(light))
+            .to_array()
+            .map(spaces::encode_intermediate)
+    };
+    let cube = |f: &dyn Fn([f64; 3]) -> [f64; 3]| {
+        let mut text = String::from("LUT_3D_SIZE 65\n");
+        for i in 0..65 * 65 * 65 {
+            let at = f([i % 65, i / 65 % 65, i / 4225].map(|v| v as f64 / 64.));
+            text += &format!("{} {} {}\n", at[0], at[1], at[2]);
+        }
+        text
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("shown.cube");
+    std::fs::write(&path, cube(&show)).unwrap();
+    let input = Arc::new(CubeLut::parse(&cube(&unshow)).unwrap());
+    let output = Arc::new(CubeLut::parse(&cube(&show)).unwrap());
+    let code = |x: u32, y: u32| -> [f32; 3] {
+        let hue = (y / STRENGTHS.len() as u32) as f32 / 24. * 6.;
+        let strength = STRENGTHS[y as usize % STRENGTHS.len()];
+        let v = 0.02 + 0.97 * x as f32 / (STEPS - 1) as f32;
+        let pure = [0., 4., 2.].map(|o| (((hue + o) % 6. - 3.).abs() - 1.).clamp(0., 1.));
+        pure.map(|p| v * (1. - strength + strength * p))
+    };
+    let picture = ImageBuffer::from_fn(STEPS, 24 * STRENGTHS.len() as u32, |x, y| {
+        let [r, g, b] = unshow(code(x, y).map(|v| v as f64))
+            .map(|v| spaces::decode(v, Transfer::DavinciIntermediate) as f32);
+        Rgba([r, g, b, 1.])
+    });
+    let lab = |p: &Rgba<f32>| -> [f32; 3] {
+        let l = [p[0], p[1], p[2]].map(|v| spaces::decode(v as f64, Transfer::Srgb));
+        let lms = [
+            0.4122214708 * l[0] + 0.5363325363 * l[1] + 0.0514459929 * l[2],
+            0.2119034982 * l[0] + 0.6806995451 * l[1] + 0.1073969566 * l[2],
+            0.0883024619 * l[0] + 0.2817188376 * l[1] + 0.6299787005 * l[2],
+        ]
+        .map(|v: f64| v.max(0.).cbrt());
+        [
+            0.2104542553 * lms[0] + 0.793617785 * lms[1] - 0.0040720468 * lms[2],
+            1.9779984951 * lms[0] - 2.428592205 * lms[1] + 0.4505937099 * lms[2],
+            0.0259040371 * lms[0] + 0.7827717662 * lms[1] - 0.808675766 * lms[2],
+        ]
+        .map(|v| v as f32 * 100.)
+    };
+    let engine = ColorEngine::new(gpu()).unwrap();
+    let mut cases = vec![(String::from("Nothing"), Default::default())];
+    for amount in [-100f32, -50., 50., 100.] {
+        let mut case =
+            |name: &str, set: &dyn Fn(&mut darkroom_index::color_engine::controls::Controls)| {
+                let mut controls = darkroom_index::color_engine::controls::Controls::default();
+                set(&mut controls);
+                cases.push((format!("{name} {amount}"), controls));
+            };
+        case("Saturation", &|c| c.saturation = amount);
+        case("Vibrance", &|c| c.vibrance = amount);
+        case("Exposure", &|c| c.tone.exposure = amount / 40.);
+        case("Brightness", &|c| {
+            c.tone.brightness = amount / 40.;
+            c.brightness_shown = true;
+        });
+        case("Brightness with Exposure", &|c| {
+            c.tone.brightness = amount / 40.;
+            c.tone.exposure = 0.5;
+            c.brightness_shown = true;
+        });
+        for band in 0..8 {
+            case(&format!("band {band} saturation"), &|c| {
+                c.bands[band][1] = amount
+            });
+            case(&format!("band {band} luminance"), &|c| {
+                c.bands[band][2] = amount
+            });
+        }
+    }
+    let mut failures = Vec::new();
+    let mut lightness = std::collections::HashMap::new();
+    for raw in [false, true] {
+        for (name, controls) in &cases {
+            let mut c = config();
+            c.source = SourceColor {
+                primaries: Primaries::DavinciWideGamut,
+                transfer: Transfer::Linear,
+                reference: ReferenceDomain::Scene,
+            };
+            c.output_rendering = OutputRendering::ResolveCubeV1;
+            c.output_lut = Some(path.clone());
+            c.controls = controls.clone();
+            let mut plan = RenderPlan::build(c).unwrap();
+            if raw {
+                plan.use_raw_tones();
+                plan.set_shown_through(&input, &output);
+            } else {
+                plan.set_shared_display_domain(&input, &output);
+            }
+            let out = engine.render(&picture, &plan, false).unwrap().encoded_srgb;
+            assert!(
+                out.pixels().all(|p| p.0.iter().all(|v| v.is_finite())),
+                "{name} (raw {raw}) came out broken"
+            );
+            // How far a ramp may fall: a deep blue gives up some lightness for
+            // colour, a pastel has no cause to.
+            let mut worst = [(0f32, (0, 0)); 2];
+            let (mut tint, mut light) = (0f32, 0f32);
+            for y in 0..out.height() {
+                let strength = y as usize % STRENGTHS.len();
+                let mut lightest = 0f32;
+                for x in 0..out.width() {
+                    let [l, a, b] = lab(out.get_pixel(x, y));
+                    let worst = &mut worst[usize::from(strength > 2)];
+                    if lightest - l > worst.0 {
+                        *worst = (lightest - l, (x, y));
+                    }
+                    lightest = lightest.max(l);
+                    if strength == 0 {
+                        tint = tint.max(a.hypot(b));
+                        light += l / (STEPS * 24) as f32;
+                    }
+                }
+            }
+            for ((fall, at), limit) in worst.into_iter().zip([PASTEL_FALL, VIVID_FALL]) {
+                if fall > limit {
+                    failures.push(format!(
+                        "{name} (raw {raw}): {:?} falls {fall:.1};",
+                        code(at.0, at.1)
+                    ));
+                }
+            }
+            if tint > 0.5 {
+                failures.push(format!("{name} (raw {raw}): greys tinted {tint:.2}"));
+            }
+            lightness.insert((name.clone(), raw), light);
+        }
+    }
+    // Exposure used to switch Brightness off.
+    for raw in [false, true] {
+        let light = |name: &str| lightness[&(name.to_string(), raw)];
+        for (dark, bright) in [
+            ("Brightness -50", "Brightness 50"),
+            (
+                "Brightness with Exposure -50",
+                "Brightness with Exposure 50",
+            ),
+        ] {
+            let moved = light(bright) - light(dark);
+            if moved < 15. {
+                failures.push(format!("{bright} (raw {raw}) hardly moved: {moved}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{}",
+        failures.join(
+            "
+"
+        )
+    );
+}

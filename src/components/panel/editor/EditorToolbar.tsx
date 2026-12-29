@@ -252,6 +252,8 @@ const EditorToolbar = memo(
 
         for (const key of Object.keys(curr)) {
           if (prev[key] === curr[key]) continue;
+          // Goes with Brightness, which is named itself.
+          if (key === 'brightnessShown') continue;
 
           if (key === 'masks') {
             const prevMasks = prev.masks || [];
@@ -270,7 +272,7 @@ const EditorToolbar = memo(
 
                   if (pMask.adjustments !== cMask.adjustments) {
                     for (const adjKey of Object.keys(cMask.adjustments || {})) {
-                      if (pMask.adjustments[adjKey] !== cMask.adjustments[adjKey]) {
+                      if (adjKey !== 'brightnessShown' && pMask.adjustments[adjKey] !== cMask.adjustments[adjKey]) {
                         changed.push(`Mask ${formatKey(adjKey)}`);
                       }
                     }
