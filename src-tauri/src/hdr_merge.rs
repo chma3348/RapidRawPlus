@@ -15,7 +15,8 @@
 //! Everything works in LINEAR light; the caller is responsible for
 //! encoding for display.
 
-use image::{GrayImage, Luma, Rgb, Rgb32FImage};
+use image::{GrayImage, Luma, Rgb32FImage};
+use rayon::prelude::*;
 
 /// Pyramid depth for alignment search: each level halves the image, so a
 /// 6-level search covers shifts of roughly ±64px at full resolution.
@@ -190,6 +191,8 @@ fn weight(linear: f32) -> f32 {
 }
 
 pub struct MergeOptions {
+    /// The tone curve in finished pictures; without one, values are light.
+    pub response: Option<crate::hdr_response::Response>,
     pub deghost: bool,
     /// Scale the result so its bright end lands near 1.0. Off, it is
     /// radiance: value / exposure, for the caller to place.
@@ -199,6 +202,7 @@ pub struct MergeOptions {
 impl Default for MergeOptions {
     fn default() -> Self {
         Self {
+            response: None,
             deghost: true,
             normalise: true,
         }
@@ -229,20 +233,29 @@ pub fn merge_frames(
 
     let luma = |p: [f32; 3]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
     let mut out = Rgb32FImage::new(w, h);
-    let mut weights = vec![0.0f32; frames.len()];
-    for y in 0..h {
+    let rows = out.par_chunks_exact_mut((w as usize * 3).max(1));
+    rows.enumerate().for_each(|(y, row)| {
+        let y = y as u32;
+        let mut weights = vec![0.0f32; frames.len()];
         for x in 0..w {
             // One weight per frame for the whole pixel, set by its
             // brightest channel: a frame whose blue has clipped drops out
             // for red and green too. Weighing channels apart let each come
             // from a different mix of frames, which turned smooth skies
             // into magenta, green and cyan arcs.
-            let samples: Vec<[f32; 3]> = frames
+            let mut samples: Vec<[f32; 3]> = frames
                 .iter()
                 .map(|f| f.get_pixel(x, y).0.map(|v| v.max(0.0)))
                 .collect();
             for (wgt, sample) in weights.iter_mut().zip(&samples) {
                 *wgt = weight(sample[0].max(sample[1]).max(sample[2]));
+            }
+            let blown: Vec<bool> = samples.iter().map(|s| luma(*s) >= 0.5).collect();
+            if let Some(curve) = &options.response {
+                for (wgt, sample) in weights.iter_mut().zip(&mut samples) {
+                    *wgt *= curve.trust(sample[0].max(sample[1]).max(sample[2]));
+                    *sample = sample.map(|v| curve.light(v));
+                }
             }
 
             if options.deghost {
@@ -299,16 +312,13 @@ pub fn merge_frames(
                 let longest = (0..frames.len())
                     .max_by(|&a, &b| exposures[a].total_cmp(&exposures[b]))
                     .unwrap_or(0);
-                let pick = if luma(samples[shortest]) >= 0.5 {
-                    shortest
-                } else {
-                    longest
-                };
+                let pick = if blown[shortest] { shortest } else { longest };
                 samples[pick].map(|v| v / exposures[pick])
             };
-            out.put_pixel(x, y, Rgb(merged));
+            let at = x as usize * 3;
+            row[at..at + 3].copy_from_slice(&merged);
         }
-    }
+    });
 
     if !options.normalise {
         return Ok(out);
@@ -360,6 +370,7 @@ pub fn align_frames(frames: &mut [Rgb32FImage], exposures: &[f32]) -> Vec<(i32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgb;
 
     fn hash01(x: i64, y: i64) -> f32 {
         let mut h = (x

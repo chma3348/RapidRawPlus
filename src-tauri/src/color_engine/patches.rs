@@ -33,6 +33,7 @@
 
 use crate::color_engine::config::{Primaries, ReferenceDomain, SourceColor, Transfer};
 use crate::color_engine::cube::{CapturedInput, InputDomain};
+use crate::color_engine::patch_gamut;
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose};
 use image::{DynamicImage, Rgba32FImage, imageops};
@@ -83,6 +84,9 @@ pub fn classic_patch_scale(undeveloped: &Rgba32FImage) -> f32 {
 pub struct RawScales {
     pub now: f32,
     pub classic: f32,
+    /// How far past sRGB the colours drawn into this picture reach
+    /// (`patch_gamut`): one where none are.
+    pub reach: f32,
 }
 
 impl RawScales {
@@ -91,6 +95,7 @@ impl RawScales {
         Self {
             now,
             classic: frame.classic_patch_scale.unwrap_or(now),
+            reach: 1.0,
         }
     }
     /// The scale a patch was made at.
@@ -104,11 +109,43 @@ impl RawScales {
 }
 
 const RAW_SCALE: &str = "rawScale";
+const RAW_REACH: &str = "rawReach";
+
+/// The reach a patch was made at: one for all made before there was one.
+pub fn reach_of_patch(data: &Value) -> f32 {
+    data[RAW_REACH]
+        .as_f64()
+        .map(|r| r as f32)
+        .filter(|r| r.is_finite() && *r > 1.0)
+        .unwrap_or(1.0)
+}
+
+/// Draws a RAW's furthest colours into what the retouch tools can hold.
+pub fn draw_in(picture: &mut DynamicImage, scales: &mut Option<RawScales>) {
+    let Some(scales) = scales else { return };
+    let (data, channels) = match picture {
+        DynamicImage::ImageRgba32F(p) => (&mut p.as_mut()[..], 4),
+        DynamicImage::ImageRgb32F(p) => (&mut p.as_mut()[..], 3),
+        _ => return,
+    };
+    let stride = (data.len() / channels / 400_000).max(1);
+    let light: Vec<f32> = data
+        .chunks_exact(channels)
+        .step_by(stride)
+        .flat_map(|p| [p[0], p[1], p[2], 0.].map(|v| v * scales.now))
+        .collect();
+    let reach = patch_gamut::reach_of(&light, 1e-4);
+    patch_gamut::change(data, channels, scales.reach, reach);
+    scales.reach = reach;
+}
 
 /// Records on a newly made patch the scale of the picture it was made from.
 pub fn tag_raw_scale(data: &mut Value, scales: Option<RawScales>) {
     if let (Some(data), Some(scales)) = (data.as_object_mut(), scales) {
         data.insert(RAW_SCALE.into(), scales.now.into());
+        if scales.reach > 1.0 {
+            data.insert(RAW_REACH.into(), scales.reach.into());
+        }
     }
 }
 
@@ -159,13 +196,17 @@ pub fn scale_to_area(
         for x in (0..w).step_by(3) {
             if round[(y / SQUARE) as usize * across as usize + (x / SQUARE) as usize] {
                 let i = (y as usize * w as usize + x as usize) * channels;
-                light.extend([data[i], data[i + 1], data[i + 2], 0.].map(|v| v * scales.now));
+                let p = patch_gamut::release([data[i], data[i + 1], data[i + 2]], scales.reach);
+                light.extend([p[0], p[1], p[2], 0.].map(|v| v * scales.now));
             }
         }
     }
     if light.is_empty() {
         return;
     }
+    let reach = patch_gamut::reach_of(&light, 1e-3);
+    patch_gamut::change(data, channels, scales.reach, reach);
+    scales.reach = reach;
     let scale = scale_of(&light);
     let by = scales.now / scale;
     if by != 1. {
@@ -608,6 +649,9 @@ fn build_layer(
     if stored_gamma && raw_scale != 1.0 {
         colour.par_iter_mut().for_each(|v| *v *= raw_scale);
     }
+    if stored_gamma {
+        patch_gamut::change(&mut colour, 3, reach_of_patch(data), 1.0);
+    }
 
     let mut mask = mask_for(patch, data, width, height)?;
     if feather > 0.0 {
@@ -906,6 +950,7 @@ mod tests {
         Some(RawScales {
             now: scale,
             classic: scale,
+            reach: 1.0,
         })
     }
     use serde_json::json;
@@ -951,6 +996,7 @@ mod tests {
         let mut scales = Some(RawScales {
             now: 128.,
             classic: 64.,
+            reach: 1.0,
         });
         scale_to_area(&mut picture, &mut scales, &mask);
         let scales = scales.unwrap();
@@ -1022,11 +1068,64 @@ mod tests {
         assert!((base.get_pixel(0, 0)[0] - want).abs() < 1e-4);
     }
 
+    /// Azure stage light is far below zero in red. A repair of it lost that
+    /// and came out violet.
+    #[test]
+    fn stage_light_past_srgb_survives_being_a_patch() {
+        let scene = [-1.4f32, 1.1, 2.6];
+        let mut picture = DynamicImage::ImageRgb32F(image::ImageBuffer::from_pixel(
+            64,
+            64,
+            image::Rgb(scene.map(|v| v / 4.0)),
+        ));
+        let mut scales = at(4.0);
+        draw_in(&mut picture, &mut scales);
+        assert!(scales.unwrap().reach > 1.5);
+        let codes = crate::ai_processing::gamma_encode_deep(&picture);
+        assert!(codes.iter().all(|v| *v > 0), "clipped: {:?}", codes[(0, 0)]);
+
+        let png = |image: DynamicImage| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            general_purpose::STANDARD.encode(out.into_inner())
+        };
+        let mask = image::GrayImage::from_pixel(64, 64, image::Luma([255]));
+        let mut data = json!({
+            "color": png(DynamicImage::ImageRgb16(codes)),
+            "mask": png(DynamicImage::ImageLuma8(mask)),
+            "encoding": "gamma",
+        });
+        tag_raw_scale(&mut data, scales);
+        let edits = json!({"aiPatches": [{"id": "p", "patchData": data}]});
+
+        let mut base = Rgba32FImage::from_pixel(64, 64, image::Rgba([0.0, 0.0, 0.0, 1.0]));
+        composite(&mut base, &edits, &display_source(), None, None, at(4.0)).unwrap();
+        // The tools' own picture, on its reach and on another one.
+        let tools = |scales: Option<RawScales>| {
+            let black = DynamicImage::ImageRgb32F(image::ImageBuffer::new(64, 64));
+            let out = crate::image_loader::composite_patches_on_image(&black, &edits, scales);
+            let p = out.unwrap().to_rgba32f().get_pixel(5, 5).0;
+            patch_gamut::release([p[0], p[1], p[2]], scales.unwrap().reach)
+        };
+        let further = scales.map(|s| RawScales { reach: 3.0, ..s });
+        let p = base.get_pixel(5, 5).0;
+        for (got, by) in [
+            ([p[0], p[1], p[2]], 1.0),
+            (tools(scales), 4.0),
+            (tools(further), 4.0),
+        ] {
+            for c in 0..3 {
+                assert!((got[c] * by - scene[c]).abs() < 0.02, "{got:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_patch_keeps_the_scale_it_was_made_at() {
         let shown = RawScales {
             now: 128.0,
             classic: 32.0,
+            reach: 1.0,
         };
         // Made before profiles: on the classic look, whatever is shown now.
         assert_eq!(shown.of_patch(&json!({"color": "x"})), 32.0);
@@ -1037,6 +1136,7 @@ mod tests {
         let later = RawScales {
             now: 32.0,
             classic: 32.0,
+            reach: 1.0,
         };
         assert_eq!(later.of_patch(&made), 128.0);
         let mut jpeg = json!({"color": "x"});

@@ -313,7 +313,7 @@ export function useAiMasking() {
       // must still work after the raw disk cache is removed or on another Mac.
       const baseline = originalData.replacementOriginal ?? {
         color: originalData.color, mask: originalData.mask, encoding: originalData.encoding,
-        rawScale: originalData.rawScale,
+        rawScale: originalData.rawScale, rawReach: originalData.rawReach,
       };
       const result = !options.improved && originalData.replacementOriginal
         ? { ...baseline, replacementBlend: { options, canExpand: false } }
@@ -760,6 +760,7 @@ export function useAiMasking() {
               mask: variant.mask,
               encoding: variant.encoding ?? p.patchData.encoding,
               rawScale: variant.rawScale ?? undefined,
+              rawReach: variant.rawReach ?? undefined,
               reconstructActiveVariantId: variant.id,
               reconstructActiveKind: variant.kind,
               reconstructPrompt: variant.prompt ?? p.patchData.reconstructPrompt,

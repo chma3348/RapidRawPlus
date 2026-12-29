@@ -612,10 +612,6 @@ pub fn legacy_find_source(
     let bw = (bx1 - bx0 + 1) as i32;
     let bh = (by1 - by0 + 1) as i32;
     let size = bw.max(bh).max(8);
-    let luma = |x: i32, y: i32| -> f32 {
-        let p = px(image, x.clamp(0, w as i32 - 1), y.clamp(0, h as i32 - 1));
-        0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
-    };
 
     // Sample the clean photo in a band around the spot. These are the pixels
     // a good source has to agree with.
@@ -673,7 +669,9 @@ pub fn legacy_find_source(
             if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
                 return None;
             }
-            err += (luma(*x, *y) - luma(sx, sy)).abs();
+            // Every channel, not the brightness: a clone brings its colour
+            // along, and a blue wall can be as dark as a brown table.
+            err += dev(px(image, *x, *y), px(image, sx, sy));
         }
         let mean = err / ring.len() as f32;
         // Mild pull toward nearer sources: lighting and texture drift.
@@ -843,5 +841,26 @@ mod tests {
         let second = find_source(&img, &spot, Some(&mask), &[first]);
         let d = ((second.0 - first.0).pow(2) + (second.1 - first.1).pow(2)) as f32;
         assert!(d.sqrt() >= 12.0, "{first:?} then {second:?}");
+    }
+
+    /// A brown table before a blue wall as dark as it: told apart by
+    /// brightness alone, the table was patched with the wall.
+    #[test]
+    fn a_clone_is_not_taken_from_another_colour_as_dark() {
+        let photo = RgbaImage::from_fn(400, 400, |x, y| {
+            // The table is lit unevenly, the wall evenly.
+            let lit = (x.abs_diff(200) + y.abs_diff(215)) as f32 * 0.4;
+            image::Rgba(if y < 180 {
+                [20, 60, 150, 255]
+            } else {
+                [90 + lit as u8, 44 + (lit * 0.4) as u8, 14, 255]
+            })
+        });
+        let mask = GrayImage::from_fn(400, 400, |x, y| {
+            let near = (x as i32 - 200).pow(2) + (y as i32 - 215).pow(2) < 400;
+            image::Luma([if near { 255 } else { 0 }])
+        });
+        let (_, dy) = legacy_find_source(&photo, &mask, (180, 195, 220, 235), &[]);
+        assert!(215 + dy - 20 >= 180, "taken from the wall, {dy} away");
     }
 }

@@ -29,6 +29,7 @@ mod denoising;
 pub mod edit_harness;
 pub mod engine_models;
 pub mod enhancement;
+mod exif_embed;
 mod exif_processing;
 pub mod expansion;
 mod export_processing;
@@ -44,6 +45,7 @@ pub mod gpu_processing;
 pub mod hdr_dng;
 pub mod hdr_merge;
 pub mod hdr_output;
+mod hdr_response;
 pub mod heal_blend;
 pub mod heal_engine;
 pub mod heal_rebuild;
@@ -1345,20 +1347,25 @@ async fn merge_hdr(
 
     let _ = app_handle.emit("hdr-progress", "Merging exposures...");
     log::info!("Starting HDR merge of {} images", frames.len());
-    let mut merged = crate::hdr_merge::merge_frames(
-        &frames,
-        &exposures,
-        &crate::hdr_merge::MergeOptions {
-            normalise: false,
-            ..Default::default()
-        },
-    )?;
+    // A finished picture has a tone curve in it, which has to come out first.
+    let response = (!raw)
+        .then(|| crate::hdr_response::Response::of(&frames, &exposures))
+        .flatten();
+    let options = crate::hdr_merge::MergeOptions {
+        response,
+        normalise: false,
+        ..Default::default()
+    };
+    let mut merged = crate::hdr_merge::merge_frames(&frames, &exposures, &options)?;
     drop(frames);
     // Midtones as the middle frame had them.
     crate::hdr_output::place_at(
         &mut merged,
         crate::hdr_output::reference_exposure(&exposures),
     );
+    if let Some(curve) = &options.response {
+        curve.show(&mut merged);
+    }
 
     let _ = app_handle.emit("hdr-progress", "Saving the merge...");
     let merged_kind = match camera {

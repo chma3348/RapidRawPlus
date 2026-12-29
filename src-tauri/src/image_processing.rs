@@ -1,3 +1,5 @@
+use crate::color_engine::config::Primaries;
+use crate::color_engine::spaces::conversion;
 use crate::gpu_processing::WgpuDisplay;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec2, Vec3};
@@ -231,14 +233,25 @@ pub fn get_geometry_params_from_json(adjustments: &serde_json::Value) -> Geometr
 /// full-resolution renders shrunk 3x: 82-99% of an ideal filter's detail
 /// across the finer bands (box 75-98%); dark ringing at the sun's edge,
 /// worst 1%, 9.1 L* without the clamp, 4.9 with it.
-pub fn resample_f32_image(image: &DynamicImage, max_w: u32, max_h: u32) -> DynamicImage {
+///
+/// Light past white counts as it looks while it is resampled (`press`). A
+/// lamp is stored up to eighty times brighter than white: weighed as that,
+/// every blown light was outlined in black, blue or magenta dots, and grew.
+/// It is done in the working space, as the display's own easing is: in sRGB a
+/// blue lamp's rim is far below zero in red, and wins over the white beside it.
+pub fn resample_f32_image(
+    image: &DynamicImage,
+    max_w: u32,
+    max_h: u32,
+    primaries: Primaries,
+) -> DynamicImage {
     // Float RGBA (what every caller hands over) is read where it is, not
     // copied first: a 24-megapixel frame is 384 MB.
     let rgba = match image.as_rgba32f() {
         Some(pixels) => Cow::Borrowed(pixels),
         None => Cow::Owned(image.to_rgba32f()),
     };
-    match resample_rgba32f(&rgba, max_w, max_h) {
+    match resample_rgba32f(&rgba, max_w, max_h, primaries) {
         Some(out) => DynamicImage::ImageRgba32F(out),
         None => image.clone(),
     }
@@ -249,6 +262,7 @@ pub fn resample_rgba32f(
     rgba: &image::Rgba32FImage,
     max_w: u32,
     max_h: u32,
+    primaries: Primaries,
 ) -> Option<image::Rgba32FImage> {
     let (width, height) = rgba.dimensions();
     if max_w == 0 || max_h == 0 || (max_w >= width && max_h >= height) {
@@ -257,12 +271,14 @@ pub fn resample_rgba32f(
     let ratio = (max_w as f32 / width as f32).min(max_h as f32 / height as f32);
     let new_w = ((width as f32 * ratio).round() as u32).max(1);
     let new_h = ((height as f32 * ratio).round() as u32).max(1);
+    let to_work = conversion(primaries, Primaries::DavinciWideGamut).as_mat3();
     let horizontal = resample_pass(
         rgba.as_raw(),
         width as usize,
         height as usize,
         new_w as usize,
         true,
+        to_work,
     );
     let out = resample_pass(
         &horizontal,
@@ -270,8 +286,22 @@ pub fn resample_rgba32f(
         height as usize,
         new_h as usize,
         false,
+        to_work.inverse(),
     );
     image::Rgba32FImage::from_raw(new_w, new_h, out)
+}
+
+/// Light eased toward 1 above a bright midtone, and `release` back again.
+fn press(v: f32) -> f32 {
+    if v <= 0.5 { v } else { 1.0 - 0.25 / v }
+}
+
+fn release(v: f32) -> f32 {
+    if v <= 0.5 {
+        v
+    } else {
+        0.25 / (1.0 - v).max(1e-6)
+    }
 }
 
 /// Weights and the clamp footprint for shrinking `n_in` samples to `n_out`.
@@ -344,7 +374,16 @@ fn taps(n_in: usize, n_out: usize) -> Vec<Taps> {
 }
 
 /// One separable pass over RGBA rows (horizontal) or columns (vertical).
-fn resample_pass(src: &[f32], w: usize, h: usize, n_out: usize, horizontal: bool) -> Vec<f32> {
+/// The first, horizontal, presses the light in the space `m` leads to; the
+/// second releases it, and `m` leads back.
+fn resample_pass(
+    src: &[f32],
+    w: usize,
+    h: usize,
+    n_out: usize,
+    horizontal: bool,
+    m: Mat3,
+) -> Vec<f32> {
     let n_in = if horizontal { w } else { h };
     let taps = taps(n_in, n_out);
     let (out_w, out_h) = if horizontal { (n_out, h) } else { (w, n_out) };
@@ -352,10 +391,21 @@ fn resample_pass(src: &[f32], w: usize, h: usize, n_out: usize, horizontal: bool
     out.par_chunks_exact_mut(out_w * 4)
         .enumerate()
         .for_each(|(y, row)| {
+            let mut pressed;
+            let src = if horizontal {
+                pressed = src[y * w * 4..(y + 1) * w * 4].to_vec();
+                for px in pressed.chunks_exact_mut(4) {
+                    let light = (m * Vec3::new(px[0], px[1], px[2])).to_array();
+                    px[..3].copy_from_slice(&light.map(press));
+                }
+                &pressed[..]
+            } else {
+                src
+            };
             for x in 0..out_w {
                 // Sample i of this row or column starts at base + i * stride.
                 let (t, base, stride) = if horizontal {
-                    (&taps[x], y * w * 4, 4)
+                    (&taps[x], 0, 4)
                 } else {
                     (&taps[y], x * 4, w * 4)
                 };
@@ -381,6 +431,11 @@ fn resample_pass(src: &[f32], w: usize, h: usize, n_out: usize, horizontal: bool
                 }
                 for c in 0..4 {
                     row[x * 4 + c] = acc[c].clamp(lo[c], hi[c]);
+                }
+                if !horizontal {
+                    let px = &mut row[x * 4..x * 4 + 3];
+                    let light = Vec3::new(release(px[0]), release(px[1]), release(px[2]));
+                    px.copy_from_slice(&(m * light).to_array());
                 }
             }
         });
@@ -3949,6 +4004,29 @@ mod edited_tests {
 mod resample_tests {
     use super::*;
 
+    /// One pixel of blown lamp, stored as eighty times white, in four of a
+    /// vivid blue: shrunk to one, it is the average of what is seen, not white
+    /// and not darker than the blue. In sRGB that blue is below zero in red.
+    #[test]
+    fn a_lamp_is_shrunk_as_it_looks() {
+        let to_work = conversion(Primaries::Srgb, Primaries::DavinciWideGamut).as_mat3();
+        let seen = |p: [f32; 3]| (to_work * Vec3::from(p)).to_array().map(press);
+        let (lamp, blue) = ([80.0; 3], [-0.3, 0.05, 1.5]);
+        let picture = DynamicImage::ImageRgba32F(image::Rgba32FImage::from_fn(400, 40, |x, _| {
+            let p = if x % 4 == 1 { lamp } else { blue };
+            Rgba([p[0], p[1], p[2], 1.0])
+        }));
+        let out = resample_f32_image(&picture, 100, 100, Primaries::Srgb).to_rgba32f();
+        let (a, b) = (seen(lamp), seen(blue));
+        for p in out.pixels() {
+            let got = seen([p[0], p[1], p[2]]);
+            for c in 0..3 {
+                let want = 0.25 * a[c] + 0.75 * b[c];
+                assert!((got[c] - want).abs() < 0.06, "{got:?}, {a:?} on {b:?}");
+            }
+        }
+    }
+
     #[test]
     fn resample_keeps_flat_colour_and_never_rings_past_its_inputs() {
         // Flat: unchanged. A hard bright edge: nothing below the dark side
@@ -3958,7 +4036,7 @@ mod resample_tests {
             200,
             Rgba([0.2, 0.4, 0.6, 1.0]),
         ));
-        let out = resample_f32_image(&flat, 97, 97).to_rgba32f();
+        let out = resample_f32_image(&flat, 97, 97, Primaries::Srgb).to_rgba32f();
         assert_eq!(out.dimensions(), (97, 65));
         assert!(
             out.pixels()
@@ -3968,7 +4046,7 @@ mod resample_tests {
             let v = if x < 150 { 0.01 } else { 40.0 };
             Rgba([v, v, v, 1.0])
         }));
-        let out = resample_f32_image(&edge, 100, 100).to_rgba32f();
+        let out = resample_f32_image(&edge, 100, 100, Primaries::Srgb).to_rgba32f();
         for p in out.pixels() {
             assert!(
                 p[0] >= 0.01 - 1e-6 && p[0] <= 40.0 + 1e-3,
@@ -3976,10 +4054,10 @@ mod resample_tests {
                 p[0]
             );
         }
-        // Detail survives: a fine stripe pattern at a third of its size keeps
-        // more contrast than a box average gives it.
+        // Detail survives: a fine ripple at a third of its size keeps more
+        // contrast than a box average gives it.
         let stripes = DynamicImage::ImageRgba32F(image::Rgba32FImage::from_fn(600, 8, |x, _| {
-            let v = if (x / 4) % 2 == 0 { 0.1 } else { 0.5 };
+            let v = 0.25 + 0.2 * (x as f32 * PI / 4.0).sin();
             Rgba([v, v, v, 1.0])
         }));
         let contrast = |img: &image::Rgba32FImage| {
@@ -3989,9 +4067,9 @@ mod resample_tests {
             row.iter().cloned().fold(f32::MIN, f32::max)
                 - row.iter().cloned().fold(f32::MAX, f32::min)
         };
-        let sharp = contrast(&resample_f32_image(&stripes, 200, 200).to_rgba32f());
+        let sharp = contrast(&resample_f32_image(&stripes, 200, 200, Primaries::Srgb).to_rgba32f());
         let soft = contrast(&downscale_f32_image(&stripes, 200, 200).to_rgba32f());
-        assert!(sharp > soft, "lanczos {sharp} vs box {soft}");
+        assert!(sharp > 1.05 * soft, "lanczos {sharp} vs box {soft}");
     }
 }
 

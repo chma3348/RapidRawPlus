@@ -52,7 +52,13 @@ fn main() -> Result<()> {
         let mut pixels = frame.pixels.clone();
         let start = std::time::Instant::now();
         optics::correct_chromatic_aberration(&mut pixels, &e);
-        optics::add_light(&mut pixels, &e, 0., frame.color.primaries);
+        optics::add_light(
+            &mut pixels,
+            &e,
+            0.,
+            frame.color.primaries,
+            frame.is_finished(),
+        );
         eprintln!(
             "{}x{} {s}: {:.0} ms",
             pixels.width(),
@@ -86,7 +92,13 @@ fn main() -> Result<()> {
         };
         let mut pixels = small.to_rgba32f();
         optics::correct_chromatic_aberration(&mut pixels, &controls.effects);
-        optics::add_light(&mut pixels, &controls.effects, 0., frame.color.primaries);
+        optics::add_light(
+            &mut pixels,
+            &controls.effects,
+            0.,
+            frame.color.primaries,
+            frame.is_finished(),
+        );
         let output_rendering = match (&output_cube, frame.color.reference) {
             (Some(_), ReferenceDomain::Scene) => OutputRendering::ResolveCubeV1,
             (_, ReferenceDomain::Scene) => OutputRendering::SceneLuminanceV2,

@@ -19,6 +19,8 @@
 //!   edit_session snap PHOTO EDITS.json OUT.json   (saved Subject mattes refitted to edges)
 //!   edit_session pano PHOTO OUT.jpg PHOTO2 [PHOTO3...]   (a panorama stitch, as a 2400 px JPEG)
 //!   edit_session merge hdr|pano PHOTO PHOTO2 [...]   (Merge, then Save, as the dialog does)
+//!   edit_session export LIST.json OUT_DIR PHOTO [...]   ([{name, format, settings}, ...]: each a
+//!                                   folder in OUT_DIR, from the photos and their sidecars)
 //!   edit_session sky PHOTO PLATE OPTIONS.json OUT.json [STROKES.json]   (also OUT.json.mask.png)
 //!   edit_session skymask PHOTO OUT.png   (the sky as found; SHOW_LOG=1 says how it went)
 //!   edit_session skies PHOTO LIST.json OUT_DIR   ([{name, plate?, options, size: quick|canvas|full,
@@ -182,6 +184,28 @@ fn main() -> Result<()> {
         ))
         .map_err(anyhow::Error::msg)?;
         println!("{saved}");
+        return Ok(());
+    }
+    if args[0] == "export" {
+        let list: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&args[1])?)?;
+        let photos: Vec<String> = args[3..]
+            .iter()
+            .map(|p| Ok(std::fs::canonicalize(p)?.to_string_lossy().into_owned()))
+            .collect::<Result<_>>()?;
+        for one in list {
+            let folder = Path::new(&args[2]).join(one["name"].as_str().context("name")?);
+            std::fs::create_dir_all(&folder)?;
+            let began = std::time::Instant::now();
+            tauri::async_runtime::block_on(edit_harness::export(
+                &handle,
+                photos.clone(),
+                folder.to_string_lossy().into_owned(),
+                one["settings"].clone(),
+                one["format"].as_str().context("format")?.into(),
+            ))
+            .map_err(anyhow::Error::msg)?;
+            println!("{} {:.1} s", one["name"], began.elapsed().as_secs_f32());
+        }
         return Ok(());
     }
     let photo = std::fs::canonicalize(&args[1])?

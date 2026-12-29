@@ -656,6 +656,57 @@ mod tests {
         let small = image::open(&small).unwrap();
         assert_eq!(small.width().max(small.height()), 32);
     }
+
+    /// macOS keeps the location in a PNG twice over, as EXIF and as XMP.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn removing_the_location_leaves_none_behind() {
+        use little_exif::{exif_tag::ExifTag, filetype::FileExtension, rational::uR64};
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        DynamicImage::new_rgb8(64, 48)
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Jpeg)
+            .unwrap();
+        let whole = |v| uR64 {
+            nominator: v,
+            denominator: 1,
+        };
+        let mut exif = little_exif::metadata::Metadata::new();
+        exif.set_tag(ExifTag::Model("ILCE-7CM2".into()));
+        exif.set_tag(ExifTag::GPSLatitude(vec![whole(40), whole(1), whole(2)]));
+        exif.set_tag(ExifTag::GPSLatitudeRef("N".into()));
+        exif.set_tag(ExifTag::GPSLongitude(vec![whole(105), whole(16), whole(3)]));
+        exif.set_tag(ExifTag::GPSLongitudeRef("W".into()));
+        exif.write_to_vec(&mut bytes, FileExtension::JPEG).unwrap();
+        // And as some programs also write it.
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x exif:GPSLatitude=\"40,1.03N\"/>";
+        let mut segment = vec![0xFF, 0xE1, 0, xmp.len() as u8 + 2];
+        segment.extend(xmp);
+        bytes.splice(2..2, segment);
+        let source = dir.path().join("p.jpg");
+        std::fs::write(&source, bytes).unwrap();
+        for format in [Target::Png, Target::Jpeg] {
+            let target = dir.path().join(format!("out.{}", format.extension()));
+            let place = |path: &Path| {
+                let bytes = std::fs::read(path).unwrap();
+                image::load_from_memory(&bytes).unwrap();
+                let exif = exif::Reader::new()
+                    .read_from_container(&mut Cursor::new(&bytes))
+                    .unwrap();
+                assert!(
+                    exif.get_field(exif::Tag::Model, exif::In::PRIMARY)
+                        .is_some()
+                );
+                exif.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY)
+                    .is_some()
+                    || bytes.windows(6).any(|w| w == b"GPSLat")
+            };
+            convert_with_sips(&source, &target, &request(Destination::Beside, format)).unwrap();
+            assert!(place(&target), "macOS kept no location to remove");
+            strip_location(&target, &source, format).unwrap();
+            assert!(!place(&target), "{}: still there", format.extension());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

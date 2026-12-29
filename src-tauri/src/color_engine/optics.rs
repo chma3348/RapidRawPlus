@@ -227,6 +227,7 @@ impl Grid {
         to_srgb: &[[f32; 3]; 3],
         gain: f32,
         light: &Light,
+        finished: bool,
     ) -> Self {
         let step = w.max(h).div_ceil(GRID).max(1);
         let (gw, gh) = (w.div_ceil(step), h.div_ceil(step));
@@ -242,6 +243,7 @@ impl Grid {
                         let i = (y * w + x) * 4;
                         let rgb = apply(to_srgb, [source[i], source[i + 1], source[i + 2]])
                             .map(|v| v.max(0.) * gain);
+                        let rgb = if finished { shown(rgb) } else { rgb };
                         let luma = dot(rgb, SRGB_Y);
                         let cell = &mut row[(x / step) * 7..(x / step) * 7 + 7];
                         counts[x / step] += 1;
@@ -294,6 +296,22 @@ impl Grid {
     }
 }
 
+/// How bright a blown lamp counts as: some way past white, or a small one
+/// would hardly glow.
+const LAMP: f32 = 4.0;
+
+/// A light about as bright as it looks. A lamp in a finished picture is stored some
+/// eighty times brighter than white: spread as that, the least Halation put a
+/// salmon disc round it and Glow filled the frame with grey fog.
+fn shown(rgb: [f32; 3]) -> [f32; 3] {
+    let most = rgb[0].max(rgb[1]).max(rgb[2]);
+    if most <= 0. {
+        return rgb;
+    }
+    let scale = LAMP * super::detail::as_shown(most / LAMP) / most;
+    rgb.map(|v| v * scale)
+}
+
 /// Mix two blurs of `plane`: a tight core and a wide spill.
 fn two_scale(grid: &Grid, plane: &[f32], core: f32, spill: f32, mix: f32) -> Vec<f32> {
     let a = grid.blur(plane, core);
@@ -303,11 +321,13 @@ fn two_scale(grid: &Grid, plane: &[f32], core: f32, spill: f32, mix: f32) -> Vec
 
 /// Add glow, halation and flare to an image in `primaries` whose values will
 /// be multiplied by `2^exposure` before anything else happens to them.
+/// `finished`: see `DecodedFrame::is_finished`.
 pub fn add_light(
     image: &mut image::Rgba32FImage,
     e: &Effects,
     exposure: f32,
     primaries: Primaries,
+    finished: bool,
 ) {
     if light_is_neutral(e) {
         return;
@@ -320,7 +340,7 @@ pub fn add_light(
     }
     let to_srgb = matrix(spaces::conversion(primaries, Primaries::Srgb));
     let from_srgb = matrix(spaces::conversion(Primaries::Srgb, primaries));
-    let grid = Grid::build(image.as_raw(), w, h, &to_srgb, gain, &light);
+    let grid = Grid::build(image.as_raw(), w, h, &to_srgb, gain, &light, finished);
 
     // Glow: the highlight's own colour, a little warm, spread at two scales.
     let glow: Option<[Vec<f32>; 3]> = (light.glow > 0.).then(|| {
@@ -340,6 +360,8 @@ pub fn add_light(
     let flare = (light.flare > 0.).then(|| flare_map(&grid, w as f32 / h as f32, light.flare));
 
     let (gw, gh, step) = (grid.w, grid.h, grid.step as f32);
+    // Where a finished picture nears white, in the scene light it is stored as.
+    let white = if finished { (2.0, 10.0) } else { (1.0, 2.2) };
     image
         .as_mut()
         .par_chunks_mut(w * 4)
@@ -356,7 +378,7 @@ pub fn add_light(
                 // Light added to something already far past white changes
                 // nothing a display can show; holding it back keeps the
                 // brightest areas from being pushed further into clipping.
-                let protection = 1. - smoothstep(1.0, 2.2, luma);
+                let protection = 1. - smoothstep(white.0, white.1, luma);
                 if let Some(glow) = &glow {
                     for c in 0..3 {
                         added[c] += bilinear(&glow[c], 1, gw, gh, gx, gy, 0) * protection;
@@ -633,7 +655,7 @@ mod tests {
         let mut image = disc(200, 150, 4.);
         let before = image.clone();
         correct_chromatic_aberration(&mut image, &Effects::default());
-        add_light(&mut image, &Effects::default(), 0., Primaries::Srgb);
+        add_light(&mut image, &Effects::default(), 0., Primaries::Srgb, false);
         assert_eq!(image, before);
     }
 
@@ -669,6 +691,7 @@ mod tests {
             &effects(|e| e.glow_amount = 60.),
             0.,
             Primaries::Srgb,
+            false,
         );
         let near = image.get_pixel(200 + 20, 150)[1] - before.get_pixel(220, 150)[1];
         let far = image.get_pixel(5, 5)[1] - before.get_pixel(5, 5)[1];
@@ -692,6 +715,7 @@ mod tests {
             &effects(|e| e.halation_amount = 80.),
             0.,
             Primaries::Srgb,
+            false,
         );
         let (a, b) = (image.get_pixel(222, 150), before.get_pixel(222, 150));
         let added = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -716,6 +740,7 @@ mod tests {
             &effects(|e| e.halation_amount = 90.),
             0.,
             Primaries::Srgb,
+            false,
         );
         let added = |x, y| image.get_pixel(x, y)[0] - window.get_pixel(x, y)[0];
         assert!(
@@ -726,6 +751,28 @@ mod tests {
         assert!(added(405, 200) > 0.02, "no fringe: {}", added(405, 200));
     }
 
+    /// In a finished picture a lamp is stored some eighty times brighter than
+    /// white, and must not glow eighty times as much.
+    #[test]
+    fn a_finished_pictures_lamp_does_not_flood_the_frame() {
+        let added = |light: f32, finished: bool, set: fn(&mut Effects)| {
+            let lamp = disc(400, 300, light);
+            let mut image = lamp.clone();
+            add_light(&mut image, &effects(set), 0., Primaries::Srgb, finished);
+            image.get_pixel(225, 150)[0] - lamp.get_pixel(225, 150)[0]
+        };
+        for set in [
+            (|e: &mut Effects| e.glow_amount = 30.) as fn(&mut Effects),
+            |e: &mut Effects| e.halation_amount = 30.,
+        ] {
+            let (white, lamp) = (added(1., false, set), added(80., true, set));
+            assert!(white > 0.001, "white does not glow: {white}");
+            assert!(lamp > white && lamp < 20. * white, "{white} {lamp}");
+            let classic = added(80., false, set);
+            assert!(classic > 5. * lamp, "a classic RAW's look moved: {classic}");
+        }
+    }
+
     #[test]
     fn exposure_decides_what_glows() {
         // A mid-grey disc does not glow at its own exposure, but does once
@@ -734,10 +781,10 @@ mod tests {
         let dim = disc(400, 300, 0.25);
         let quiet = effects(|e| e.glow_amount = 20.);
         let mut unexposed = dim.clone();
-        add_light(&mut unexposed, &quiet, 0., Primaries::Srgb);
+        add_light(&mut unexposed, &quiet, 0., Primaries::Srgb, false);
         assert!(unexposed.get_pixel(220, 150)[1] - 0.02 < 1e-4);
         let mut exposed = dim.clone();
-        add_light(&mut exposed, &quiet, 3., Primaries::Srgb);
+        add_light(&mut exposed, &quiet, 3., Primaries::Srgb, false);
         assert!(exposed.get_pixel(220, 150)[1] - 0.02 > 1e-3);
     }
 
@@ -752,8 +799,8 @@ mod tests {
             e.halation_amount = 50.;
         });
         let (mut a, mut b) = (big.clone(), small.clone());
-        add_light(&mut a, &e, 0., Primaries::Srgb);
-        add_light(&mut b, &e, 0., Primaries::Srgb);
+        add_light(&mut a, &e, 0., Primaries::Srgb, false);
+        add_light(&mut b, &e, 0., Primaries::Srgb, false);
         for (x, y) in [(260, 150), (300, 180), (100, 100)] {
             let added_small = b.get_pixel(x, y)[0] - small.get_pixel(x, y)[0];
             let added_big =
@@ -782,6 +829,7 @@ mod tests {
             &effects(|e| e.flare_amount = 80.),
             0.,
             Primaries::Srgb,
+            false,
         );
         let total: f32 = flared
             .pixels()
@@ -812,8 +860,8 @@ mod tests {
         }
         let e = effects(|e| e.halation_amount = 70.);
         let (mut a, mut b) = (srgb.clone(), dwg);
-        add_light(&mut a, &e, 0., Primaries::Srgb);
-        add_light(&mut b, &e, 0., Primaries::DavinciWideGamut);
+        add_light(&mut a, &e, 0., Primaries::Srgb, false);
+        add_light(&mut b, &e, 0., Primaries::DavinciWideGamut, false);
         let back = matrix(spaces::conversion(
             Primaries::DavinciWideGamut,
             Primaries::Srgb,

@@ -634,7 +634,7 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
     // its exports of the chart, mapped to this hue), each colour shared
     // between the two bands either side of it, so a band at its centre acts
     // in full and fades out at its neighbours' centres, as Lightroom's do.
-    let centers=array<f32,8>(20.0,42.0,99.0,138.0,166.0,249.0,319.0,338.0);
+    let centers=array<f32,8>(20.0,42.0,99.0,138.0,166.0,249.0,319.0,345.0);
     var delta=vec3<f32>(0.0);
     var raw_reach=RAW_SATURATION_MUTED;
     let a_deg=degrees(angle);

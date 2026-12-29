@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 /// by it: its own up to a bright midtone, then easing into white at 1. A lamp or
 /// a window is stored many times brighter than white (about 80 in a finished
 /// picture), and a few percent of that would flood what is around it.
-fn as_shown(light: f32) -> f32 {
+pub(super) fn as_shown(light: f32) -> f32 {
     const KNEE: f32 = 0.5;
     if light <= KNEE {
         return light;

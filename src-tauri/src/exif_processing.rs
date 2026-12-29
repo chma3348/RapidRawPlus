@@ -914,8 +914,13 @@ pub fn write_image_with_metadata(
     strip_gps: bool,
     space: crate::color_engine::config::OutputSpace,
 ) -> Result<(), String> {
-    // FIXME: temporary solution until I find a way to write metadata to TIFF
-    if !keep_metadata || output_format.to_lowercase() == "tiff" {
+    let format = output_format.to_lowercase();
+    if !keep_metadata
+        || !matches!(
+            format.as_str(),
+            "jpg" | "jpeg" | "png" | "tif" | "tiff" | "webp" | "avif" | "jxl"
+        )
+    {
         return Ok(());
     }
 
@@ -923,25 +928,6 @@ pub fn write_image_with_metadata(
     if !original_path.exists() {
         return Ok(());
     }
-
-    // Skip TIFF sources to avoid potential tag corruption issues
-    let original_ext = original_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    if original_ext == "tiff" || original_ext == "tif" {
-        return Ok(());
-    }
-
-    let file_type = match output_format.to_lowercase().as_str() {
-        "jpg" | "jpeg" => FileExtension::JPEG,
-        "png" => FileExtension::PNG {
-            as_zTXt_chunk: true,
-        },
-        "tiff" => FileExtension::TIFF,
-        _ => return Ok(()),
-    };
 
     let mut metadata = Metadata::new();
     let mut source_read_success = false;
@@ -1322,11 +1308,38 @@ pub fn write_image_with_metadata(
     // profile rather than a camera's copied sRGB tag.
     metadata.set_tag(ExifTag::ColorSpace(vec![space.exif_color_space()]));
 
-    if let Err(e) = metadata.write_to_vec(image_bytes, file_type) {
+    if strip_gps && matches!(format.as_str(), "jpg" | "jpeg") {
+        crate::exif_embed::drop_xmp_place(image_bytes);
+    }
+    if let Err(e) = embed(&metadata, image_bytes, &format) {
         log::warn!("Failed to write metadata: {}", e);
     }
 
     Ok(())
+}
+
+/// Puts `metadata` into an encoded image, or leaves the image as it was.
+fn embed(metadata: &Metadata, image: &mut Vec<u8>, format: &str) -> std::io::Result<()> {
+    use crate::exif_embed::{into_jxl, into_png, into_tiff, into_webp};
+    // Kept aside: a failure part way must not leave a broken photo.
+    let by_library = |image: &mut Vec<u8>, kind| {
+        let before = image.clone();
+        metadata
+            .write_to_vec(image, kind)
+            .inspect_err(|_| *image = before)
+    };
+    let into = match format {
+        "png" => into_png,
+        "tif" | "tiff" => into_tiff,
+        "webp" => into_webp,
+        "jxl" => into_jxl,
+        "avif" => return by_library(image, FileExtension::HEIF),
+        _ => return by_library(image, FileExtension::JPEG),
+    };
+    // A JPEG's segment: marker, length and "Exif\0\0", then the block.
+    let segment = metadata.as_u8_vec(FileExtension::JPEG)?;
+    into(image, segment.get(10..).unwrap_or_default())
+        .ok_or_else(|| std::io::Error::other(format!("not possible in this {format}")))
 }
 
 pub fn get_primary_sidecar_path(image_path: &Path) -> PathBuf {
@@ -1373,10 +1386,11 @@ fn store_primary_exif(
 /// merely listed.
 pub fn read_exif_sidecar(image_path: &Path) -> Option<HashMap<String, String>> {
     let metadata = load_primary_metadata(image_path);
-    if let Some(exif) = metadata.exif {
-        return Some(exif);
-    }
-    read_legacy_exif(image_path)
+    // An empty one says nothing: the photo itself is asked instead.
+    metadata
+        .exif
+        .filter(|exif| !exif.is_empty())
+        .or_else(|| read_legacy_exif(image_path))
 }
 
 fn read_legacy_exif(image_path: &Path) -> Option<HashMap<String, String>> {

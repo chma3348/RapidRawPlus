@@ -86,6 +86,43 @@ impl Lift {
     }
 }
 
+/// What each channel is multiplied by before the model sees it, from what
+/// lies `round` the hole. It learnt from ordinary photographs: a wall under
+/// a red stage light, red many times the rest, it patched with a purple
+/// disc. A light that strong is evened out to grey, which it paints well.
+/// A blue sky beside a white sign is no such light, and is left: it is one
+/// only where nearly all there is has its colour.
+fn uncast(round: &[[f32; 3]]) -> [f32; 3] {
+    /// Coloured this much (codes, one channel over another) it begins to
+    /// be evened out, and this much it is evened out whole.
+    const FROM: f32 = 1.8;
+    const TO: f32 = 2.8;
+    const DARK: f32 = 1. / 512.;
+    if round.is_empty() {
+        return [1.; 3];
+    }
+    let at = |mut all: Vec<f32>, part: usize| {
+        let at = (all.len() - 1) * part / 100;
+        *all.select_nth_unstable_by(at, f32::total_cmp).1
+    };
+    let most = |p: &[f32; 3]| p[0].max(p[1]).max(p[2]);
+    let typical: [f32; 3] = std::array::from_fn(|c| at(round.iter().map(|p| p[c]).collect(), 50));
+    let brightest = most(&typical);
+    // The least coloured of what is bright enough to tell.
+    let coloured: Vec<f32> = round
+        .iter()
+        .filter(|p| most(p) >= brightest * 0.5)
+        .map(|p| most(p) / p[0].min(p[1]).min(p[2]).max(DARK))
+        .collect();
+    if coloured.is_empty() {
+        return [1.; 3];
+    }
+    // All channels by the same part, or it would only change colour.
+    let t = ((at(coloured, 5) - FROM) / (TO - FROM)).clamp(0., 1.);
+    let part = t * t * (3. - 2. * t);
+    typical.map(|v| (brightest / v.max(DARK)).clamp(1., 16.).powf(part))
+}
+
 /// A piece of the photo in display codes 0 to 1, three to a sample.
 struct Piece {
     w: usize,
@@ -117,17 +154,22 @@ impl Piece {
                 let i = y * self.w + x;
                 if !self.hole[i] {
                     let p = &self.codes[i * 3..i * 3 + 3];
-                    light.push(p[0].max(p[1]).max(p[2]));
+                    light.push([p[0], p[1], p[2]]);
                 }
             }
         }
+        let cast = uncast(&light);
+        let light: Vec<f32> = light
+            .iter()
+            .map(|p| (0..3).map(|c| p[c] * cast[c]).fold(0., f32::max))
+            .collect();
         let mut brightest = 0f32;
         for y in y0..y1 {
             for x in x0..x1 {
                 let i = y * self.w + x;
                 if !self.hole[i] {
                     let p = &self.codes[i * 3..i * 3 + 3];
-                    brightest = brightest.max(p[0]).max(p[1]).max(p[2]);
+                    brightest = (0..3).map(|c| p[c] * cast[c]).fold(brightest, f32::max);
                 }
             }
         }
@@ -139,7 +181,7 @@ impl Piece {
                 let i = place(x, y);
                 holes[y * side + x] = self.hole[i] as u8 as f32;
                 for c in 0..3 {
-                    planes[(c * side + y) * side + x] = lift.up(self.codes[i * 3 + c]);
+                    planes[(c * side + y) * side + x] = lift.up(self.codes[i * 3 + c] * cast[c]);
                 }
             }
         }
@@ -153,7 +195,8 @@ impl Piece {
                 let i = place(x, y);
                 if self.hole[i] {
                     for c in 0..3 {
-                        self.codes[i * 3 + c] = lift.down(painted[(c * side + y) * side + x]);
+                        self.codes[i * 3 + c] =
+                            lift.down(painted[(c * side + y) * side + x]) / cast[c];
                     }
                 }
             }
@@ -513,6 +556,50 @@ mod tests {
                     assert!((back - v).abs() < 2e-3, "{v} came back {back} at {typical}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_strong_light_is_evened_out_and_a_mild_one_left() {
+        let of = |p: [f32; 3]| uncast(&[p; 90]);
+        assert_eq!(of([0.5, 0.45, 0.4]), [1.; 3]);
+        // A deep blue sky with the corner of a white sign.
+        let mut round = [[0.2, 0.4, 0.75]; 90];
+        round[..9].fill([0.8, 0.8, 0.78]);
+        assert_eq!(uncast(&round), [1.; 3]);
+        for light in [[0.5, 0.06, 0.05], [0.05, 0.3, 0.7], [0.7, 0.45, 0.2]] {
+            let by = of(light);
+            for c in 0..3 {
+                assert!((light[c] * by[c] - light.into_iter().fold(0., f32::max)).abs() < 1e-3);
+            }
+        }
+    }
+
+    /// A model that greys whatever is far from grey, as the real one does.
+    #[test]
+    fn a_wall_in_red_light_is_healed_red() {
+        let wall = [130u8, 14, 12];
+        let mut photo = image::RgbaImage::from_fn(300, 300, |x, y| {
+            let near = (x as i32 - 150).pow(2) + (y as i32 - 150).pow(2) < 144;
+            let [r, g, b] = if near { [30, 5, 5] } else { wall };
+            image::Rgba([r, g, b, 255])
+        });
+        let mask = GrayImage::from_fn(300, 300, |x, y| {
+            let near = (x as i32 - 150).pow(2) + (y as i32 - 150).pow(2) < 324;
+            image::Luma([if near { 255 } else { 0 }])
+        });
+        let spot = Spot::from_mask(&mask).unwrap();
+        let mut muted = |side: usize, planes: Vec<f32>, _: Vec<f32>| {
+            // The corner's colour, half way to grey.
+            let n = side * side;
+            let p = [planes[0], planes[n], planes[2 * n]];
+            let grey = (p[0] + p[1] + p[2]) / 3.;
+            Ok((0..3 * n).map(|i| (p[i / n] + grey) / 2.).collect())
+        };
+        rebuild(&mut photo, &spot, &mask, |_, _| false, &mut muted).unwrap();
+        let healed = photo.get_pixel(150, 150);
+        for c in 0..3 {
+            assert!(healed[c].abs_diff(wall[c]) <= 3, "{healed:?}");
         }
     }
 }

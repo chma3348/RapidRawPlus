@@ -314,6 +314,8 @@ export interface AiPatchResultVariant {
   encoding?: 'gamma' | 'linear' | string;
   /** The scale a RAW's patch was made at; none for one that predates camera profiles. */
   rawScale?: number | null;
+  /** How far past sRGB the colours drawn into it reach; none where none do. */
+  rawReach?: number | null;
   prompt?: string;
   debugRunId?: string;
   debugDir?: string | null;

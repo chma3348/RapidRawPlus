@@ -478,6 +478,8 @@ pub fn composite_patches_on_image(
         return Ok(base_image.clone());
     }
 
+    use crate::color_engine::{patch_gamut, patches::reach_of_patch};
+    let reach = raw_scales.map_or(1.0, |s| s.reach);
     let (base_w, base_h) = base_image.dimensions();
     let mut composited_rgba = base_image.to_rgba32f();
 
@@ -541,6 +543,7 @@ pub fn composite_patches_on_image(
         let gamma_encoded = patch_data.get("encoding").and_then(|v| v.as_str()) == Some("gamma");
         // A RAW's patch made on another camera profile may be scaled
         // differently from the picture it goes onto here.
+        let made_at = reach_of_patch(patch_data);
         let gain = match raw_scales {
             Some(s) if gamma_encoded => s.of_patch(patch_data) / s.now,
             _ => 1.0,
@@ -581,7 +584,8 @@ pub fn composite_patches_on_image(
                         let at = (by * patch_opacity, mist * patch_opacity);
                         let own = [p[0], p[1], p[2]];
                         let lit = if gamma_encoded {
-                            relight.on(own, haze, at)
+                            let own = patch_gamut::release(own, reach);
+                            patch_gamut::press(relight.on(own, haze, at), reach)
                         } else {
                             relight
                                 .on(own.map(srgb_to_linear), haze, at)
@@ -609,12 +613,17 @@ pub fn composite_patches_on_image(
 
                     if mask_value > 0 {
                         let patch_pixel = color_image_f32.get_pixel(x as u32, y as u32);
-                        let decode = |v: f32| {
-                            if gamma_encoded {
-                                v.powf(crate::ai_processing::LAMA_GAMMA) * gain
+                        let patch_pixel = if gamma_encoded {
+                            let light = patch_pixel
+                                .0
+                                .map(|v| v.powf(crate::ai_processing::LAMA_GAMMA) * gain);
+                            if made_at == reach {
+                                light
                             } else {
-                                v
+                                patch_gamut::press(patch_gamut::release(light, made_at), reach)
                             }
+                        } else {
+                            patch_pixel.0
                         };
 
                         let alpha = mask_value as f32 / 255.0 * patch_opacity;
@@ -624,9 +633,9 @@ pub fn composite_patches_on_image(
                         let base_g = row[x * 4 + 1];
                         let base_b = row[x * 4 + 2];
 
-                        row[x * 4] = decode(patch_pixel[0]) * alpha + base_r * one_minus_alpha;
-                        row[x * 4 + 1] = decode(patch_pixel[1]) * alpha + base_g * one_minus_alpha;
-                        row[x * 4 + 2] = decode(patch_pixel[2]) * alpha + base_b * one_minus_alpha;
+                        row[x * 4] = patch_pixel[0] * alpha + base_r * one_minus_alpha;
+                        row[x * 4 + 1] = patch_pixel[1] * alpha + base_g * one_minus_alpha;
+                        row[x * 4 + 2] = patch_pixel[2] * alpha + base_b * one_minus_alpha;
                     }
                 }
             });

@@ -92,6 +92,15 @@ pub struct DecodedFrame {
     pub classic_patch_scale: Option<f32>,
 }
 
+impl DecodedFrame {
+    /// Whether this is a finished picture taken back to scene light: a JPEG
+    /// and the like, or a RAW shown through a camera profile. What was white
+    /// in it is stored some eighty times brighter.
+    pub fn is_finished(&self) -> bool {
+        self.rendered_origin || self.classic_patch_scale.is_some()
+    }
+}
+
 /// Returns straight-alpha, linear sRGB coordinates of a display-referred
 /// image. Out-of-sRGB colors retain negative/above-one values until output.
 /// The reference domain remains Display: a linear transfer is not scene data.

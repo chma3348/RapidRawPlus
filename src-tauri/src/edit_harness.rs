@@ -428,3 +428,34 @@ pub async fn retouch(
     };
     serde_json::from_str(&json).map_err(|e| e.to_string())
 }
+
+/// File → Export on `paths`, exactly as the panel runs it: into `folder`,
+/// with the panel's own `settings`. Returns once every file is written; what
+/// failed is logged, as in the app.
+pub async fn export(
+    app: &tauri::AppHandle,
+    paths: Vec<String>,
+    folder: String,
+    settings: Value,
+    format: String,
+) -> Result<(), String> {
+    let settings = serde_json::from_value(settings).map_err(|e| e.to_string())?;
+    let state = app.state::<AppState>();
+    crate::export_processing::export_images(
+        paths,
+        folder,
+        false,
+        Vec::new(),
+        settings,
+        format,
+        None,
+        None,
+        app.state::<AppState>(),
+        app.clone(),
+    )
+    .await?;
+    while state.export_task_handle.lock().unwrap().is_some() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Ok(())
+}

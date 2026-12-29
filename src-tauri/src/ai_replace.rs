@@ -1384,6 +1384,9 @@ impl Exposure {
     const KNEE: f32 = 0.5;
     /// What the middle tone round the selection is shown as.
     const MIDDLE: f32 = 0.2;
+    /// Light a photograph shows as white. A blown lamp is recorded far
+    /// brighter, and white painted next to one stood for all of that.
+    const LAMP: f32 = 16.;
 
     /// For `picture`, linear and `scale` times darker than the scene.
     pub fn of(picture: &DynamicImage, scale: f32, selection: &GrayImage) -> Self {
@@ -1417,43 +1420,53 @@ impl Exposure {
         };
         let middle = at(&mut light, 0.5, Self::MIDDLE);
         let gain = (Self::MIDDLE / middle.max(1e-4)).clamp(0.125, 6.);
-        let peak = at(&mut peaks, 0.999, 1.) * gain;
+        let peak = at(&mut peaks, 0.999, 1.).min(Self::LAMP) * gain;
         let peak = ((peak - Self::KNEE) / (1. - Self::KNEE)).max(1.);
         Self { scale, gain, peak }
     }
 
-    /// Light in the picture, as a display code from 0 to 1.
-    fn show(self, light: f32) -> f32 {
-        let v = (light * self.scale * self.gain).max(0.);
-        let v = if v > Self::KNEE {
-            let over = (v - Self::KNEE) / (1. - Self::KNEE);
+    /// Light in the picture, as display codes from 0 to 1. The brightest
+    /// channel sets how far all three are compressed, so a colour painted a
+    /// little lighter comes back a little lighter: taken one by one, a
+    /// painted azure's blue came back forty times its green, a hard blue.
+    fn show(self, light: [f32; 3]) -> [f32; 3] {
+        let p = light.map(|v| (v * self.scale * self.gain).max(0.));
+        let most = p[0].max(p[1]).max(p[2]);
+        let by = if most > Self::KNEE {
+            let over = (most - Self::KNEE) / (1. - Self::KNEE);
             let part = over * (1. + over / self.peak.powi(2)) / (1. + over);
-            Self::KNEE + (1. - Self::KNEE) * part.min(1.)
+            (Self::KNEE + (1. - Self::KNEE) * part.min(1.)) / most
         } else {
-            v
+            1.
         };
-        if v <= 0.0031308 {
-            v * 12.92
-        } else {
-            1.055 * v.powf(1. / 2.4) - 0.055
-        }
+        p.map(|v| {
+            let v = v * by;
+            if v <= 0.0031308 {
+                v * 12.92
+            } else {
+                1.055 * v.powf(1. / 2.4) - 0.055
+            }
+        })
     }
 
-    fn light(self, code: f32) -> f32 {
-        let v = if code <= 0.04045 {
-            code / 12.92
+    fn light(self, codes: [f32; 3]) -> [f32; 3] {
+        let p = codes.map(|code| {
+            if code <= 0.04045 {
+                code / 12.92
+            } else {
+                ((code + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        let most = p[0].max(p[1]).max(p[2]);
+        let by = if most > Self::KNEE {
+            let left = (1. - (most - Self::KNEE) / (1. - Self::KNEE)).max(0.);
+            let peak = self.peak.powi(2);
+            let over = ((left * left + 4. * (1. - left) / peak).sqrt() - left) * peak / 2.;
+            (Self::KNEE + (1. - Self::KNEE) * over) / most
         } else {
-            ((code + 0.055) / 1.055).powf(2.4)
+            1.
         };
-        let v = if v > Self::KNEE {
-            let left = (1. - (v - Self::KNEE) / (1. - Self::KNEE)).max(0.);
-            let most = self.peak.powi(2);
-            let over = ((left * left + 4. * (1. - left) / most).sqrt() - left) * most / 2.;
-            Self::KNEE + (1. - Self::KNEE) * over
-        } else {
-            v
-        };
-        v / (self.scale * self.gain)
+        p.map(|v| v * by / (self.scale * self.gain))
     }
 
     pub fn photo(self, picture: &DynamicImage) -> Deep {
@@ -1463,9 +1476,9 @@ impl Exposure {
             .enumerate()
             .for_each(|(y, row)| {
                 for (x, to) in row.chunks_mut(3).enumerate() {
-                    let p = linear(picture, x as u32, y as u32);
+                    let codes = self.show(linear(picture, x as u32, y as u32));
                     for c in 0..3 {
-                        to[c] = (self.show(p[c]) * 65535.).round() as u16;
+                        to[c] = (codes[c] * 65535.).round() as u16;
                     }
                 }
             });
@@ -1475,12 +1488,12 @@ impl Exposure {
     /// A filled photo as patches of RAWs are stored: the picture's own
     /// light, through `gamma`.
     pub fn stored(self, photo: &mut Deep, gamma: f32) {
-        let code = |v: usize| {
-            let light = self.light(v as f32 / 65535.).clamp(0., 1.);
-            (light.powf(1. / gamma) * 65535.).round() as u16
-        };
-        let codes: Vec<u16> = (0..=65535).into_par_iter().map(code).collect();
-        photo.par_iter_mut().for_each(|v| *v = codes[*v as usize]);
+        photo.par_chunks_mut(3).for_each(|p| {
+            let light = self.light([p[0], p[1], p[2]].map(|v| v as f32 / 65535.));
+            for (v, light) in p.iter_mut().zip(light) {
+                *v = (light.clamp(0., 1.).powf(1. / gamma) * 65535.).round() as u16;
+            }
+        });
     }
 }
 
@@ -4968,6 +4981,30 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A blown lamp in azure haze: painted a little lighter, the haze came
+    /// back forty times bluer and no greener.
+    #[test]
+    fn haze_painted_beside_a_blown_lamp_comes_back_its_own_colour() {
+        let picture = DynamicImage::ImageRgb32F(image::Rgb32FImage::from_fn(400, 300, |x, _| {
+            Rgb(if (110..135).contains(&x) {
+                [80. / 128.; 3]
+            } else {
+                [0.3, 1.2, 3.0].map(|v| v / 128.)
+            })
+        }));
+        let selection = GrayImage::from_fn(400, 300, |x, y| {
+            Luma([((150..250).contains(&x) && (100..200).contains(&y)) as u8 * 255])
+        });
+        let look = Exposure::of(&picture, 128., &selection);
+        let shown = look.show([0.3, 1.2, 3.0].map(|v| v / 128.));
+        for by in [0.98f32, 1.03, 2.0] {
+            let painted = shown.map(|v| (v * by).min(1.));
+            let light = look.light(painted).map(|v| v * 128.);
+            assert!(light[2] <= 16.5, "brighter than white: {light:?}");
+            assert!(light[2] / light[1] < 3.5, "turned blue: {light:?}");
         }
     }
 

@@ -4640,7 +4640,7 @@ pub async fn apply_clone_patch(
     let t_total = std::time::Instant::now();
     let t_source = std::time::Instant::now();
     ensure_photo_loaded(&state, &path, "repair")?;
-    let (base_image, raw_scales) = get_full_image_for_processing(&state)?;
+    let (base_image, raw_scales) = picture_for_tools(&state)?;
     // Checked again: a photo opened during that read may have supplied it.
     ensure_photo_loaded(&state, &path, "repair")?;
     let source_image = composite_patches_on_image(&base_image, &source_adjustments, raw_scales)
@@ -5021,7 +5021,7 @@ pub async fn invoke_generative_replace_with_mask_def(
         patches.retain(|p| p.get("id").and_then(|id| id.as_str()) != Some(&patch_definition.id));
     }
 
-    let (base_image, mut raw_scales) = get_full_image_for_processing(&state)?;
+    let (base_image, mut raw_scales) = picture_for_tools(&state)?;
     // Checked again: a photo opened during that read may have supplied it.
     ensure_photo_loaded(&state, &path, "fill")?;
     let mut source_image =
@@ -5609,7 +5609,7 @@ pub async fn reblend_replacement(
         serde_json::from_slice::<Value>(&fs::read(&original_path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?
     } else {
-        serde_json::json!({"color":pd.get("color"),"mask":pd.get("mask"),"encoding":pd.get("encoding"),"rawScale":pd.get("rawScale")})
+        serde_json::json!({"color":pd.get("color"),"mask":pd.get("mask"),"encoding":pd.get("encoding"),"rawScale":pd.get("rawScale"),"rawReach":pd.get("rawReach")})
     };
     let patch = current_adjustments
         .get("aiPatches")
@@ -5649,7 +5649,7 @@ pub async fn reblend_replacement(
         {
             ps.retain(|p| p.get("id").and_then(Value::as_str) != Some(&patch_id));
         }
-        let (base, raw_scales) = get_full_image_for_processing(&state)?;
+        let (base, raw_scales) = picture_for_tools(&state)?;
         let source = composite_patches_on_image(&base, &source_adjustments, raw_scales)
             .map_err(|e| e.to_string())?;
         let is_raw = state
@@ -5740,7 +5740,9 @@ pub async fn reblend_replacement(
             let mask=DynamicImage::ImageRgba8(deorient_rgba_from_engine(&mask_rgba,orientation.0,orientation.1,orientation.2)).to_luma8();
             payload=encode_patch_result_value(&color,original["encoding"].as_str()==Some("gamma"),&mask)?;
             // Still the light of the picture it was generated from.
-            if let Some(scale)=original.get("rawScale").filter(|s|!s.is_null()) {payload["rawScale"]=scale.clone();}
+            for key in ["rawScale","rawReach"] {
+                if let Some(v)=original.get(key).filter(|v|!v.is_null()) {payload[key]=v.clone();}
+            }
         }
         payload["replacementRunId"]=serde_json::json!(run_id);
         payload["replacementBlend"]=serde_json::json!({"options":options,"canExpand":can_expand});
@@ -5965,6 +5967,7 @@ fn reconstruct_variant_from_payload(
         "mask": payload.get("mask").and_then(Value::as_str).unwrap_or_default(),
         "encoding": payload.get("encoding").and_then(Value::as_str).unwrap_or("gamma"),
         "rawScale": payload.get("rawScale"),
+        "rawReach": payload.get("rawReach"),
         "prompt": prompt,
         "debugRunId": debug_run_id,
         "debugDir": debug_dir,
@@ -6255,6 +6258,22 @@ async fn run_spot_enhance_patch(
     Ok((result, is_linear))
 }
 
+/// The open photo as the retouch tools work on it: a RAW's furthest colours
+/// drawn in to where they can be held.
+fn picture_for_tools(
+    state: &tauri::State<AppState>,
+) -> Result<
+    (
+        DynamicImage,
+        Option<crate::color_engine::patches::RawScales>,
+    ),
+    String,
+> {
+    let (mut picture, mut scales) = get_full_image_for_processing(state)?;
+    crate::color_engine::patches::draw_in(&mut picture, &mut scales);
+    Ok((picture, scales))
+}
+
 /// Blends the spot region at the given settings and composites it into a
 /// copy of `encoded_full`, feathered to the brushed pixels only.
 #[allow(clippy::too_many_arguments)]
@@ -6376,7 +6395,7 @@ pub async fn invoke_spot_enhance_with_mask_def(
         patches.retain(|p| p.get("id").and_then(|id| id.as_str()) != Some(&patch_definition.id));
     }
 
-    let (base_image, mut raw_scales) = get_full_image_for_processing(&state)?;
+    let (base_image, mut raw_scales) = picture_for_tools(&state)?;
     // Checked again: a photo opened during that read may have supplied it.
     ensure_photo_loaded(&state, &path, "enhance")?;
     let mut source_image =

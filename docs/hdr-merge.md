@@ -14,6 +14,7 @@
   - ghost rejection on luminance against the frames' consensus, fading in over a stop.
 
   Weighing channels apart turned smooth skies into magenta, green and cyan arcs.
+- **A camera JPEG's tone curve** (29 December 2026, `hdr_response`): a JPEG has a contrast curve in it, so taken for light its frames disagreed by up to two stops, differently at each brightness; whites came out in orange and blue patches once Highlights came down. The curve is found from the bracket itself (the one under which neutral, still, evenly lit spots agree in every frame), taken out before merging, and put back after, but for the shoulder that squeezed the highlights. If no curve makes them agree, the merge is as before. RAWs are light already and skip it.
 - **RAW and JPEG twins:** a RAW and its JPEG twin both selected merge as the RAW alone. RAW and JPEG frames of different shots don't mix: the merge says so.
 - **Brightness:** set by the middle frame (`place_at`). Its midtones open as they did, not scaled down to fit the brightest light, which made merges dark and flat.
 - **Auto settings** (15 November 2026): on its own a merge opens looking just like its middle frame, the extra range only there for the sliders to find. As Lightroom's merge does by default, the merge window's "Auto settings" (on, remembered) opens it with `application::auto_hdr_controls`:

@@ -1453,6 +1453,7 @@ fn spatial(
         effects,
         controls.tone.exposure,
         source.color.primaries,
+        source.is_finished(),
     );
     let stored = HalfImage::new(&pixels);
     let result = cut(&stored, held);
@@ -2694,14 +2695,24 @@ fn prepare_copy(
         crate::apply_all_transformations(DynamicImage::ImageRgba32F(patched), geometry_edits);
     let full = transformed.dimensions();
     let resampled = max_dimension.and_then(|dim| {
-        crate::image_processing::resample_rgba32f(transformed.as_rgba32f()?, dim, dim)
+        crate::image_processing::resample_rgba32f(
+            transformed.as_rgba32f()?,
+            dim,
+            dim,
+            source.color.primaries,
+        )
     });
     let image = match resampled {
         Some(small) => DynamicImage::ImageRgba32F(small),
         None => match max_dimension {
             // Not float RGBA (never, in practice), or already small enough.
             Some(dim) if transformed.as_rgba32f().is_none() => {
-                crate::image_processing::resample_f32_image(&transformed, dim, dim)
+                crate::image_processing::resample_f32_image(
+                    &transformed,
+                    dim,
+                    dim,
+                    source.color.primaries,
+                )
             }
             _ => transformed.into_owned(),
         },
@@ -2806,8 +2817,9 @@ fn render(
             let cropped =
                 (!whole).then(|| image::imageops::crop_imm(&source.pixels, x, y, w, h).to_image());
             let pixels = cropped.as_ref().unwrap_or(&source.pixels);
-            let resampled = max_dimension
-                .and_then(|dim| crate::image_processing::resample_rgba32f(pixels, dim, dim));
+            let resampled = max_dimension.and_then(|dim| {
+                crate::image_processing::resample_rgba32f(pixels, dim, dim, source.color.primaries)
+            });
             (
                 HalfImage::new(resampled.as_ref().unwrap_or(pixels)),
                 offset,
@@ -3231,7 +3243,13 @@ fn render(
                 convert(&mut copy, source.color.primaries, working_color.primaries);
             }
             // The working image is already exposed, so no further gain.
-            super::optics::add_light(&mut copy, &local_light, 0., Primaries::DavinciWideGamut);
+            super::optics::add_light(
+                &mut copy,
+                &local_light,
+                0.,
+                Primaries::DavinciWideGamut,
+                source.is_finished(),
+            );
             detailed = copy;
             &detailed
         };

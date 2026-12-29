@@ -16,6 +16,7 @@ pub mod identity;
 pub mod input;
 pub mod migration;
 pub mod optics;
+pub(crate) mod patch_gamut;
 pub mod patches;
 pub mod plan;
 pub mod raw;

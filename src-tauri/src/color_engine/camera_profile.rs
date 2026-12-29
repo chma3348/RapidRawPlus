@@ -1195,12 +1195,20 @@ fn with_headroom(
     const GOLD: f32 = 0.6;
     /// How far blue may lead green beside a clipped blue light.
     const AZURE: f32 = 0.9;
-    let picture = development.pixel(camera);
-    let light = shown(picture);
+    let mut picture = development.pixel(camera);
     let ease = |v: f32, from: f32, to: f32| {
         let t = ((v - from) / (to - from)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
+    // The strongest channel stops at the limit while the others go on filling
+    // up, and the profile then lets it slip back a little: a dip hardly seen,
+    // but taken back to scene light it was stops deep, and Highlights drew it
+    // as a dull band round every blown lamp. It stays where it had got to.
+    for c in 0..3 {
+        let held = ease(camera[c], 0.5, 1.0) * ease(picture[c], 0.8, 0.9);
+        picture[c] += (1.0 - picture[c]).max(0.0) * held;
+    }
+    let light = shown(picture);
     // White is every channel, not only a high reading: a lime or a sky blue
     // reads as bright as a pale cloud, and lifted as one it left the profile's
     // colour for a washed-out ring round every such lamp.
@@ -1519,7 +1527,11 @@ mod tests {
                     let now = with_headroom(&d, &shown, camera, 1.0);
                     if picture.iter().any(|v| *v < 0.4) {
                         vivid += usize::from(luma(picture) > 0.7);
-                        assert_eq!(now, picture, "{camera:?}");
+                        // But for a channel at its limit, which stays there.
+                        for c in 0..3 {
+                            let held = picture[c] > 0.8 && now[c] > picture[c] && now[c] <= 1.0;
+                            assert!(held || now[c] == picture[c], "{camera:?}: {now:?}");
+                        }
                     }
                     assert!(now.iter().all(|v| v.is_finite()), "{camera:?}: {now:?}");
                     let now = luma(now);
@@ -1529,6 +1541,44 @@ mod tests {
             }
         }
         assert!(vivid > 50, "only {vivid} bright vivid colours were tried");
+    }
+
+    /// The strongest channel of a lamp stops at the limit while the others
+    /// fill up. Where it slipped back meanwhile, Highlights drew a dull band
+    /// round the lamp: scene light just under white is that steep.
+    #[test]
+    fn a_blown_lamps_strongest_channel_never_falls_back() {
+        // A profile that shows pale colours darker than vivid ones.
+        let mut d = development();
+        let paler: Vec<f32> = std::iter::repeat_n([0.6, 0.72, 0.9, 1.0], 6 * 3)
+            .flatten()
+            .flat_map(|value| [0.0, 1.0, value])
+            .collect();
+        d.looks.push(Table::new([6, 4, 3], &paler, false).unwrap());
+        // As steep near white as the display's transform is, taken backwards.
+        let shown = |c: [f32; 3]| c.map(|v| v / (1.0125 - v));
+        for lamp in [
+            [0.22f32, 0.27, 0.9],
+            [0.1, 0.5, 0.9],
+            [0.5, 0.1, 0.9],
+            [0.1, 0.9, 0.5],
+            [0.9, 0.2, 0.1],
+        ] {
+            let strongest = (0..3).max_by(|a, b| lamp[*a].total_cmp(&lamp[*b])).unwrap();
+            let mut most = 0f32;
+            for i in 1..=80 {
+                let light = 0.2 * (i as f32 / 20.0).exp2();
+                let camera = std::array::from_fn(|c| (lamp[c] * light).min([2.0, 1.0, 1.9][c]));
+                if d.pixel(camera).iter().all(|v| *v > 0.8) {
+                    break;
+                }
+                let now = with_headroom(&d, &shown, camera, 1.0)[strongest];
+                assert!(now > 0.93 * most, "{lamp:?} at {light}: {now} after {most}");
+                // Past this every step is white on screen, and Highlights
+                // brings it all down alike.
+                most = most.max(now).min(50.0);
+            }
+        }
     }
 
     #[test]
