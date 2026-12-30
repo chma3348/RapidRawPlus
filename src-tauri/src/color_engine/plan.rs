@@ -1,4 +1,4 @@
-use super::{config::*, cube::CubeLut, spaces};
+use super::{config::*, cube::CubeLut, mixer, spaces};
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 
@@ -112,6 +112,8 @@ pub(crate) struct GpuParameters {
     pub screen_tones: [[f32; 4]; SCREEN_STEPS.div_ceil(4)],
     /// x: the Intermediate value from which a grey is white on screen.
     pub screen_white: [f32; 4],
+    /// The light Lightroom's mixer sees at the same steps (`mixer::light`).
+    pub mixer_light: [[f32; 4]; SCREEN_STEPS.div_ceil(4)],
 }
 
 const SCREEN_STEPS: usize = 257;
@@ -389,14 +391,8 @@ impl RenderPlan {
         let c = &config.controls;
         // Relative white-balance correction in Bradford cone coordinates.
         // This is not a Kelvin control and does not reapply as-shot camera WB.
-        let bradford = glam::DMat3::from_cols_array(&[
-            0.8951, -0.7502, 0.0389, 0.2664, 1.7135, -0.0685, -0.1614, 0.0367, 1.0296,
-        ]);
-        let gains = glam::DVec3::new(
-            (c.temperature as f64 * 0.006 + c.tint as f64 * 0.002).exp2(),
-            (-c.tint as f64 * 0.004).exp2(),
-            (-c.temperature as f64 * 0.006 + c.tint as f64 * 0.002).exp2(),
-        );
+        let bradford = bradford();
+        let gains = white_balance_gains(c.temperature, c.tint, &bradford);
         let xyz = spaces::rgb_to_xyz(config.working_space);
         let wb = if c.temperature == 0. && c.tint == 0. {
             glam::DMat3::IDENTITY
@@ -409,9 +405,10 @@ impl RenderPlan {
         } else {
             (0., c.tone.brightness)
         };
-        // Only a curve and Brightness read them.
+        // Only a curve, Brightness and the colour mixer read them.
         let bends = c.curve_on_screen && !(c.tone_is_neutral() && c.channel_curves_are_neutral());
-        let (tones, white) = if bends || brightness != 0. {
+        let mixes = c.bands_lightroom && c.bands != [[0.; 3]; 8];
+        let (tones, white) = if bends || brightness != 0. || mixes {
             screen_tones(config.output_rendering, cube.as_deref())
         } else {
             (Vec::new(), 0.)
@@ -474,21 +471,25 @@ impl RenderPlan {
                 c.hue.to_radians(),
                 0.,
             ],
-            bands: std::array::from_fn(|i| {
-                let b = c.bands[i];
-                // Each band as strong as Lightroom's own (measured on its
-                // Color Mixer exports of the chart): its colour mixer weighs
-                // the bands differently, darkening blue and purple far more
-                // than aqua, for instance.
-                let saturation = b[1] / 100. * if b[1] > 0. { MIXER_SATURATE[i] } else { 1. };
-                let lightness = b[2] / 100.
-                    * if b[2] < 0. {
-                        MIXER_DARKEN[i]
-                    } else {
-                        MIXER_LIGHTEN[i]
-                    };
-                [b[0].to_radians(), saturation, lightness, 0.]
-            }),
+            bands: if mixes {
+                mixer::parameters(&c.bands)
+            } else {
+                std::array::from_fn(|i| {
+                    let b = c.bands[i];
+                    // Each band as strong as Lightroom's own (measured on its
+                    // Color Mixer exports of the chart): its colour mixer weighs
+                    // the bands differently, darkening blue and purple far more
+                    // than aqua, for instance.
+                    let saturation = b[1] / 100. * if b[1] > 0. { MIXER_SATURATE[i] } else { 1. };
+                    let lightness = b[2] / 100.
+                        * if b[2] < 0. {
+                            MIXER_DARKEN[i]
+                        } else {
+                            MIXER_LIGHTEN[i]
+                        };
+                    [b[0].to_radians(), saturation, lightness, 0.]
+                })
+            },
             grading: c.grading.map(|g| {
                 let h = g[0].to_radians();
                 [
@@ -537,6 +538,16 @@ impl RenderPlan {
                 std::array::from_fn(|j| tones.get(i * 4 + j).copied().unwrap_or(1.))
             }),
             screen_white: [white, 0., 0., 0.],
+            mixer_light: {
+                let light = if mixes {
+                    mixer::light(&tones)
+                } else {
+                    Vec::new()
+                };
+                std::array::from_fn(|i| {
+                    std::array::from_fn(|j| light.get(i * 4 + j).copied().unwrap_or(1.))
+                })
+            },
             calibration: {
                 let k = &c.calibration;
                 [
@@ -830,3 +841,171 @@ pub(crate) fn padded_lattice(lut: &crate::lut_processing::Lut) -> Vec<[f32; 4]> 
 const MIXER_SATURATE: [f32; 8] = [1.35, 1.71, 1.81, 2.5, 2.5, 2.0, 1.24, 1.0];
 const MIXER_DARKEN: [f32; 8] = [1.02, 0.96, 1.04, 1.0, 0.8, 1.42, 2.07, 0.8];
 const MIXER_LIGHTEN: [f32; 8] = [0.88, 1.28, 1.14, 1.18, 0.86, 1.15, 1.38, 0.82];
+
+/// CIE xy of a black body at `k` kelvin (Kim et al. cubic fit, 1667-25000 K).
+fn planck_xy(k: f64) -> (f64, f64) {
+    let t = k.clamp(1667., 25000.);
+    let x = if t <= 4000. {
+        -0.266_123_9e9 / t.powi(3) - 0.234_358_9e6 / t.powi(2) + 0.877_695_6e3 / t + 0.179_91
+    } else {
+        -3.025_846_9e9 / t.powi(3) + 2.107_037_9e6 / t.powi(2) + 0.222_634_7e3 / t + 0.240_39
+    };
+    let y = if t <= 2222. {
+        -1.106_381_4 * x.powi(3) - 1.348_110_2 * x.powi(2) + 2.185_558_32 * x - 0.202_196_83
+    } else if t <= 4000. {
+        -0.954_947_6 * x.powi(3) - 1.374_185_93 * x.powi(2) + 2.091_370_15 * x - 0.167_488_67
+    } else {
+        3.081_758 * x.powi(3) - 5.873_386_7 * x.powi(2) + 3.751_129_97 * x - 0.370_014_83
+    };
+    (x, y)
+}
+
+/// The white of a light at `k` kelvin moved `duv` off the black-body curve
+/// (positive is greener), in xy.
+fn light_xy(k: f64, duv: f64) -> (f64, f64) {
+    let uv = |(x, y): (f64, f64)| {
+        let d = -2. * x + 12. * y + 3.;
+        (4. * x / d, 6. * y / d)
+    };
+    let a = uv(planck_xy(k));
+    let b = uv(planck_xy(k + 10.));
+    let len = (b.0 - a.0).hypot(b.1 - a.1).max(1e-12);
+    let mut n = ((b.1 - a.1) / len, -(b.0 - a.0) / len);
+    if n.1 < 0. {
+        n = (-n.0, -n.1);
+    }
+    let (u, v) = (a.0 + n.0 * duv, a.1 + n.1 * duv);
+    let d = 2. * u - 8. * v + 4.;
+    (3. * u / d, 2. * v / d)
+}
+
+/// Warmth and Tint as a change of light, as Lightroom's are: the picture is
+/// treated as lit by a light that far along the black-body curve from
+/// daylight (Warmth, in mireds) and that far off it (Tint, in Duv), and
+/// adapted to daylight (Bradford), so warming turns it golden and cooling
+/// blue rather than orange and cyan. As strong as Lightroom's on a JPEG at
+/// the same number (measured on its exports, 11 October 2026): its warmth
+/// does most of its work by 50 while cooling keeps going; its tint gathers
+/// pace toward the ends, magenta most. Gains on the long, medium and short
+/// cone signals, the medium kept at one.
+fn white_balance_gains(temperature: f32, tint: f32, bradford: &glam::DMat3) -> glam::DVec3 {
+    let t = f64::from(temperature.abs());
+    let mireds = if temperature >= 0. {
+        t * (WARM_MIREDS - WARM_BEND * t)
+    } else {
+        t * (COOL_MIREDS - COOL_BEND * t)
+    };
+    let n = f64::from(tint.abs());
+    let duv = if tint >= 0. {
+        n * (MAGENTA_DUV + MAGENTA_BEND * n)
+    } else {
+        n * (GREEN_DUV + GREEN_BEND * n)
+    };
+    const D65_MIREDS: f64 = 1e6 / 6504.;
+    let lms = |(x, y): (f64, f64)| *bradford * glam::DVec3::new(x / y, 1., (1. - x - y) / y);
+    let daylight = lms(light_xy(6504., 0.));
+    // Cooling adapts a warmer light to daylight; warming is its mirror image,
+    // daylight to the warmer light (so it has no limit at an infinitely blue
+    // light). Likewise magenta adapts a greener light to daylight.
+    let warmer = daylight / lms(light_xy(1e6 / (D65_MIREDS + mireds), 0.));
+    let temperature_gains = if temperature >= 0. {
+        glam::DVec3::ONE / warmer
+    } else {
+        warmer
+    };
+    let greener = daylight / lms(light_xy(6504., duv));
+    let tint_gains = if tint >= 0. {
+        greener
+    } else {
+        glam::DVec3::ONE / greener
+    };
+    let g = temperature_gains * tint_gains;
+    g / g.y
+}
+
+const WARM_MIREDS: f64 = 3.7;
+const WARM_BEND: f64 = 0.012;
+const COOL_MIREDS: f64 = 4.59;
+const COOL_BEND: f64 = 0.0138;
+const MAGENTA_DUV: f64 = 0.00034;
+const MAGENTA_BEND: f64 = 0.000_005_6;
+const GREEN_DUV: f64 = 0.000_297;
+const GREEN_BEND: f64 = 0.000_005_58;
+
+/// The Warmth and Tint that turn light of this colour (`rgb`, in `primaries`)
+/// grey, as near as -100..100 comes.
+pub(crate) fn warmth_and_tint_for(rgb: [f64; 3], primaries: Primaries) -> (f32, f32) {
+    let bradford = bradford();
+    let cones = bradford * spaces::rgb_to_xyz(primaries);
+    let g = cones * glam::DVec3::ONE / (cones * glam::DVec3::from(rgb));
+    let logs = |g: glam::DVec3| glam::DVec2::new((g.x / g.y).log2(), (g.z / g.y).log2());
+    let want = logs(g);
+    if !want.is_finite() {
+        return (0., 0.);
+    }
+    let made = |at: glam::DVec2| logs(white_balance_gains(at.x as f32, at.y as f32, &bradford));
+    let mut at = glam::DVec2::ZERO;
+    const STEP: f64 = 0.25;
+    for _ in 0..24 {
+        let now = made(at);
+        let slope = glam::DMat2::from_cols(
+            (made(at + glam::DVec2::X * STEP) - now) / STEP,
+            (made(at + glam::DVec2::Y * STEP) - now) / STEP,
+        );
+        let next = at + slope.inverse() * (want - now);
+        at = next.clamp(glam::DVec2::splat(-100.), glam::DVec2::splat(100.));
+    }
+    (at.x as f32, at.y as f32)
+}
+
+fn bradford() -> glam::DMat3 {
+    glam::DMat3::from_cols_array(&[
+        0.8951, -0.7502, 0.0389, 0.2664, 1.7135, -0.0685, -0.1614, 0.0367, 1.0296,
+    ])
+}
+
+#[cfg(test)]
+mod white_balance_tests {
+    use super::*;
+
+    /// The interface solves the same sliders (tests/whiteBalance.test.ts pins
+    /// these numbers too): changed here, they change there.
+    #[test]
+    fn the_interface_knows_the_same_gains() {
+        for (warmth, tint, long, short) in PINNED {
+            let g = white_balance_gains(warmth, tint, &bradford());
+            assert!(
+                (g.x / long - 1.).abs() < 1e-4 && (g.z / short - 1.).abs() < 1e-4,
+                "{warmth} {tint}: {g:?}"
+            );
+        }
+    }
+    const PINNED: [(f32, f32, f64, f64); 5] = [
+        (50., 0., 1.31188, 0.43073),
+        (-50., 0., 0.70486, 2.87096),
+        (100., -40., 1.36690, 0.19564),
+        (0., 60., 1.32788, 1.78824),
+        (-100., 100., 0.97378, 27.40964),
+    ];
+
+    #[test]
+    fn the_sliders_found_turn_the_colour_grey() {
+        for rgb in [
+            [0.3, 0.2, 0.12],
+            [0.15, 0.2, 0.28],
+            [0.2, 0.26, 0.2],
+            [0.2; 3],
+        ] {
+            let (warmth, tint) = warmth_and_tint_for(rgb, Primaries::DavinciWideGamut);
+            let cones = bradford() * spaces::rgb_to_xyz(Primaries::DavinciWideGamut);
+            let gains = glam::DMat3::from_diagonal(white_balance_gains(warmth, tint, &bradford()));
+            let out = cones.inverse() * gains * cones * glam::DVec3::from(rgb);
+            assert!(
+                (out / out.y - 1.).abs().max_element() < 0.003,
+                "{rgb:?}: {out:?}"
+            );
+        }
+        let (warmth, _) = warmth_and_tint_for([0.3, 0.2, 0.12], Primaries::DavinciWideGamut);
+        assert!(warmth < 0., "a warm cast is cooled");
+    }
+}

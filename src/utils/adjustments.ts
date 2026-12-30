@@ -1087,13 +1087,14 @@ export function v3ForPaste(
 }
 
 /**
- * Curves and vignette roundness are read as they were when they were made,
+ * Curves, the colour mixer and vignette roundness are read as they were when they were made,
  * so what is taken from a photo's v3 settings takes that along.
  */
 function withV3Readings(taken: V3Paste, from: Fields) {
   if ('curve' in taken || 'channel_curves' in taken) {
     taken.curve_on_screen = !!from.curve_on_screen;
   }
+  if ('bands' in taken) taken.bands_lightroom = !!from.bands_lightroom;
   if (taken.effects && 'vignette_roundness' in taken.effects) {
     taken.effects.vignette_shaped = !!at(from, 'effects', 'vignette_shaped');
   }
@@ -1119,6 +1120,8 @@ export function changedV3(before: unknown, after: unknown): Partial<V3Controls> 
 /** A photo's v3 settings with pasted ones (from `v3ForPaste`) laid over them. */
 export function mergePastedV3(target: V3Controls | undefined, pasted: V3Paste): V3Controls {
   const merged: V3Paste = { ...(target as unknown as Fields | undefined), ...pasted };
+  // A mixer from before it worked as Lightroom's says nothing of it.
+  if ('bands' in pasted) merged.bands_lightroom = !!pasted.bands_lightroom;
   // One reading covers all of a photo's curves: its own that are read
   // otherwise than the pasted ones cannot stay beside them.
   if ('curve_on_screen' in pasted && !!target?.curve_on_screen !== !!pasted.curve_on_screen) {

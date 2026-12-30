@@ -10,6 +10,9 @@
  */
 import { INITIAL_ADJUSTMENTS, normalizeLoadedAdjustments } from './adjustments';
 import { defaultV3Controls, V3Controls } from './colorV3';
+import { lms, planckXy, warmthAndTintFor, whiteXy } from './whiteBalance';
+
+export { planckXy, whiteXy };
 
 export interface AdobeDevelop {
   values: Record<string, string>;
@@ -38,12 +41,10 @@ export const ADOBE_TUNING = {
   vibrance: 1,
   saturation: 1,
   /**
-   * Colour mixer hue: degrees here per Adobe step, per band (red … magenta),
-   * measured on Lightroom's Color Mixer exports of the chart (2026-10-11).
-   * Saturation and Luminance are one-to-one: each band's strength was fitted
-   * to Lightroom's.
+   * The colour mixer is one-to-one: ours works as Lightroom's does
+   * (src-tauri/src/color_engine/mixer.rs).
    */
-  hslHueDegrees: [0.35, 0.45, 0.35, 0.42, 0.51, 0.78, 0.66, 0.27],
+  hslHue: 1,
   hslSaturation: 1,
   hslLuminance: 1,
   /** Sharpening and noise reduction are Lightroom's own scales (fitted to its exports). */
@@ -80,68 +81,14 @@ const reader =
 // White balance
 // ---------------------------------------------------------------------------
 
-/** CIE xy of a black body at `k` kelvin (Kim et al. cubic fit, 1667–25000 K). */
-export function planckXy(k: number): [number, number] {
-  const t = clamp(k, 1667, 25000);
-  const x =
-    t <= 4000
-      ? -0.2661239e9 / t ** 3 - 0.2343589e6 / t ** 2 + 0.8776956e3 / t + 0.17991
-      : -3.0258469e9 / t ** 3 + 2.1070379e6 / t ** 2 + 0.2226347e3 / t + 0.24039;
-  const y =
-    t <= 2222
-      ? -1.1063814 * x ** 3 - 1.3481102 * x ** 2 + 2.18555832 * x - 0.20219683
-      : t <= 4000
-        ? -0.9549476 * x ** 3 - 1.37418593 * x ** 2 + 2.09137015 * x - 0.16748867
-        : 3.081758 * x ** 3 - 5.8733867 * x ** 2 + 3.75112997 * x - 0.37001483;
-  return [x, y];
-}
-
-const xyToUv = ([x, y]: [number, number]) => {
-  const d = -2 * x + 12 * y + 3;
-  return [(4 * x) / d, (6 * y) / d];
-};
-const uvToXy = ([u, v]: number[]): [number, number] => {
-  const d = 2 * u - 8 * v + 4;
-  return [(3 * u) / d, (2 * v) / d];
-};
-
-/** The white of a light at `k` kelvin, moved `duv` off the black-body curve (positive is greener). */
-export function whiteXy(k: number, duv: number): [number, number] {
-  const a = xyToUv(planckXy(k));
-  const b = xyToUv(planckXy(k + 10));
-  const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
-  // Perpendicular to the curve; the curve runs right-to-left as kelvin rise, so this points to green.
-  const n = [(b[1] - a[1]) / len, -(b[0] - a[0]) / len];
-  const sign = n[1] > 0 ? 1 : -1;
-  return uvToXy([a[0] + sign * n[0] * duv, a[1] + sign * n[1] * duv]);
-}
-
-const BRADFORD = [
-  [0.8951, 0.2664, -0.1614],
-  [-0.7502, 1.7135, 0.0367],
-  [0.0389, -0.0685, 1.0296],
-];
-const lms = ([x, y]: [number, number]) => {
-  const xyz = [x / y, 1, (1 - x - y) / y];
-  return BRADFORD.map((row) => row[0] * xyz[0] + row[1] * xyz[1] + row[2] * xyz[2]);
-};
-
 /**
- * Our temperature and tint (−100..100) that rebalance a photo from the
- * camera's as-shot white to Adobe's chosen one. The engine scales the long
- * and short cone channels by 2^(±0.006·temperature + 0.006·tint) relative to
- * the middle one, so the shift is solved for directly.
+ * Our Warmth and Tint (−100..100) that rebalance a photo from the camera's
+ * as-shot white to Adobe's chosen one.
  */
 export function whiteBalanceShift(asShot: [number, number], target: [number, number]) {
   const a = lms(asShot);
   const b = lms(target);
-  const g = a.map((v, i) => v / b[i]);
-  const long = Math.log2(g[0] / g[1]);
-  const short = Math.log2(g[2] / g[1]);
-  return {
-    temperature: clamp((long - short) / 0.012, -100, 100),
-    tint: clamp((long + short) / 0.012, -100, 100),
-  };
+  return warmthAndTintFor(a.map((v, i) => v / b[i]));
 }
 
 // ---------------------------------------------------------------------------
@@ -360,8 +307,8 @@ export function adobeToAdjustments(d: AdobeDevelop): Record<string, any> {
 
   v3.vibrance = clamp(n('Vibrance') * T.vibrance, -100, 100);
   v3.saturation = clamp(n('Saturation') * T.saturation, -100, 100);
-  v3.bands = HUES.map((h, i) => [
-    clamp(n(`HueAdjustment${h}`) * T.hslHueDegrees[i], -60, 60),
+  v3.bands = HUES.map((h) => [
+    clamp(n(`HueAdjustment${h}`) * T.hslHue, -100, 100),
     clamp(n(`SaturationAdjustment${h}`) * T.hslSaturation, -100, 100),
     clamp(n(`LuminanceAdjustment${h}`) * T.hslLuminance, -100, 100),
   ]);
@@ -383,6 +330,7 @@ export function adobeToAdjustments(d: AdobeDevelop): Record<string, any> {
 
   v3.curve = adobeCurveToKnots(d.curves.ToneCurvePV2012) ?? [...IDENTITY];
   v3.curve_on_screen = true;
+  v3.bands_lightroom = true;
   v3.channel_curves = ['Red', 'Green', 'Blue'].map(
     (c) => adobeCurveToKnots(d.curves[`ToneCurvePV2012${c}`]) ?? [...IDENTITY],
   );

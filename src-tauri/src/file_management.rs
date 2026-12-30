@@ -2776,6 +2776,11 @@ fn merge_pasted_v3(target: &mut Value, pasted: &Value) {
         target.remove("curve");
         target.remove("channel_curves");
     }
+    // A mixer from before it worked as Lightroom's says nothing of it, and
+    // must not be read as the photo's own.
+    if pasted.contains_key("bands") && !pasted.contains_key("bands_lightroom") {
+        target.remove("bands_lightroom");
+    }
     for (k, v) in pasted {
         match (target.get_mut(k), v.as_object()) {
             (Some(existing), Some(fields))
@@ -4490,6 +4495,20 @@ mod paste_tests {
 
     /// Pasting Warmth keeps the photo's own sharpening and vignette, and a
     /// pasted vignette amount keeps its own vignette shape.
+    #[test]
+    fn a_pasted_mixer_is_read_as_it_was_made() {
+        let bands = |hue: i32| serde_json::json!([[hue, 0, 0]]);
+        let ours = serde_json::json!({"bands": bands(5), "bands_lightroom": true, "tint": 3});
+        let mut photo = ours.clone();
+        merge_pasted_v3(&mut photo, &serde_json::json!({"bands": bands(40)}));
+        assert_eq!(photo, serde_json::json!({"bands": bands(40), "tint": 3}));
+        let mut photo = serde_json::json!({"bands": bands(40), "tint": 3});
+        merge_pasted_v3(&mut photo, &ours);
+        assert_eq!(photo, ours);
+        merge_pasted_v3(&mut photo, &serde_json::json!({"tint": 4}));
+        assert_eq!(photo["bands_lightroom"], true);
+    }
+
     #[test]
     fn pasted_v3_settings_merge_into_the_photos_own() {
         let mut photo = serde_json::json!({

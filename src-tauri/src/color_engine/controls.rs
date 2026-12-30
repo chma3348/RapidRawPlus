@@ -226,7 +226,13 @@ pub struct Controls {
     pub hue: f32,
     /// Red, orange, yellow, green, aqua, blue, purple, magenta: degrees,
     /// chroma stops (UI percent mapped to +/-1), lightness percent.
+    ///
+    /// With `bands_lightroom`, hue, saturation and luminance as Lightroom's
+    /// Color Mixer has them, each -100..100.
     pub bands: [[f32; 3]; 8],
+    /// The bands work as Lightroom's do (`mixer.rs`). Off for a mixer set
+    /// before that, which keeps the look it had.
+    pub bands_lightroom: bool,
     /// Global, shadows, midtones, highlights: hue degrees, chroma amount,
     /// lightness amount. Neutral wheels have zero chroma and lightness.
     pub grading: [[f32; 3]; 4],
@@ -269,6 +275,7 @@ impl Default for Controls {
             vibrance: 0.,
             hue: 0.,
             bands: [[0.; 3]; 8],
+            bands_lightroom: false,
             grading: [[0.; 3]; 4],
             curve: Self::IDENTITY_CURVE,
             channel_curves: [Self::IDENTITY_CURVE; 3],
@@ -293,9 +300,10 @@ impl Controls {
             );
         }
         ensure!(range(self.hue, -180., 180.), "Invalid hue rotation");
+        let turn = if self.bands_lightroom { 100. } else { 60. };
         for b in self.bands {
             ensure!(
-                range(b[0], -60., 60.) && range(b[1], -100., 100.) && range(b[2], -100., 100.),
+                range(b[0], -turn, turn) && range(b[1], -100., 100.) && range(b[2], -100., 100.),
                 "Invalid selective color band"
             );
         }
@@ -381,6 +389,7 @@ impl Controls {
                         ..Tone::default()
                     },
                     curve_on_screen: self.curve_on_screen,
+                    bands_lightroom: self.bands_lightroom,
                     brightness_shown: self.brightness_shown,
                     ranges: self.ranges.clone(),
                     detail: self.detail.clone(),

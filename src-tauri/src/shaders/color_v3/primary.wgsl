@@ -231,6 +231,161 @@ fn brightness_shown(rgb: vec3<f32>) -> vec3<f32> {
     return rgb * (max(aim, 0.0) / y);
 }
 
+// The colour mixer as Lightroom's works (mixer.rs says how it was found):
+// hue, saturation and value of light in ProPhoto's primaries, where that light
+// is what a grey shown at the same tone has there.
+const WORK_TO_PROPHOTO = mat3x3<f32>(0.93205813, 0.03579530, -0.09302656, 0.02791727, 1.21370567, -0.11138271, 0.04002460, -0.24950097, 1.20440927);
+const PROPHOTO_TO_WORK = mat3x3<f32>(1.06984969, -0.01484798, 0.08126027, -0.02841118, 0.84028436, 0.07551433, -0.04143851, 0.17456362, 0.84322540);
+const SRGB_TO_PROPHOTO = mat3x3<f32>(0.52929104, 0.09838065, 0.01687534, 0.33014709, 0.87344278, 0.11765941, 0.14056187, 0.02817657, 0.86546524);
+const PROPHOTO_TO_SRGB = mat3x3<f32>(2.03434553, -0.22886357, -0.00855300, -0.72763279, 1.23179645, -0.15327409, -0.30671274, -0.00293288, 1.16182709);
+fn mixer_light(i: u32) -> f32 {
+    return parameters.mixer_light[i / 4u][i % 4u];
+}
+/// The dark end's straight line, and white's: light there and scene value.
+struct MixerEnds { dark: f32, white: f32, white_scene: f32 }
+fn mixer_light_at(x: f32) -> f32 {
+    let at = clamp(x, 0.0, 1.0) * 256.0;
+    let step = min(u32(at), 255u);
+    return mix(mixer_light(step), mixer_light(step + 1u), at - f32(step));
+}
+fn mixer_ends() -> MixerEnds {
+    let x = parameters.screen_white.x;
+    return MixerEnds(max(mixer_light(1u), 1e-9) / decode_intermediate(1.0 / 256.0), mixer_light_at(x),
+        decode_intermediate(x));
+}
+fn mixer_seen(v: f32, ends: MixerEnds) -> f32 {
+    let x = encode_intermediate(v);
+    if v >= ends.white_scene { return ends.white * v / ends.white_scene; }
+    if x <= 1.0 / 256.0 { return v * ends.dark; }
+    return mixer_light_at(x);
+}
+fn mixer_unseen(light: f32, ends: MixerEnds) -> f32 {
+    if light >= ends.white { return ends.white_scene * light / ends.white; }
+    if light <= mixer_light(1u) { return light / ends.dark; }
+    var low = 1u;
+    var high = 256u;
+    while high - low > 1u {
+        let mid = (low + high) / 2u;
+        if mixer_light(mid) < light { low = mid; } else { high = mid; }
+    }
+    let a = mixer_light(low);
+    let b = mixer_light(high);
+    return decode_intermediate((f32(low) + clamp((light - a) / max(b - a, 1e-9), 0.0, 1.0)) / 256.0);
+}
+/// How much of an effect a value of light takes: little in the dark.
+fn mixer_rise(v: f32, power: f32, half: f32) -> f32 {
+    let p = pow(max(v, 1e-6), power);
+    return p / (p + pow(half, power));
+}
+/// And falls off again in light stronger than the screen shows.
+fn mixer_fall(v: f32, power: f32, half: f32) -> f32 {
+    return 1.0 - mixer_rise(v, power, half);
+}
+/// How much the mixer darkens a colour (0..1): less the paler it looks.
+fn pale_room(rgb: vec3<f32>) -> f32 {
+    if !is_finished() { return 1.0; }
+    let shown = to_display_domain(rgb);
+    return 1.0 - smoothstep(0.15, 0.8, min(shown.r, min(shown.g, shown.b)));
+}
+/// Light as the mixer sees it (ProPhoto), mixed.
+///
+/// `room` (0..1) eases darkening off toward white. Lightroom's does not, and
+/// there the least tint counts as a strong colour: a pale pink cloud came out
+/// in dark patches.
+fn mixed(light: vec3<f32>, room: f32) -> vec3<f32> {
+    let top = max(light.r, max(light.g, light.b));
+    let spread = top - min(light.r, min(light.g, light.b));
+    if top <= 1e-6 || spread <= 1e-6 * top { return light; }
+    var sector = (light.r - light.g) / spread + 4.0;
+    if top == light.r { sector = (light.g - light.b) / spread; }
+    else if top == light.g { sector = (light.b - light.r) / spread + 2.0; }
+    let hue = (sector * 60.0 + 360.0) % 360.0;
+    let centers = array<f32, 8>(0.4, 28.0, 54.6, 97.5, 158.0, 231.5, 272.6, 331.6);
+    var band = vec3<f32>(0.0);
+    for (var i = 0u; i < 8u; i++) {
+        let next = (i + 1u) % 8u;
+        let span = (centers[next] - centers[i] + 360.0) % 360.0;
+        let along = (hue - centers[i] + 360.0) % 360.0;
+        if along < span {
+            let share = sin(along / span * 1.57079633);
+            band = mix(parameters.bands[i].xyz, parameters.bands[next].xyz, share * share);
+        }
+    }
+    if all(band == vec3<f32>(0.0)) { return light; }
+    // Past what ProPhoto holds, a colour keeps the saturation it has.
+    let own = spread / top;
+    let held = min(own, 1.0);
+    var saturation = own;
+    if band.y > 0.0 {
+        saturation = max(own, 1.0 - pow(1.0 - held, 1.0 + band.y * 1.768 * mixer_rise(top, 1.459, 0.042) * mixer_fall(top, 1.515, 1.101)));
+    }
+    let turned = (hue + band.x + 360.0) / 60.0;
+    let k = (vec3<f32>(5.0, 3.0, 1.0) + turned) % vec3<f32>(6.0);
+    var made = vec3<f32>(top)
+        - top * saturation * clamp(min(k, vec3<f32>(4.0) - k), vec3<f32>(0.0), vec3<f32>(1.0));
+    if band.y < 0.0 {
+        made = mix(made, vec3<f32>(top * max(1.0 - 0.5 * saturation, 0.25)), min(-band.y, 1.0));
+    }
+    if band.z == 0.0 { return made; }
+    var gain = 1.0 + band.z * 1.351 * pow(held, 0.712) * mixer_rise(top, 1.307, 0.065);
+    var keeps = 0.352 * mixer_rise(top, 3.415, 0.286);
+    if band.z < 0.0 {
+        gain = exp2(band.z * room * 6.223 * pow(held, 0.710) * mixer_rise(top, 0.954, 0.524) * mixer_fall(top, 7.396, 1.193));
+        keeps = 2.391 * mixer_rise(top, 4.124, 1.103);
+    }
+    // Bright light keeps its amount of colour as it moves, so a pale colour
+    // turns richer as it darkens; dark light keeps its saturation.
+    made *= gain;
+    let brightest = max(made.r, max(made.g, made.b));
+    let has = (brightest - min(made.r, min(made.g, made.b))) / max(brightest, 1e-9);
+    let wants = min(has * pow(gain, -keeps), max(has, 1.0));
+    made = vec3<f32>(brightest) - (vec3<f32>(brightest) - made) * (wants / max(has, 1e-6));
+    // Brightened past white, a colour fades to white evenly: cut channel by
+    // channel, bright skin turned yellow as its red ran out.
+    let white = max(mixer_light_for(vec3<f32>(1.0)).x, top);
+    if band.z > 0.0 && brightest > white {
+        made = mix(vec3<f32>(white), made * (white / brightest), white / brightest);
+    }
+    return made;
+}
+/// `mixer::light_for`, and back (a few steps of Newton's).
+fn mixer_light_for(shown: vec3<f32>) -> vec3<f32> {
+    return shown * exp(shown * (shown * (shown * 0.283 + -0.099) + 0.112));
+}
+fn mixer_shown_for(light: vec3<f32>) -> vec3<f32> {
+    var x = clamp(light, vec3<f32>(0.0), vec3<f32>(1.0));
+    for (var i = 0u; i < 5u; i++) {
+        let g = x * (x * (x * 0.283 + -0.099) + 0.112);
+        let slope = exp(g) * (1.0 + x * (x * (x * 0.849 + -0.198) + 0.112));
+        x = clamp(x - (x * exp(g) - light) / slope, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return x;
+}
+fn mixer_as_lightroom(rgb: vec3<f32>) -> vec3<f32> {
+    let room = pale_room(rgb);
+    if is_finished() {
+        // On the values the screen shows: a stage light too strong or too
+        // vivid for one is mixed as the colour it is seen as.
+        let shown = to_display_domain(rgb);
+        let light = mixer_light_for(max(SRGB_TO_PROPHOTO * shown, vec3<f32>(0.0)));
+        let made = mixed(light, room);
+        if all(made == light) { return rgb; }
+        let to = clamp(PROPHOTO_TO_SRGB * mixer_shown_for(made), vec3<f32>(0.0), vec3<f32>(1.0));
+        // What no screen shows goes as the colour is moved away from it. Next
+        // to black it is the rendering's rounding, and stays.
+        let moved = length(to - shown) / max(length(shown), 0.03);
+        return from_display_domain(to) + (rgb - from_display_domain(shown)) * (1.0 - smoothstep(0.0, 0.1, moved));
+    }
+    // On the light a grey of each channel's value has.
+    let ends = mixer_ends();
+    let scene = WORK_TO_PROPHOTO * rgb;
+    let light = vec3<f32>(mixer_seen(scene.r, ends), mixer_seen(scene.g, ends), mixer_seen(scene.b, ends));
+    let made = mixed(light, room);
+    if all(made == light) { return rgb; }
+    return PROPHOTO_TO_WORK
+        * vec3<f32>(mixer_unseen(made.r, ends), mixer_unseen(made.g, ends), mixer_unseen(made.b, ends));
+}
+
 // The Basic panel, shared with the previous engine and run through its own
 // functions (tone_v2.wgsl) in its order — EV shift, brightness, then
 // contrast, shadows, whites and blacks, then highlights — on linear sRGB, the
@@ -625,6 +780,8 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
     }
     rgb=resolve_saturation(rgb);
     if parameters.flags.z == 0u { return rgb; }
+    let as_lightroom=parameters.bands[0].w==1.0;
+    if as_lightroom { rgb=mixer_as_lightroom(rgb); }
     let start=editable(rgb);
     var lab=start.lab;
     let chroma=length(lab.yz);
@@ -645,7 +802,7 @@ fn grade(input:vec3<f32>, tonal:vec3<f32>, structure:vec3<f32>, key:f32, detail_
         let along=(a_deg-c0+720.0)%360.0;
         if along<span {
             let t=smoothstep(0.0,1.0,along/span);
-            delta=parameters.bands[i].xyz*(1.0-t)+parameters.bands[(i+1u)%8u].xyz*t;
+            if !as_lightroom { delta=parameters.bands[i].xyz*(1.0-t)+parameters.bands[(i+1u)%8u].xyz*t; }
             var reach=RAW_SATURATION;
             raw_reach=mix(raw_reach, mix(reach[i], reach[(i+1u)%8u], t), protect);
         }

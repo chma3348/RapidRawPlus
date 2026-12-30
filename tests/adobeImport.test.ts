@@ -11,6 +11,7 @@ import {
   whiteBalanceShift,
   whiteXy,
 } from '../src/utils/adobeImport';
+import { lms, whiteBalanceGains } from '../src/utils/whiteBalance';
 
 const develop = (values: Record<string, string>, extra: Partial<AdobeDevelop> = {}): AdobeDevelop => ({
   values,
@@ -60,16 +61,10 @@ test('choosing a warmer white than as shot warms the photo; the same white does 
   const warmer = whiteBalanceShift(asShot, planckXy(6500));
   assert.ok(warmer.temperature > 10, `temperature ${warmer.temperature}`);
   // The engine's sliders, at those values, turn exactly the chosen white neutral:
-  // gains of 2^(±0.006·T + 0.006·t) on the long and short cone channels.
-  const B = [
-    [0.8951, 0.2664, -0.1614],
-    [-0.7502, 1.7135, 0.0367],
-    [0.0389, -0.0685, 1.0296],
-  ];
-  const lms = ([x, y]: [number, number]) => B.map((r) => r[0] * (x / y) + r[1] + r[2] * ((1 - x - y) / y));
   const [a, t] = [lms(asShot), lms(planckXy(6500))];
-  near(Math.log2(a[0] / t[0] / (a[1] / t[1])), 0.006 * warmer.temperature + 0.006 * warmer.tint, 1e-9, 'long');
-  near(Math.log2(a[2] / t[2] / (a[1] / t[1])), -0.006 * warmer.temperature + 0.006 * warmer.tint, 1e-9, 'short');
+  const g = whiteBalanceGains(warmer.temperature, warmer.tint);
+  near(a[0] / t[0] / (a[1] / t[1]), g[0] / g[1], 1e-6, 'long');
+  near(a[2] / t[2] / (a[1] / t[1]), g[2] / g[1], 1e-6, 'short');
 });
 
 test('crop edges follow the photo upright', () => {
@@ -146,8 +141,9 @@ test('a full Lightroom edit comes across in the engine’s terms', () => {
   assert.deepEqual(adj.crop, { unit: 'px', x: 600, y: 400, width: 4800, height: 3200 });
   assert.ok(adj.v3.temperature > 10);
   assert.equal(adj.v3.vibrance, 15);
-  // Blue turns 0.78 degrees a step, measured on Lightroom's exports.
-  assert.deepEqual(adj.v3.bands[5], [-39, 0, 0]);
+  // The mixer is Lightroom's own, number for number.
+  assert.equal(adj.v3.bands_lightroom, true);
+  assert.deepEqual(adj.v3.bands[5], [-50, 0, 0]);
   assert.deepEqual(adj.v3.bands[1], [0, -20, 0]);
   // A wheel's hue lands 12 degrees further round here.
   assert.deepEqual(adj.v3.grading[1], [222, 18, 0]);

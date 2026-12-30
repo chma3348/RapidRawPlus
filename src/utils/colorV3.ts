@@ -141,6 +141,11 @@ export interface V3Controls {
   vibrance: number;
   hue: number;
   bands: number[][];
+  /**
+   * The bands work as Lightroom's Color Mixer does, hue −100..100 included.
+   * Absent on a mixer set before that, which keeps the look it had.
+   */
+  bands_lightroom?: boolean;
   grading: number[][];
   curve: number[];
   /**
@@ -155,6 +160,19 @@ export interface V3Controls {
   effects: V3Effects;
   calibration: V3Calibration;
 }
+
+/** Does the mixer work as Lightroom's: it does from when it is first moved from nothing. */
+export const mixerIsLightrooms = (v3: Partial<V3Controls>) =>
+  !!v3.bands_lightroom || !(v3.bands ?? []).some((b) => b.some((v) => v !== 0));
+
+/** The mixer with one slider (hue, saturation, luminance) of one colour set. */
+export function mixerSet(v3: V3Controls, band: number, column: number, value: number) {
+  return {
+    bands: v3.bands.map((v, i) => (i === band ? v.map((c, j) => (j === column ? value : c)) : v)),
+    bands_lightroom: mixerIsLightrooms(v3),
+  };
+}
+
 export function defaultV3Controls(raw = false): V3Controls {
   return {
     revision: 1,
@@ -180,7 +198,7 @@ export function mixV3Controls(preset: Partial<V3Controls>, intensity: number): V
   const target = { ...neutral, ...preset };
   const fraction = Math.max(0, Math.min(100, intensity)) / 100;
   const result = { ...target };
-  for (const key of Object.keys(neutral) as Exclude<keyof V3Controls, 'curve_on_screen'>[]) {
+  for (const key of Object.keys(neutral) as Exclude<keyof V3Controls, 'curve_on_screen' | 'bands_lightroom'>[]) {
     if (key === 'revision') continue;
     if (key === 'effects') {
       // Only the amounts fade: a half-strength preset keeps the vignette's

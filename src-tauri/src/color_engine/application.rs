@@ -3488,10 +3488,9 @@ fn auto_white_balance(graded: &image::Rgba32FImage) -> (f32, f32) {
     }
     let sure = (near / n as f64 / ENOUGH).min(1.);
     let [warm, green] = sum.map(|v| v / near * sure);
-    (
-        (-warm / 0.012 * 0.35).clamp(-25., 25.) as f32,
-        (green / 0.006 * 0.35).clamp(-25., 25.) as f32,
-    )
+    let cast = [warm / 2., green, -warm / 2.].map(|v| (v * 0.35).exp2());
+    let (warmth, tint) = super::plan::warmth_and_tint_for(cast, Primaries::DavinciWideGamut);
+    (warmth.clamp(-25., 25.), tint.clamp(-25., 25.))
 }
 
 /// High-key and low-key pictures are usually meant that way: within half
@@ -3783,12 +3782,27 @@ mod zone_key_tests {
                 std::array::from_fn(|c| l * own[c] * cast[c])
             })
         };
-        let (warmth, _) = auto_white_balance(&room([0.9, 1., 1.12]));
-        assert!(warmth > 4., "a blue cast got {warmth}");
-        let (warmth, _) = auto_white_balance(&room([1.12, 1., 0.9]));
-        assert!(warmth < -4., "a warm cast got {warmth}");
-        let (_, tint) = auto_white_balance(&room([1., 1.12, 1.]));
-        assert!(tint > 4., "a green cast got {tint}");
+        // About a third of what would take the whole cast out.
+        for (cast, name) in [
+            ([0.9, 1., 1.12], "blue"),
+            ([1.12, 1., 0.9], "warm"),
+            ([1., 1.12, 1.], "green"),
+            ([1., 0.9, 1.], "magenta"),
+        ] {
+            let (warmth, tint) = auto_white_balance(&room(cast));
+            let all = super::super::plan::warmth_and_tint_for(
+                cast.map(f64::from),
+                Primaries::DavinciWideGamut,
+            );
+            let share = (warmth * all.0 + tint * all.1) / (all.0 * all.0 + all.1 * all.1);
+            assert!(
+                (0.2..0.45).contains(&share),
+                "a {name} cast got {warmth}, {tint} of {all:?}"
+            );
+        }
+        let (blue, _) = auto_white_balance(&room([0.9, 1., 1.12]));
+        let (_, green) = auto_white_balance(&room([1., 1.12, 1.]));
+        assert!(blue > 1. && green > 1., "{blue} {green}");
         let (warmth, tint) = auto_white_balance(&room([1.; 3]));
         assert!(warmth.abs() < 1.5 && tint.abs() < 1.5, "{warmth} {tint}");
         // Sand and orange walls: their own colour, not the light's.

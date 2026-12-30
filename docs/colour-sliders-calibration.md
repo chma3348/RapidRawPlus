@@ -30,6 +30,48 @@ faster toward +100 (`primary.wgsl`).
 
 ## Colour Mixer
 
+29 December 2026: the mixer now works the way Lightroom's Color Mixer does
+(`mixer.rs`, `mixed` in `primary.wgsl`). The earlier one, below, turned
+colours in Oklab by degrees. It was right at each band's centre and wrong
+between them, and could not turn Blue and Purple as far as Lightroom does.
+Over all 51 chart exports it missed by 72% of Lightroom's move; the new one
+misses by 15%.
+
+How Lightroom's works, from the exports (`tools/fit_mixer.py`):
+
+- Hue, saturation and value of **linear light in ProPhoto's primaries**.
+- Band centres at 0, 28, 55, 98, 158, 232, 273 and 332 degrees. A colour is
+  shared between the two either side of it by a raised cosine.
+- **Hue** turns by a fixed number of degrees at 100, per band and direction
+  (28 to 67).
+- **Saturation** at -100 gives the grey midway between the brightest and the
+  darkest channel. At +100 it brings the darkest channel down, less in the dark.
+- **Luminance** scales the light by how colourful it is, less in the dark.
+  Bright colours keep their amount of colour as they darken, so a pale sky
+  turns richer, not grey.
+
+Two things are ours. Darkening eases off in pale tones: Lightroom's own
+exports break a pale pink cloud into dark patches at Red Luminance -100. And
+a colour brightened past white fades to white evenly.
+
+On photos that took no part in the fit, the miss as a share of Lightroom's
+move, before and now: Red Hue -100 112% / 34%, Red Hue +100 89% / 25%, Red
+Saturation +100 78% / 39%, Red Luminance -100 59% / 41%, Red Luminance +100
+33% / 26%, Orange Saturation -50 37% / 15%, Blue Hue +50 34% / 21%.
+
+**Edits made before this keep their look.** The new mixer is on where
+`v3.bands_lightroom` is set, which the panel does when the mixer is first
+moved from nothing. The marker goes along when the mixer is copied, pasted or
+saved in a preset; without it the mixer below is used.
+
+**Gaps.** Blue Luminance -100 makes a bright violet-blue darker than a
+middling one, by up to 12 in lightness where Lightroom's does by about 6.
+Orange or Yellow Luminance far down turns blown-out red stage light
+brown-olive, as Lightroom's numbers for the same colours on the chart nearly
+do. There were no exports of stage light to compare.
+
+### The earlier mixer (11 October)
+
 From the chart, exported with each band's Hue, Saturation and Luminance at
 -100 and +100 (48 exports), and from all 16 photos with Red at all six,
 Orange Saturation -50, Green Luminance +50 and Blue Hue +50.
@@ -80,6 +122,16 @@ Yellow 0.35, Green 0.42, Aqua 0.51, Blue 0.78, Purple 0.66, Magenta 0.27
 **Gaps.** Red's hue shift still reaches a little further toward magenta
 than Lightroom's. The most vivid reds on the photos darken somewhat less
 than Lightroom's at Red Luminance -100 (-23 vs -42 L*).
+
+## Warmth and Tint on finished pictures
+
+Warmth moves the white along the colours of glowing bodies, in equal steps of
+reciprocal temperature, and Tint across them, applied as a change of light
+(Bradford). Before, both were plain gains on the three cone channels. Chosen
+over that on 29 December 2026. The eyedropper, Auto and the Lightroom import
+solve the same formula backwards (`warmth_and_tint_for` in `plan.rs`,
+`whiteBalance.ts`); the eyedropper had still used the old one and landed off
+its target.
 
 ## Color Grading
 

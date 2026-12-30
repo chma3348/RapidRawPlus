@@ -44,6 +44,7 @@ struct Parameters {
     region: vec4<u32>,
     screen_tones: array<vec4<f32>,65>,
     screen_white: vec4<f32>,
+    mixer_light: array<vec4<f32>,65>,
 }
 @group(0) @binding(0) var<storage, read> source: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> results: array<vec4<f32>>;

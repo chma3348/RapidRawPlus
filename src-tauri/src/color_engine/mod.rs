@@ -15,6 +15,7 @@ mod file_version;
 pub mod identity;
 pub mod input;
 pub mod migration;
+mod mixer;
 pub mod optics;
 pub(crate) mod patch_gamut;
 pub mod patches;

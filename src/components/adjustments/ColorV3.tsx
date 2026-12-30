@@ -34,6 +34,8 @@ import {
   V3Calibration,
   defaultV3Calibration,
   V3PipelineIdentity,
+  mixerIsLightrooms,
+  mixerSet,
 } from '../../utils/colorV3';
 
 const differs = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b);
@@ -532,6 +534,8 @@ export default function ColorV3Controls({
     />
   );
   const bands = ['Red', 'Orange', 'Yellow', 'Green', 'Aqua', 'Blue', 'Purple', 'Magenta'];
+  // A mixer set before it worked as Lightroom's turns by degrees, to 60.
+  const hueReach = mixerIsLightrooms(values) ? 100 : 60;
   const wheels = ['Global', 'Shadows', 'Midtones', 'Highlights'];
   const arraySlider = (
     key: 'bands' | 'grading',
@@ -550,12 +554,20 @@ export default function ColorV3Controls({
       defaultValue={0}
       step={1}
       onDragStateChange={onDragStateChange}
-      onChange={(e: any) =>
-        update(
-          key,
-          values[key].map((v, i) => (i === index ? v.map((c, j) => (j === column ? Number(e.target.value) : c)) : v)),
-        )
-      }
+      onChange={(e: any) => {
+        const value = Number(e.target.value);
+        if (key === 'grading') {
+          update(
+            key,
+            values[key].map((v, i) => (i === index ? v.map((c, j) => (j === column ? value : c)) : v)),
+          );
+          return;
+        }
+        setAdjustments((prev: any) => {
+          const v3 = { ...defaultV3Controls(isRaw), ...prev.v3 };
+          return { ...prev, v3: { ...v3, ...mixerSet(v3, index, column, value) } };
+        });
+      }}
     />
   );
   const wbPicker = toggleWbPicker && (
@@ -724,7 +736,7 @@ export default function ColorV3Controls({
             value={band}
             onChange={(i: number) => setBand(i)}
           />
-          {arraySlider('bands', band, 0, t('colorV3.bandHue', { defaultValue: 'Hue shift' }), -60, 60)}
+          {arraySlider('bands', band, 0, t('colorV3.bandHue', { defaultValue: 'Hue shift' }), -hueReach, hueReach)}
           {arraySlider('bands', band, 1, t('colorV3.bandChroma', { defaultValue: 'Chroma' }), -100, 100)}
           {arraySlider('bands', band, 2, t('colorV3.bandLightness', { defaultValue: 'Lightness' }), -100, 100)}
           <p className="mt-3 text-xs text-text-secondary">
