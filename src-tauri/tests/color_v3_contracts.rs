@@ -3105,9 +3105,9 @@ fn no_slider_breaks_a_hostile_colour() {
             }
             // Lightroom's own Blue Luminance -100 makes a bright violet-blue
             // darker than a middling one, by about 6 on its exports. Ours does
-            // by up to 12: the one place where it is known to be rougher.
+            // by up to 11: the one place where it is known to be rougher.
             let pastel = if name == "Lightroom's band 5 luminance -100" {
-                12.
+                11.
             } else {
                 PASTEL_FALL
             };

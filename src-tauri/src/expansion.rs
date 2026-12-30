@@ -244,14 +244,8 @@ pub async fn apply_expansion(
     .await
     .map_err(|e| e.to_string())?;
 
-    let (source_path, _) = parse_virtual_path(&path);
-    let path_str = source_path.to_string_lossy().to_string();
-    let rgb_loaded = crate::enhancement::enhancement_input(
-        &path_str,
-        js_adjustments.as_ref(),
-        &state,
-        &app_handle,
-    )?;
+    let rgb_loaded =
+        crate::enhancement::enhancement_input(&path, js_adjustments.as_ref(), &state, &app_handle)?;
 
     if model.manifest.params.get("engine").and_then(|v| v.as_str()) == Some("comfy") {
         let kind = crate::comfy_engine::FillKind::from_params(&model.manifest.params);

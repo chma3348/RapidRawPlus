@@ -450,6 +450,7 @@ pub async fn prepare_sky_replacement(
         let started = std::time::Instant::now();
         let ground = ground(&app, &at, &others, orientation)?;
         log::info!("sky: photo ready in {:.1?}", started.elapsed());
+        crate::make_room_for_ai(&app.state::<AppState>());
         // Looked for in the picture as it is seen, the right way up.
         let shown = DynamicImage::ImageRgb8((*ground.full).clone());
         let found = crate::scene_masks::sky_mask_scene(&shown, &session, Orientation::default())

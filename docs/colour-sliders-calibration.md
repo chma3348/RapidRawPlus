@@ -50,9 +50,12 @@ How Lightroom's works, from the exports (`tools/fit_mixer.py`):
   Bright colours keep their amount of colour as they darken, so a pale sky
   turns richer, not grey.
 
-Two things are ours. Darkening eases off in pale tones: Lightroom's own
+Three things are ours. Darkening eases off in pale tones: Lightroom's own
 exports break a pale pink cloud into dark patches at Red Luminance -100. And
-a colour brightened past white fades to white evenly.
+a colour brightened past white fades to white evenly. And darkening makes a
+colour no richer than a screen can show: past that it stood round stage lamps
+as a flat ring of blue. On the chart that puts Blue Luminance -100 30% off
+Lightroom's instead of 24%.
 
 On photos that took no part in the fit, the miss as a share of Lightroom's
 move, before and now: Red Hue -100 112% / 34%, Red Hue +100 89% / 25%, Red
@@ -65,7 +68,7 @@ moved from nothing. The marker goes along when the mixer is copied, pasted or
 saved in a preset; without it the mixer below is used.
 
 **Gaps.** Blue Luminance -100 makes a bright violet-blue darker than a
-middling one, by up to 12 in lightness where Lightroom's does by about 6.
+middling one, by up to 11 in lightness where Lightroom's does by about 6.
 Orange or Yellow Luminance far down turns blown-out red stage light
 brown-olive, as Lightroom's numbers for the same colours on the chart nearly
 do. There were no exports of stage light to compare.

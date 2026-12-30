@@ -11,7 +11,6 @@ use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::formats::is_raw_file;
-use crate::image_processing::apply_cpu_default_raw_processing;
 use crate::panorama_utils::{finishing, processing, stitching};
 
 pub const BRIEF_DESCRIPTOR_SIZE: usize = 256;
@@ -187,40 +186,47 @@ pub(crate) fn stitch_images(
             );
             println!("  - Processing '{}'", filename);
 
-            let file_bytes = fs::read(filename)
-                .map_err(|e| format!("Failed to read image {}: {}", filename, e))?;
-
             // Every frame is stitched in Display P3, the space the finished
             // panorama is made in. Finished pictures are decoded by the
             // colour engine, through their own profile, as HDR merges'
             // frames are: the previous engine's decode reads every file as
-            // sRGB, which dulled P3 and Adobe RGB photos.
-            let profiled = (!is_raw_file(filename))
-                .then(|| crate::hdr_output::load_frame(filename, &file_bytes))
-                .and_then(|frame| {
-                    frame
-                        .inspect_err(|e| log::warn!("Panorama: '{filename}' read as sRGB ({e:#})"))
-                        .ok()
-                });
-            let dynamic_image = if let Some(mut linear) = profiled {
-                crate::hdr_output::to_display_p3(&mut linear);
-                crate::hdr_output::encode_srgb(&mut linear);
-                DynamicImage::ImageRgb32F(linear)
-            } else {
-                let mut dynamic_image = crate::image_loader::load_base_image_from_bytes(
-                    &file_bytes,
+            // sRGB, which dulled P3 and Adobe RGB photos. A RAW is developed
+            // as it opens, one at a time: that takes the whole picture's
+            // memory on the GPU.
+            let dynamic_image = if is_raw_file(filename) {
+                static DEVELOPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _turn = DEVELOPING.lock().unwrap_or_else(|e| e.into_inner());
+                crate::export_processing::raw_as_it_opens(
                     filename,
-                    false,
-                    &settings,
                     None,
+                    crate::color_engine::config::OutputSpace::DisplayP3,
+                    &app_handle,
                 )
-                .map_err(|e| format!("Failed to load image {}: {}", filename, e))?;
-                if is_raw_file(filename) {
-                    apply_cpu_default_raw_processing(&mut dynamic_image);
+                .map_err(|e| format!("Failed to load image {}: {}", filename, e))?
+            } else {
+                let file_bytes = fs::read(filename)
+                    .map_err(|e| format!("Failed to read image {}: {}", filename, e))?;
+                match crate::hdr_output::load_frame(filename, &file_bytes) {
+                    Ok(mut linear) => {
+                        crate::hdr_output::to_display_p3(&mut linear);
+                        crate::hdr_output::encode_srgb(&mut linear);
+                        DynamicImage::ImageRgb32F(linear)
+                    }
+                    Err(e) => {
+                        log::warn!("Panorama: '{filename}' read as sRGB ({e:#})");
+                        let mut encoded = crate::image_loader::load_base_image_from_bytes(
+                            &file_bytes,
+                            filename,
+                            false,
+                            &settings,
+                            None,
+                        )
+                        .map_err(|e| format!("Failed to load image {}: {}", filename, e))?
+                        .into_rgb32f();
+                        crate::hdr_output::srgb_encoded_to_display_p3(&mut encoded);
+                        DynamicImage::ImageRgb32F(encoded)
+                    }
                 }
-                let mut encoded = dynamic_image.into_rgb32f();
-                crate::hdr_output::srgb_encoded_to_display_p3(&mut encoded);
-                DynamicImage::ImageRgb32F(encoded)
             };
 
             let image_f32 = dynamic_image.to_rgb32f();

@@ -1,6 +1,4 @@
-use std::fs;
 use std::io::Cursor;
-use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{Result, anyhow};
@@ -11,12 +9,9 @@ use ort::session::Session;
 use ort::value::Tensor;
 use tauri::{AppHandle, Emitter};
 
-use crate::app_settings::load_settings;
 use crate::app_state::AppState;
 use crate::file_management::parse_virtual_path;
 use crate::formats::is_raw_file;
-use crate::image_loader::load_base_image_from_bytes;
-use crate::image_processing::apply_cpu_default_raw_processing;
 use crate::model_registry::{RegisteredModel, TaskType, resolve_and_prepare};
 
 const DEFAULT_TILE_SIZE: u32 = 512;
@@ -298,49 +293,38 @@ fn encode_preview(image: &DynamicImage) -> Result<String, String> {
     ))
 }
 
-pub(crate) fn load_image_for_enhancement(
-    path_str: &str,
-    app_handle: &AppHandle,
-) -> Result<Rgb32FImage, String> {
-    let path = Path::new(path_str);
-    if !path.exists() {
-        return Err("File not found".to_string());
-    }
-
-    let is_raw = is_raw_file(path_str);
-    let settings = load_settings(app_handle.clone()).unwrap_or_default();
-
-    let _ = app_handle.emit("enhance-progress", "Loading image...");
-
-    let file_bytes = fs::read(path).map_err(|e| e.to_string())?;
-    let mut dynamic_img = load_base_image_from_bytes(&file_bytes, path_str, false, &settings, None)
-        .map_err(|e| e.to_string())?;
-
-    if is_raw {
-        let _ = app_handle.emit("enhance-progress", "Preparing RAW data...");
-        apply_cpu_default_raw_processing(&mut dynamic_img);
-    }
-
-    Ok(dynamic_img.to_rgb32f())
-}
-
-/// The image every enhancement feature works on. With adjustments present
-/// this is the photo exactly as the user sees it — rendered through the
-/// same pipeline as exports (edits, masks, crop, rotation all applied).
-/// Without adjustments it falls back to the neutrally processed original.
+/// The image every enhancement feature works on: the photo exactly as the
+/// user sees it, rendered through the same pipeline as exports (edits,
+/// masks, crop, rotation all applied). Without `adjustments` (a photo not
+/// open in the editor) that is with its saved edits. `path` is the photo as
+/// the app names it, a virtual copy's own edits and all.
 pub(crate) fn enhancement_input(
-    path_str: &str,
+    path: &str,
     adjustments: Option<&serde_json::Value>,
     state: &tauri::State<'_, AppState>,
     app_handle: &tauri::AppHandle,
 ) -> Result<Rgb32FImage, String> {
-    let Some(adj) = adjustments else {
-        return load_image_for_enhancement(path_str, app_handle);
+    let (source, sidecar) = parse_virtual_path(path);
+    if !source.exists() {
+        return Err("File not found".to_string());
+    }
+    let saved;
+    let adjustments = match adjustments {
+        Some(given) => given,
+        None => {
+            let mut edits = crate::exif_processing::load_sidecar(&sidecar).adjustments;
+            crate::adjustment_utils::hydrate_adjustments(state, &mut edits);
+            saved = edits;
+            &saved
+        }
     };
     let _ = app_handle.emit("enhance-progress", "Rendering edited photo...");
     let context = crate::gpu_processing::get_or_init_gpu_context(state, app_handle)?;
     let rendered = crate::export_processing::process_image_for_export_pipeline(
-        path_str, adj, &context, state,
+        &source.to_string_lossy(),
+        adjustments,
+        &context,
+        state,
     )?;
     Ok(rendered.to_rgb32f())
 }
@@ -825,9 +809,7 @@ pub async fn apply_enhancement(
         }
     } else {
         *state.enhancement_chain_input.lock().unwrap() = None;
-        let (source_path, _) = parse_virtual_path(&path);
-        let path_str = source_path.to_string_lossy().to_string();
-        enhancement_input(&path_str, js_adjustments.as_ref(), &state, &app_handle)?
+        enhancement_input(&path, js_adjustments.as_ref(), &state, &app_handle)?
     };
 
     // De-pixelate prep: dissolve a hard mosaic into the smooth low-res
@@ -933,9 +915,7 @@ pub async fn get_enhancement_overview(
     state: tauri::State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     const OVERVIEW_MAX: u32 = 720;
-    let (source_path, _) = parse_virtual_path(&path);
-    let path_str = source_path.to_string_lossy().to_string();
-    let rgb_input = enhancement_input(&path_str, js_adjustments.as_ref(), &state, &app_handle)?;
+    let rgb_input = enhancement_input(&path, js_adjustments.as_ref(), &state, &app_handle)?;
     tokio::task::spawn_blocking(move || {
         let (w, h) = rgb_input.dimensions();
         let overview = DynamicImage::ImageRgb32F(rgb_input).resize(
@@ -1115,9 +1095,7 @@ pub async fn preview_enhancement(
         .map_err(|e| e.to_string())?;
     let params = model_params(&model);
 
-    let (source_path, _) = parse_virtual_path(&path);
-    let path_str = source_path.to_string_lossy().to_string();
-    let rgb_input = enhancement_input(&path_str, js_adjustments.as_ref(), &state, &app_handle)?;
+    let rgb_input = enhancement_input(&path, js_adjustments.as_ref(), &state, &app_handle)?;
 
     let preview_cache = state.enhancement_preview_raw.clone();
     tokio::task::spawn_blocking(move || {
@@ -1196,9 +1174,7 @@ async fn preview_comfy_enhancement(
     const MAX_CROP: u32 = 512;
     const DEFAULT_CROP: u32 = 256;
 
-    let (source_path, _) = parse_virtual_path(&path);
-    let path_str = source_path.to_string_lossy().to_string();
-    let rgb_input = enhancement_input(&path_str, js_adjustments.as_ref(), &state, &app_handle)?;
+    let rgb_input = enhancement_input(&path, js_adjustments.as_ref(), &state, &app_handle)?;
     let resolution = model
         .manifest
         .params

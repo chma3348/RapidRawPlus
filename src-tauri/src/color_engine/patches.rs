@@ -45,6 +45,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// The curve generative fills are stored through. Mirrors `LAMA_GAMMA`.
 const STORED_GAMMA: f32 = 2.4;
 
+/// The edit key holding a photo's fills, repairs and new skies.
+pub const KEY: &str = "aiPatches";
+
 pub fn visible(edits: &Value) -> Vec<&Value> {
     edits["aiPatches"]
         .as_array()

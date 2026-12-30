@@ -641,7 +641,7 @@ impl ModelRegistry {
         }
 
         let _ = ort::init().with_name("AI").commit();
-        let session = Session::builder()?
+        let session = session_builder()?
             .commit_from_file(&path)
             .with_context(|| format!("Failed to load ONNX model from {:?}", path))?;
         // The ONNX Runtime environment can abort during process teardown on
@@ -687,6 +687,22 @@ impl ModelRegistry {
         }
         Ok(results)
     }
+}
+
+/// How AI models are loaded here. The runtime keeps the most memory a run
+/// ever took, rounded up, for the next one: nearly a gigabyte more for the
+/// Subject model. Where memory is short it asks for what each step needs
+/// instead; the results are the same.
+pub(crate) fn session_builder() -> Result<ort::session::builder::SessionBuilder> {
+    let builder = Session::builder()?;
+    if !crate::computer::is_small() {
+        return Ok(builder);
+    }
+    Ok(builder
+        .with_memory_pattern(false)?
+        .with_execution_providers([ort::execution_providers::CPUExecutionProvider::default()
+            .with_arena_allocator(false)
+            .build()])?)
 }
 
 /// Manifest filter matching a mask model's subtype ("subject",

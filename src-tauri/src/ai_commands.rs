@@ -26,7 +26,7 @@ use crate::mask_generation::{
     AiPatchDefinition, MaskDefinition, SubMask, SubMaskMode, generate_mask_bitmap, picture_for_fill,
 };
 use crate::model_registry::{TaskType, mask_subtype_filter, resolve_and_prepare};
-use crate::{get_cached_full_warped_image, get_full_image_for_processing};
+use crate::{get_cached_full_warped_image, get_full_image_for_processing, picture_for_ai};
 
 fn encode_to_base64_png(image: &GrayImage) -> Result<String, String> {
     let mut buf = Cursor::new(Vec::new());
@@ -74,7 +74,7 @@ pub async fn generate_ai_foreground_mask(
         .get_session(&model.manifest.id, None)
         .map_err(|e| e.to_string())?;
 
-    let warped_image = get_cached_full_warped_image(&state, &js_adjustments)?;
+    let warped_image = picture_for_ai(&state, &js_adjustments)?;
     let orientation = crate::scene_masks::Orientation {
         steps: orientation_steps,
         flip_horizontal,
@@ -142,7 +142,7 @@ pub async fn generate_ai_sky_mask(
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<AiSkyMaskParameters, String> {
-    let warped_image = get_cached_full_warped_image(&state, &js_adjustments)?;
+    let warped_image = picture_for_ai(&state, &js_adjustments)?;
     let orientation = crate::scene_masks::Orientation {
         steps: orientation_steps,
         flip_horizontal,
@@ -231,20 +231,28 @@ async fn compute_auto_subject(
     ensure_photo_loaded(state, path, "selection")?;
     // BiRefNet is the primary path; the saliency + SAM path below remains
     // as the fallback when it cannot be installed (offline first run).
-    match resolve_and_prepare(
-        app_handle,
-        &state.model_registry,
-        TaskType::Mask,
-        "mask_subject_auto",
-        mask_subtype_filter("subject_auto"),
-    )
-    .await
-    {
+    // BiRefNet takes over 9 GB for the seconds it runs. Where the computer
+    // has no such room, saliency and SAM (4 GB) find the subject instead.
+    let best = if crate::computer::is_small() {
+        Err(anyhow::anyhow!(
+            "it needs more memory than this computer has"
+        ))
+    } else {
+        resolve_and_prepare(
+            app_handle,
+            &state.model_registry,
+            TaskType::Mask,
+            "mask_subject_auto",
+            mask_subtype_filter("subject_auto"),
+        )
+        .await
+    };
+    match best {
         Ok((registry, model)) => {
             let session = registry
                 .get_session(&model.manifest.id, None)
                 .map_err(|e| e.to_string())?;
-            let warped_image = get_cached_full_warped_image(state, js_adjustments)?;
+            let warped_image = picture_for_ai(state, js_adjustments)?;
             let image_size = (warped_image.width(), warped_image.height());
             let result = tokio::task::spawn_blocking(move || {
                 crate::scene_masks::auto_subject_birefnet(
@@ -303,7 +311,7 @@ async fn compute_auto_subject(
         hasher.finalize().to_hex().to_string()
     };
 
-    let warped_image = get_cached_full_warped_image(state, js_adjustments)?;
+    let warped_image = picture_for_ai(state, js_adjustments)?;
     ensure_ai_state(&state.ai_state);
     let embeddings = {
         let mut ai_state_lock = state.ai_state.lock().unwrap();
@@ -469,7 +477,7 @@ pub async fn generate_ai_depth_mask(
             if cached.path_hash == path_hash {
                 cached.clone()
             } else {
-                let warped_image = get_cached_full_warped_image(&state, &js_adjustments)?;
+                let warped_image = picture_for_ai(&state, &js_adjustments)?;
                 let depth_img = run_depth_anything_model(warped_image.as_ref(), &session)
                     .map_err(|e| e.to_string())?;
                 let new_cache = CachedDepthMap {
@@ -481,7 +489,7 @@ pub async fn generate_ai_depth_mask(
                 new_cache
             }
         } else {
-            let warped_image = get_cached_full_warped_image(&state, &js_adjustments)?;
+            let warped_image = picture_for_ai(&state, &js_adjustments)?;
             let depth_img = run_depth_anything_model(warped_image.as_ref(), &session)
                 .map_err(|e| e.to_string())?;
             let new_cache = CachedDepthMap {
@@ -919,7 +927,7 @@ async fn subject_embeddings(
     let adjustments = js_adjustments.clone();
     let mut embeddings = tokio::task::spawn_blocking(move || {
         let state = tauri::Manager::state::<AppState>(&app);
-        let warped_image = get_cached_full_warped_image(&state, &adjustments)?;
+        let warped_image = picture_for_ai(&state, &adjustments)?;
         generate_image_embeddings(warped_image.as_ref(), &encoder_session)
             .map_err(|e| e.to_string())
     })

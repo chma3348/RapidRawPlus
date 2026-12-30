@@ -58,10 +58,14 @@ pub fn parameters(bands: &[[f32; 3]; 8]) -> [[f32; 4]; 8] {
     })
 }
 
+/// How the light Lightroom's mixer sees opens up toward white. The shader
+/// has these too (`mixer_light_for`, `mixer_shown_for`).
+const OPENS: [f64; 3] = [0.320, -0.490, 0.523];
+
 /// The light Lightroom's mixer sees for a tone shown on screen (linear,
 /// 0..1).
 fn light_for(shown: f64) -> f64 {
-    shown * (shown * (0.320 + shown * (-0.490 + shown * 0.523))).exp()
+    shown * (shown * (OPENS[0] + shown * (OPENS[1] + shown * OPENS[2]))).exp()
 }
 
 /// That light at each of `tones`: how bright the rendering shows a grey
@@ -86,4 +90,19 @@ pub fn light(tones: &[f32]) -> Vec<f32> {
             last as f32
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OPENS;
+
+    #[test]
+    fn the_shader_sees_the_same_light() {
+        let shader = include_str!("../shaders/color_v3/primary.wgsl");
+        let [a, b, c] = OPENS;
+        for (x, times) in [("shown", 1), ("x", 1)] {
+            let curve = format!("({x} * ({x} * {c:.3} + {b:.3}) + {a:.3})");
+            assert_eq!(shader.matches(&curve).count(), times, "{curve}");
+        }
+    }
 }

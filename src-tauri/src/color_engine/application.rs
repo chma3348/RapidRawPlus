@@ -78,7 +78,9 @@ impl Sources {
         self.0.retain(|c| c.key != entry.key);
         self.0.push(entry);
         let total = |v: &Vec<SourceCache>| v.iter().map(|c| frame_bytes(&c.frame)).sum::<usize>();
-        while self.0.len() > Self::KEEP || (self.0.len() > 1 && total(&self.0) > Self::BUDGET) {
+        while self.0.len() > Self::KEEP
+            || (self.0.len() > 1 && total(&self.0) > crate::computer::room(Self::BUDGET))
+        {
             self.0.remove(0);
         }
     }
@@ -189,7 +191,9 @@ impl<T: Weigh> Slots<T> {
     pub fn put(&mut self, entry: T) {
         self.0.push(entry);
         let total = |v: &Vec<T>| v.iter().map(Weigh::bytes).sum::<usize>();
-        while self.0.len() > Self::KEEP || (self.0.len() > 1 && total(&self.0) > Self::BUDGET) {
+        while self.0.len() > Self::KEEP
+            || (self.0.len() > 1 && total(&self.0) > crate::computer::room(Self::BUDGET))
+        {
             self.0.remove(0);
         }
     }
@@ -600,10 +604,12 @@ enum Area {
 
 /// How many bands a picture of this size is exported in. All in one go, a
 /// 33-megapixel photo's stages came to 5 GB; in bands of about seven
-/// megapixels they are under 1.5 GB, for a twentieth more time.
+/// megapixels they are under 1.5 GB, for a twentieth more time. Half that
+/// size where memory is short.
 fn export_bands((width, height): (u32, u32)) -> u32 {
     let pixels = u64::from(width) * u64::from(height);
-    pixels.div_ceil(7_000_000).clamp(1, 32) as u32
+    let band = crate::computer::room(7_000_000) as u64;
+    pixels.div_ceil(band).clamp(1, 32) as u32
 }
 
 /// The rows of band `i` of `n`.

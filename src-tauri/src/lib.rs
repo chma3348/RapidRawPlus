@@ -20,6 +20,7 @@ pub mod cloud_builder;
 pub mod cloud_files;
 pub mod color_engine;
 pub mod comfy_engine;
+pub mod computer;
 pub mod content_aware;
 pub mod convert;
 pub mod cull_preview;
@@ -224,6 +225,33 @@ fn cancel_thumbnail_generation(
     Ok(())
 }
 
+/// The open RAW as it comes up on screen before any edit, warped as
+/// `adjustments` warp it: what the AI masks, the colour picker and the
+/// levelling look at. A plain curve over the sensor's light, which they were
+/// given before, left a dark stage all but black: Subject then took half the
+/// room along with the player. None for a photo that is not a RAW, and where
+/// it cannot be rendered.
+fn developed_for_tools(
+    state: &tauri::State<AppState>,
+    adjustments: &serde_json::Value,
+) -> Option<Arc<DynamicImage>> {
+    let path = {
+        let open = state.original_image.lock().unwrap();
+        open.as_ref().filter(|l| l.is_raw)?.path.clone()
+    };
+    let context = state.gpu_context.lock().unwrap().clone()?;
+    let mut edits = serde_json::json!({"processVersion": 3, "toneMapper": "resolve"});
+    for key in cache_utils::GEOMETRY_KEYS {
+        if let Some(value) = adjustments.get(*key) {
+            edits[*key] = value.clone();
+        }
+    }
+    let edits = color_engine::application::in_shown_profile(state, &path, edits);
+    color_engine::application::picture_for_masks(&context, state, &path, &edits)
+        .inspect_err(|e| log::warn!("The RAW could not be developed for the tools: {e:#}"))
+        .ok()
+}
+
 pub fn get_cached_full_warped_image(
     state: &tauri::State<AppState>,
     js_adjustments: &serde_json::Value,
@@ -250,12 +278,16 @@ pub fn get_cached_full_warped_image(
         }
     }
 
-    let (mut full_image, raw) = get_full_image_for_processing(state)?;
-    if raw.is_some() {
-        apply_cpu_default_raw_processing(&mut full_image);
-    }
-    let warped_image = apply_geometry_warp(Cow::Borrowed(&full_image), js_adjustments).into_owned();
-    let warped_arc = Arc::new(warped_image);
+    let warped_arc = match developed_for_tools(state, js_adjustments) {
+        Some(picture) => picture,
+        None => {
+            let (mut full_image, raw) = get_full_image_for_processing(state)?;
+            if raw.is_some() {
+                apply_cpu_default_raw_processing(&mut full_image);
+            }
+            Arc::new(apply_geometry_warp(Cow::Borrowed(&full_image), js_adjustments).into_owned())
+        }
+    };
 
     {
         let mut cache_lock = state.full_warped_cache.lock().unwrap();
@@ -439,11 +471,39 @@ fn release_memory(state: &AppState, critical: bool) -> usize {
         if let Some((_, image, _)) = state.full_transformed_cache.lock().unwrap().take() {
             freed += image.as_bytes().len();
         }
+        // The AI models loaded, up to a gigabyte each: read from disk again
+        // when one is next used.
+        if let Some(models) = state.model_registry.lock().unwrap().as_ref() {
+            models.unload_all();
+        }
         let mut geometry = state.geometry_cache.lock().unwrap();
         freed += geometry.values().map(|i| i.as_bytes().len()).sum::<usize>();
         geometry.clear();
     }
     freed
+}
+
+/// The picture an AI model is about to look at, with room made for it.
+pub(crate) fn picture_for_ai(
+    state: &tauri::State<AppState>,
+    js_adjustments: &serde_json::Value,
+) -> Result<Arc<DynamicImage>, String> {
+    let picture = get_cached_full_warped_image(state, js_adjustments)?;
+    make_room_for_ai(state);
+    Ok(picture)
+}
+
+/// The larger AI models take 3 GB and more for the seconds they run. On a
+/// computer with little memory the editor first gives up what it can make
+/// again, all but the picture the masks are made from.
+pub(crate) fn make_room_for_ai(state: &AppState) {
+    if computer::is_small() {
+        let kept = state.full_warped_cache.lock().unwrap().take();
+        let freed = release_memory(state, true);
+        *state.full_warped_cache.lock().unwrap() = kept;
+        return_free_memory();
+        log::info!("made {} MB of room for an AI model", freed >> 20);
+    }
 }
 
 /// Give back to the system the memory the allocator is holding for reuse:
@@ -1717,6 +1777,7 @@ pub fn tauri_context() -> tauri::Context<tauri::Wry> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    computer::spare_memory();
     let mut builder = tauri::Builder::default();
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

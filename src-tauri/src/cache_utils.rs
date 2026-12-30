@@ -220,7 +220,7 @@ impl DecodedImageCache {
         let total = |items: &Vec<(String, Arc<DynamicImage>, HashMap<String, String>)>| {
             items.iter().map(|i| i.1.as_bytes().len()).sum::<usize>()
         };
-        while self.items.len() > 1 && total(&self.items) > Self::BUDGET {
+        while self.items.len() > 1 && total(&self.items) > crate::computer::room(Self::BUDGET) {
             self.items.remove(0);
         }
     }

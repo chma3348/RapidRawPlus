@@ -69,7 +69,27 @@ pub async fn sky_mask(app: &tauri::AppHandle, edits: Value) -> Result<Value, Str
     serde_json::to_value(p).map_err(|e| e.to_string())
 }
 
-/// The Masks panel's Subject, whole-subject (no box drawn).
+/// The Masks panel's one-click Subject.
+pub async fn auto_subject(
+    app: &tauri::AppHandle,
+    path: &str,
+    edits: Value,
+) -> Result<Value, String> {
+    let found = crate::ai_commands::generate_ai_auto_subject_mask(
+        edits,
+        path.to_string(),
+        0.0,
+        false,
+        false,
+        0,
+        app.state::<AppState>(),
+        app.clone(),
+    )
+    .await?;
+    serde_json::to_value(found).map_err(|e| e.to_string())
+}
+
+/// The Masks panel's Foreground: what stands in front of the subject.
 pub async fn foreground_mask(
     app: &tauri::AppHandle,
     path: &str,
@@ -458,4 +478,52 @@ pub async fn export(
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     Ok(())
+}
+
+/// Denoise (`method`: ai or bm3d) on `path`, then Save, as its dialog does:
+/// a version beside the photo, whose path this returns.
+pub async fn denoise(
+    app: &tauri::AppHandle,
+    path: String,
+    intensity: f32,
+    method: String,
+) -> Result<String, String> {
+    use crate::denoising as d;
+    d::apply_denoising(
+        path.clone(),
+        intensity,
+        method,
+        app.clone(),
+        app.state::<AppState>(),
+    )
+    .await?;
+    d::save_denoised_image(path, app.state::<AppState>()).await
+}
+
+/// Enhance's preview box (`task`: upscale, deblur or restore) at `centre`
+/// (0 to 1), on the photo as edited (`edits`: open in the editor) or, from
+/// the library, as saved.
+pub async fn enhance_preview(
+    app: &tauri::AppHandle,
+    path: String,
+    task: String,
+    centre: (f32, f32),
+    edits: Option<Value>,
+) -> Result<Value, String> {
+    crate::enhancement::preview_enhancement(
+        path,
+        task,
+        centre.0,
+        centre.1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        edits,
+        app.clone(),
+        app.state::<AppState>(),
+    )
+    .await
 }

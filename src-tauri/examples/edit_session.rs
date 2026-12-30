@@ -12,12 +12,16 @@
 //!   edit_session retouch PHOTO EDITS.json PATCH.json OUT.json ai|remove|heal|clone
 //!                                   (AI Remove/Replace, content-aware Remove, or Heal/Clone:
 //!                                   the patch's data; for ai, RAPIDRAW_ENGINE_DIR is the engine)
-//!   edit_session subject PHOTO X0,Y0,X1,Y1 OUT.json [X,Y,+|-;...]
+//!   edit_session subject PHOTO X0,Y0,X1,Y1 OUT.json [X,Y,+|-;...] [EDITS.json]
 //!                                   (a box, then include/exclude clicks; photo pixels)
+//!   edit_session autosubject PHOTO OUT.json   (Subject with one click)
 //!   edit_session mask PHOTO EDITS.json INDEX OUT.png   (a mask as renders place it)
 //!   edit_session carry PHOTO PLACED.json OUT.json   (masks moved from one Transform to another)
 //!   edit_session snap PHOTO EDITS.json OUT.json   (saved Subject mattes refitted to edges)
 //!   edit_session pano PHOTO OUT.jpg PHOTO2 [PHOTO3...]   (a panorama stitch, as a 2400 px JPEG)
+//!   edit_session denoise PHOTO ai|bm3d INTENSITY   (Denoise, then Save: a version beside it)
+//!   edit_session enhance PHOTO upscale|deblur|restore X Y OUT.json   (its preview box at X,Y,
+//!                                   0 to 1, as from the library)
 //!   edit_session merge hdr|pano PHOTO PHOTO2 [...]   (Merge, then Save, as the dialog does)
 //!   edit_session export LIST.json OUT_DIR PHOTO [...]   ([{name, format, settings}, ...]: each a
 //!                                   folder in OUT_DIR, from the photos and their sidecars)
@@ -153,6 +157,7 @@ impl log::Log for Said {
 }
 
 fn main() -> Result<()> {
+    darkroom_index::computer::spare_memory();
     if std::env::var_os("SHOW_LOG").is_some() {
         log::set_boxed_logger(Box::new(Said(std::time::Instant::now())))?;
         log::set_max_level(log::LevelFilter::Info);
@@ -170,6 +175,13 @@ fn main() -> Result<()> {
         .build(darkroom_index::tauri_context())?;
     let handle = app.handle().clone();
     install_transforms(&handle, &home);
+    // As the app holds it once a photo is on screen: the tools develop a RAW
+    // with it.
+    *handle
+        .state::<darkroom_index::AppState>()
+        .gpu_context
+        .lock()
+        .unwrap() = Some(gpu()?);
     if args[0] == "merge" {
         // Saved beside the frames, as the dialog saves it (settings and
         // models still come from the private home).
@@ -371,11 +383,16 @@ fn main() -> Result<()> {
                 })
                 .transpose()?
                 .unwrap_or_default();
+            // Made with these edits already on (a perspective correction).
+            let edits = match args.get(5) {
+                Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)?,
+                None => neutral,
+            };
             edit_harness::open(&handle, &photo).map_err(anyhow::Error::msg)?;
             let p = tauri::async_runtime::block_on(edit_harness::subject_mask(
                 &handle,
                 &photo,
-                neutral,
+                edits,
                 (v[0], v[1]),
                 (v[2], v[3]),
                 &clicks,
@@ -484,6 +501,37 @@ fn main() -> Result<()> {
                 .map_err(anyhow::Error::msg)?;
             std::fs::write(&args[3], edits.to_string())?;
             println!("{n}");
+        }
+        "autosubject" => {
+            edit_harness::open(&handle, &photo).map_err(anyhow::Error::msg)?;
+            let found = tauri::async_runtime::block_on(edit_harness::auto_subject(
+                &handle, &photo, neutral,
+            ))
+            .map_err(anyhow::Error::msg)?;
+            std::fs::write(&args[2], found["parameters"].to_string())?;
+        }
+        "denoise" => {
+            println!(
+                "saved {}",
+                tauri::async_runtime::block_on(edit_harness::denoise(
+                    &handle,
+                    photo.clone(),
+                    args[3].parse()?,
+                    args[2].clone(),
+                ))
+                .map_err(anyhow::Error::msg)?
+            );
+        }
+        "enhance" => {
+            let v = tauri::async_runtime::block_on(edit_harness::enhance_preview(
+                &handle,
+                photo.clone(),
+                args[2].clone(),
+                (args[3].parse()?, args[4].parse()?),
+                None,
+            ))
+            .map_err(anyhow::Error::msg)?;
+            std::fs::write(&args[5], v.to_string())?;
         }
         "pano" => {
             let mut paths = vec![photo.clone()];

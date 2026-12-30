@@ -3536,18 +3536,13 @@ struct Worker {
     asked: u64,
 }
 
-fn memory() -> u64 {
-    static TOTAL: OnceLock<u64> = OnceLock::new();
-    *TOTAL.get_or_init(|| {
-        let mut system = sysinfo::System::new();
-        system.refresh_memory();
-        system.total_memory()
-    })
-}
-
 /// Bits a weight: a Mac with 16 GB holds the model only at half size.
 fn bits() -> u32 {
-    if memory() > 20 << 30 { 8 } else { 4 }
+    if crate::computer::memory() > 20 << 30 {
+        8
+    } else {
+        4
+    }
 }
 
 fn models(engine: &Path) -> PathBuf {
@@ -3600,7 +3595,7 @@ impl Worker {
             lines,
             folder,
             bits: bits(),
-            alone: memory() < BOTH_FROM,
+            alone: crate::computer::memory() < BOTH_FROM,
             asked: 0,
         })
     }
@@ -3755,7 +3750,7 @@ pub fn reads_prompts(app: &tauri::AppHandle) -> bool {
 fn paints_large(app: &tauri::AppHandle) -> bool {
     // Dev override, to compare the two.
     std::env::var_os("RAPIDRAW_SMALL_FILL").is_none()
-        && memory() >= LARGE_FROM
+        && crate::computer::memory() >= LARGE_FROM
         && crate::comfy_engine::engine_dir(app)
             .is_ok_and(|d| LARGE_FILES.iter().all(|f| models(&d).join(f).is_file()))
 }

@@ -13,6 +13,7 @@ use serde_json::json;
 use std::sync::{Arc, Mutex};
 
 fn main() -> Result<()> {
+    darkroom_index::computer::spare_memory();
     let path = std::env::args().nth(1).expect("a photograph to time");
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;

@@ -339,7 +339,17 @@ fn mixed(light: vec3<f32>, room: f32) -> vec3<f32> {
     let brightest = max(made.r, max(made.g, made.b));
     let has = (brightest - min(made.r, min(made.g, made.b))) / max(brightest, 1e-9);
     let wants = min(has * pow(gain, -keeps), max(has, 1.0));
-    made = vec3<f32>(brightest) - (vec3<f32>(brightest) - made) * (wants / max(has, 1e-6));
+    let rich = vec3<f32>(brightest) - (vec3<f32>(brightest) - made) * (wants / max(has, 1e-6));
+    // But darkened no richer than a screen shows: past that a channel runs
+    // out, and the glow round a lamp got a ring of flat pure blue.
+    if band.z < 0.0 {
+        let before = max(PROPHOTO_TO_SRGB * made, vec3<f32>(0.0));
+        let after = PROPHOTO_TO_SRGB * rich;
+        let far = select(vec3<f32>(1.0), before / max(before - after, vec3<f32>(1e-9)), after < vec3<f32>(0.0));
+        made = mix(made, rich, min(far.r, min(far.g, far.b)));
+    } else {
+        made = rich;
+    }
     // Brightened past white, a colour fades to white evenly: cut channel by
     // channel, bright skin turned yellow as its red ran out.
     let white = max(mixer_light_for(vec3<f32>(1.0)).x, top);
@@ -350,13 +360,13 @@ fn mixed(light: vec3<f32>, room: f32) -> vec3<f32> {
 }
 /// `mixer::light_for`, and back (a few steps of Newton's).
 fn mixer_light_for(shown: vec3<f32>) -> vec3<f32> {
-    return shown * exp(shown * (shown * (shown * 0.283 + -0.099) + 0.112));
+    return shown * exp(shown * (shown * (shown * 0.523 + -0.490) + 0.320));
 }
 fn mixer_shown_for(light: vec3<f32>) -> vec3<f32> {
     var x = clamp(light, vec3<f32>(0.0), vec3<f32>(1.0));
     for (var i = 0u; i < 5u; i++) {
-        let g = x * (x * (x * 0.283 + -0.099) + 0.112);
-        let slope = exp(g) * (1.0 + x * (x * (x * 0.849 + -0.198) + 0.112));
+        let g = x * (x * (x * 0.523 + -0.490) + 0.320);
+        let slope = exp(g) * (1.0 + x * (x * (x * 1.569 + -0.980) + 0.320));
         x = clamp(x - (x * exp(g) - light) / slope, vec3<f32>(0.0), vec3<f32>(1.0));
     }
     return x;

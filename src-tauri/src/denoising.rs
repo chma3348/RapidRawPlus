@@ -3,7 +3,6 @@ use crate::app_state::AppState;
 use crate::file_management::parse_virtual_path;
 use crate::formats::is_raw_file;
 use crate::image_loader::load_base_image_from_bytes;
-use crate::image_processing::apply_cpu_default_raw_processing;
 use base64::{Engine as _, engine::general_purpose};
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, Rgb32FImage};
 use rayon::prelude::*;
@@ -56,9 +55,6 @@ pub async fn apply_denoising(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    let (source_path, _) = parse_virtual_path(&path);
-    let path_str = source_path.to_string_lossy().to_string();
-
     let mut ai_session = None;
     if method == "ai" {
         let session = crate::ai_processing::get_or_init_denoise_model(
@@ -74,7 +70,7 @@ pub async fn apply_denoising(
     let denoise_result_handle = state.denoise_result.clone();
 
     tokio::task::spawn_blocking(move || {
-        match denoise_image(path_str, intensity, method, app_handle.clone(), ai_session) {
+        match denoise_image(path, intensity, method, app_handle.clone(), ai_session) {
             Ok((image, _)) => {
                 *denoise_result_handle.lock().unwrap() = Some(image);
             }
@@ -125,7 +121,7 @@ pub async fn batch_denoise_images(
             let real_path = source_path.to_string_lossy().to_string();
 
             match crate::denoising::denoise_image(
-                real_path.clone(),
+                path_str.clone(),
                 intensity,
                 method.clone(),
                 app_handle.clone(),
@@ -151,15 +147,7 @@ pub async fn batch_denoise_images(
 
                     let _ = crate::exif_processing::write_exif_sidecar(&real_path, &output_path);
 
-                    if source_sidecar_path.exists()
-                        && let Some(output_path_str) = output_path.to_str()
-                    {
-                        let (_, dest_sidecar_path) =
-                            crate::file_management::parse_virtual_path(output_path_str);
-                        if let Err(e) = std::fs::copy(&source_sidecar_path, &dest_sidecar_path) {
-                            log::warn!("Failed to copy sidecar file for denoised image: {}", e);
-                        }
-                    }
+                    carry_edits(&source_sidecar_path, &output_path, is_raw);
                     crate::versions::record_version(&output_path, &source_path, "Denoised");
 
                     results.push(output_path.to_string_lossy().to_string());
@@ -177,6 +165,31 @@ pub async fn batch_denoise_images(
     })
     .await
     .map_err(|e| format!("Batch denoising task failed: {}", e))?
+}
+
+/// Gives the denoised picture its photo's edits. A RAW's repairs are in the
+/// picture already (`raw_as_it_opens`), made for the sensor's light: put on
+/// again, they would come out in the wrong colours.
+fn carry_edits(source_sidecar: &Path, output: &Path, is_raw: bool) {
+    if !source_sidecar.exists() {
+        return;
+    }
+    let (_, sidecar) = parse_virtual_path(&output.to_string_lossy());
+    let carried = std::fs::copy(source_sidecar, &sidecar)
+        .map_err(|e| e.to_string())
+        .and_then(|_| {
+            crate::exif_processing::modify_sidecar(&sidecar, |meta| {
+                let repairs = crate::color_engine::patches::KEY;
+                let has = is_raw && meta.adjustments.get(repairs).is_some();
+                if has {
+                    meta.adjustments[repairs] = serde_json::json!([]);
+                }
+                has
+            })
+        });
+    if let Err(e) = carried {
+        log::warn!("Failed to copy sidecar file for denoised image: {}", e);
+    }
 }
 
 #[tauri::command]
@@ -208,14 +221,7 @@ pub async fn save_denoised_image(
     let (real_path, _) = crate::file_management::parse_virtual_path(&original_path_str);
     let _ = crate::exif_processing::write_exif_sidecar(&real_path.to_string_lossy(), &output_path);
 
-    if source_sidecar_path.exists()
-        && let Some(output_path_str) = output_path.to_str()
-    {
-        let (_, dest_sidecar_path) = crate::file_management::parse_virtual_path(output_path_str);
-        if let Err(e) = std::fs::copy(&source_sidecar_path, &dest_sidecar_path) {
-            log::warn!("Failed to copy sidecar file for denoised image: {}", e);
-        }
-    }
+    carry_edits(&source_sidecar_path, &output_path, is_raw);
     crate::versions::record_version(&output_path, &real_path, "Denoised");
 
     Ok(output_path.to_string_lossy().to_string())
@@ -278,25 +284,30 @@ fn denoise_image(
     app_handle: AppHandle,
     ai_session: Option<Arc<Mutex<ort::session::Session>>>,
 ) -> Result<(DynamicImage, String), String> {
-    let path = Path::new(&path_str);
-    if !path.exists() {
+    let (source_path, sidecar_path) = parse_virtual_path(&path_str);
+    if !source_path.exists() {
         return Err("File not found".to_string());
     }
-
-    let is_raw = is_raw_file(&path_str);
-    let settings = load_settings(app_handle.clone()).unwrap_or_default();
+    let real_path = source_path.to_string_lossy().to_string();
 
     let _ = app_handle.emit("denoise-progress", "Loading image...");
 
-    let file_bytes = fs::read(path).map_err(|e| e.to_string())?;
-    let mut dynamic_img =
-        load_base_image_from_bytes(&file_bytes, &path_str, false, &settings, None)
-            .map_err(|e| e.to_string())?;
-
-    if is_raw {
+    let dynamic_img = if is_raw_file(&real_path) {
         let _ = app_handle.emit("denoise-progress", "Preparing RAW data...");
-        apply_cpu_default_raw_processing(&mut dynamic_img);
-    }
+        // As it opens, so the new picture looks like the photo it is of.
+        let saved = crate::exif_processing::load_sidecar(&sidecar_path).adjustments;
+        crate::export_processing::raw_as_it_opens(
+            &real_path,
+            Some(&saved),
+            crate::color_engine::config::OutputSpace::Srgb,
+            &app_handle,
+        )?
+    } else {
+        let settings = load_settings(app_handle.clone()).unwrap_or_default();
+        let file_bytes = fs::read(&source_path).map_err(|e| e.to_string())?;
+        load_base_image_from_bytes(&file_bytes, &real_path, false, &settings, None)
+            .map_err(|e| e.to_string())?
+    };
 
     let rgb_img_for_denoiser = dynamic_img.to_rgb32f();
 

@@ -511,6 +511,34 @@ pub(crate) fn process_image_for_export_pipeline(
     .map_err(|e| e.to_string())
 }
 
+/// The RAW at `path` as it opens, before any edit, at full size in `space`:
+/// what a tool makes a new finished picture from. `saved`: its edits, for
+/// its camera profile and its repairs, which belong in such a picture.
+pub(crate) fn raw_as_it_opens(
+    path: &str,
+    saved: Option<&Value>,
+    space: OutputSpace,
+    app_handle: &tauri::AppHandle,
+) -> Result<DynamicImage, String> {
+    let state = app_handle.state::<AppState>();
+    let context = get_or_init_gpu_context(&state, app_handle)?;
+    let mut edits = serde_json::json!({"processVersion": 3, "toneMapper": "resolve"});
+    if let Some(saved) = saved {
+        for key in [
+            crate::color_engine::camera_profile::KEY,
+            crate::color_engine::patches::KEY,
+        ] {
+            if let Some(value) = saved.get(key) {
+                edits[key] = value.clone();
+            }
+        }
+        hydrate_adjustments(&state, &mut edits);
+    }
+    crate::color_engine::application::render_for_export(&context, &state, path, &edits, space)
+        .map(|f| f.export_rgba16())
+        .map_err(|e| format!("{e:#}"))
+}
+
 fn set_timestamps_from_exif(src: &Path, dst: &Path) {
     let capture_dt = exif_processing::get_creation_date_from_path(src);
     let ft = filetime::FileTime::from_unix_time(
